@@ -87,6 +87,7 @@ import java.net.URLEncoder;
 import java.text.MessageFormat;
 import java.text.NumberFormat;
 import java.util.*;
+import java.util.prefs.Preferences;
 import java.util.List;
 import java.util.function.Function;
 import java.util.zip.GZIPInputStream;
@@ -386,6 +387,8 @@ public final class App extends JFrame implements BrushControl,
                 setDimension(surfaceDimension);
             }
 
+            doLaterOnEventThread(this::open3DViewBesideEditor);
+
             final Configuration config = Configuration.getInstance();
             if (config.isDefaultViewDistanceEnabled() != view.isDrawViewDistance()) {
                 ACTION_VIEW_DISTANCE.actionPerformed(null);
@@ -410,6 +413,49 @@ public final class App extends JFrame implements BrushControl,
                         "It is most likely supported by a plugin that is not installed or could not be loaded.", "Unknown Map Format");
             }
         }
+    }
+
+    private void show3DView() {
+        Point focusPoint = view.getViewCentreInWorldCoords();
+        if (threeDeeFrame != null) {
+            threeDeeFrame.requestFocus();
+            threeDeeFrame.moveTo(focusPoint);
+        } else {
+            logger.info("Opening 3D view");
+            threeDeeFrame = new ThreeDeeFrame(dimension, view.getColourScheme(), customBiomeManager, focusPoint);
+            threeDeeFrame.setHiddenLayers(hiddenLayers);
+            threeDeeFrame.setDefaultCloseOperation(JFrame.DO_NOTHING_ON_CLOSE);
+            threeDeeFrame.addWindowListener(new WindowAdapter() {
+                @Override
+                public void windowClosing(WindowEvent e) {
+                    // TODO not sure how this can be null, but at least one error has been reported by a user where
+                    //  it was
+                    if (threeDeeFrame != null) {
+                        threeDeeFrame.dispose();
+                        threeDeeFrame = null;
+                    }
+                }
+            });
+            threeDeeFrame.setLocationRelativeTo(App.this);
+            threeDeeFrame.setVisible(true);
+        }
+    }
+
+    private boolean isOpen3DViewWithWorld() {
+        return Preferences.userNodeForPackage(App.class).getBoolean(PREF_OPEN_3D_VIEW, true);
+    }
+
+    /**
+     * Opens the 3D preview along the right hand side of the main window, leaving the 2D editor usable.
+     */
+    private void open3DViewBesideEditor() {
+        if ((dimension == null) || (threeDeeFrame != null) || (! isOpen3DViewWithWorld())) {
+            return;
+        }
+        show3DView();
+        final Rectangle bounds = getBounds();
+        final int width = bounds.width * 2 / 5;
+        threeDeeFrame.setBounds(bounds.x + bounds.width - width, bounds.y, width, bounds.height);
     }
 
     public Dimension getDimension() {
@@ -3731,7 +3777,7 @@ public final class App extends JFrame implements BrushControl,
         
         constraints.fill = GridBagConstraints.NONE;
         constraints.insets = new Insets(3, 1, 1, 1);
-        brushSettingsPanel.add(new JLabel("Options"), constraints);
+        brushSettingsPanel.add(new JLabel("Where to paint (nothing ticked = everywhere)"), constraints);
         
         constraints.insets = new Insets(1, 1, 1, 1);
         brushSettingsPanel.add(brushOptions, constraints);
@@ -4220,34 +4266,14 @@ public final class App extends JFrame implements BrushControl,
         menu.addSeparator();
         
         menuItem = new JMenuItem(strings.getString("show.3d.view") + "...");
-        menuItem.addActionListener(e -> {
-            Point focusPoint = view.getViewCentreInWorldCoords();
-            if (threeDeeFrame != null) {
-                threeDeeFrame.requestFocus();
-                threeDeeFrame.moveTo(focusPoint);
-            } else {
-                logger.info("Opening 3D view");
-                threeDeeFrame = new ThreeDeeFrame(dimension, view.getColourScheme(), customBiomeManager, focusPoint);
-                threeDeeFrame.setHiddenLayers(hiddenLayers);
-                threeDeeFrame.setDefaultCloseOperation(JFrame.DO_NOTHING_ON_CLOSE);
-                threeDeeFrame.addWindowListener(new WindowAdapter() {
-                    @Override
-                    public void windowClosing(WindowEvent e) {
-                        // TODO not sure how this can be null, but at least one error has been reported by a user where
-                        //  it was
-                        if (threeDeeFrame != null) {
-                            threeDeeFrame.dispose();
-                            threeDeeFrame = null;
-                        }
-                    }
-                });
-                threeDeeFrame.setLocationRelativeTo(App.this);
-                threeDeeFrame.setVisible(true);
-            }
-        });
+        menuItem.addActionListener(e -> show3DView());
         menuItem.setMnemonic('3');
         menuItem.setAccelerator(getKeyStroke(VK_3, PLATFORM_COMMAND_MASK));
         menu.add(menuItem);
+
+        final JCheckBoxMenuItem auto3DItem = new JCheckBoxMenuItem("Open 3D view with each world", isOpen3DViewWithWorld());
+        auto3DItem.addActionListener(e -> Preferences.userNodeForPackage(App.class).putBoolean(PREF_OPEN_3D_VIEW, auto3DItem.isSelected()));
+        menu.add(auto3DItem);
 
         menu.addSeparator();
 
@@ -6757,6 +6783,8 @@ public final class App extends JFrame implements BrushControl,
     private ColourScheme selectedColourScheme;
     private BiomeHelper biomeHelper;
     private SortedMap<String, BrushGroup> customBrushes;
+    private static final String PREF_OPEN_3D_VIEW = "open3DViewWithWorld";
+
     private ThreeDeeFrame threeDeeFrame;
     private BiomesViewerFrame biomesViewerFrame;
     private BiomesPanel biomesPanel;
