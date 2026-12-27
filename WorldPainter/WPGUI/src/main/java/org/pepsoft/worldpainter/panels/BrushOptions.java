@@ -53,10 +53,74 @@ public class BrushOptions extends javax.swing.JPanel implements Observer {
      */
     public BrushOptions() {
         initComponents();
+        arrangeInSections();
         
         // Eliminate thousands separators to make spinners smaller:
         spinnerAbove.setEditor(new NumberEditor(spinnerAbove, "0"));
         spinnerBelow.setEditor(new NumberEditor(spinnerBelow, "0"));
+    }
+
+    /**
+     * Replaces the generated layout with labelled sections which describe, in plain language, where the brush will
+     * have an effect.
+     */
+    private void arrangeInSections() {
+        removeAll();
+        setLayout(new GridBagLayout());
+
+        checkBoxInSelection.setText("Inside the selection");
+        checkBoxOutsideSelection.setText("Outside the selection");
+        checkBoxAbove.setText("At or above");
+        checkBoxBelow.setText("At or below");
+        checkBoxFeather.setText("Soften the height edges");
+        checkBoxReplace.setText("Only on");
+        checkBoxExceptOn.setText("Everywhere except");
+        checkBoxAboveSlope.setText("Steeper than");
+        checkBoxBelowSlope.setText("Flatter than");
+        jLabel1.setText("degrees");
+
+        int row = 0;
+        row = addHeading(row, "Selection");
+        row = addRow(row, checkBoxInSelection);
+        row = addRow(row, checkBoxOutsideSelection);
+        row = addHeading(row, "Height");
+        row = addRow(row, checkBoxAbove, spinnerAbove);
+        row = addRow(row, checkBoxBelow, spinnerBelow);
+        row = addRow(row, checkBoxFeather);
+        row = addHeading(row, "Existing material");
+        row = addRow(row, checkBoxReplace, buttonReplace);
+        row = addRow(row, checkBoxExceptOn, buttonExceptOn);
+        row = addHeading(row, "Slope");
+        row = addRow(row, checkBoxAboveSlope);
+        row = addRow(row, checkBoxBelowSlope);
+        addRow(row, spinnerSlope, jLabel1);
+    }
+
+    private int addHeading(int row, String text) {
+        final JLabel heading = new JLabel(text);
+        heading.setFont(heading.getFont().deriveFont(Font.BOLD));
+        final GridBagConstraints c = new GridBagConstraints();
+        c.gridy = row;
+        c.gridwidth = 2;
+        c.weightx = 1.0;
+        c.anchor = GridBagConstraints.LINE_START;
+        c.insets = new Insets((row == 0) ? 0 : 8, 0, 2, 0);
+        add(heading, c);
+        return row + 1;
+    }
+
+    private int addRow(int row, JComponent... components) {
+        for (int i = 0; i < components.length; i++) {
+            final GridBagConstraints c = new GridBagConstraints();
+            c.gridx = i;
+            c.gridy = row;
+            c.gridwidth = (components.length == 1) ? 2 : 1;
+            c.weightx = (i == components.length - 1) ? 1.0 : 0.0;
+            c.anchor = GridBagConstraints.LINE_START;
+            c.insets = new Insets(1, 0, 1, 4);
+            add(components[i], c);
+        }
+        return row + 1;
     }
 
     public ColourScheme getColourScheme() {
