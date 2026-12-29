@@ -11,6 +11,7 @@
 package org.pepsoft.worldpainter;
 
 import org.pepsoft.util.IconUtils;
+import org.pepsoft.worldpainter.axiom.AxiomLaf;
 import org.pepsoft.worldpainter.layers.Biome;
 import org.pepsoft.worldpainter.layers.Layer;
 
@@ -38,9 +39,23 @@ public class GlassPane extends javax.swing.JPanel {
             jLabel1.setIcon(IconUtils.loadScaledIcon("org/pepsoft/worldpainter/scale_bar.png")); // NOI18N
             jLabel2.setIcon(IconUtils.loadScaledIcon("org/pepsoft/worldpainter/north_arrow_up.png")); // NOI18N
         }
+        if (AxiomLaf.isActive()) {
+            // The north arrow is black, which would be invisible
+            jLabel2.setIcon(new ImageIcon(invert(IconUtils.loadScaledImage("org/pepsoft/worldpainter/north_arrow_up.png"))));
+        }
 //        jPanel2.add(miniMap, BorderLayout.CENTER);
     }
     
+    public static BufferedImage invert(BufferedImage image) {
+        final BufferedImage result = new BufferedImage(image.getWidth(), image.getHeight(), BufferedImage.TYPE_INT_ARGB);
+        for (int x = 0; x < image.getWidth(); x++) {
+            for (int y = 0; y < image.getHeight(); y++) {
+                result.setRGB(x, y, image.getRGB(x, y) ^ 0x00ffffff);
+            }
+        }
+        return result;
+    }
+
     public void setScale(float scale) {
         int scaleBarSize = (int) (100 / scale * getUIScale());
         jLabel1.setText(SCALE_FORMAT.format(scaleBarSize));

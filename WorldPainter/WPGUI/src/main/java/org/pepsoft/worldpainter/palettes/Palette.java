@@ -5,11 +5,11 @@
  */
 package org.pepsoft.worldpainter.palettes;
 
-import com.jidesoft.docking.DockContext;
-import com.jidesoft.docking.DockableFrame;
 import com.jidesoft.swing.JideLabel;
 import org.jetbrains.annotations.NotNull;
 import org.pepsoft.util.IconUtils;
+import org.pepsoft.worldpainter.docking.DockContext;
+import org.pepsoft.worldpainter.docking.DockableFrame;
 import org.pepsoft.worldpainter.layers.CustomLayer;
 import org.pepsoft.worldpainter.layers.Layer;
 import org.pepsoft.worldpainter.util.DockableFrameBuilder;
@@ -90,7 +90,6 @@ public class Palette {
             layer.setPalette(name);
         }
         dockableFrame.setTitle(name);
-        dockableFrame.setTabTitle(name);
         dockableFrame.setKey("customLayerPalette." + name);
     }
 

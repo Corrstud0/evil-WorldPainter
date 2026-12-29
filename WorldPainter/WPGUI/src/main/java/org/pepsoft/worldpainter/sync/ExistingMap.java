@@ -1,0 +1,759 @@
+package org.pepsoft.worldpainter.sync;
+
+import org.pepsoft.minecraft.Chunk;
+import org.pepsoft.minecraft.ChunkStore;
+import org.pepsoft.minecraft.Material;
+import org.pepsoft.minecraft.MinecraftCoords;
+import org.pepsoft.util.AttributeKey;
+import org.pepsoft.util.ProgressReceiver;
+import org.pepsoft.util.ProgressReceiver.OperationCancelled;
+import org.pepsoft.util.SubProgressReceiver;
+import org.pepsoft.worldpainter.Dimension;
+import org.pepsoft.worldpainter.Tile;
+import org.pepsoft.worldpainter.World2;
+import org.pepsoft.worldpainter.exporting.JavaChunkStore;
+import org.pepsoft.worldpainter.layers.*;
+import org.pepsoft.worldpainter.selection.SelectionBlock;
+import org.pepsoft.worldpainter.selection.SelectionChunk;
+
+import java.awt.*;
+import java.io.*;
+import java.util.List;
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.ToIntFunction;
+import java.util.zip.Deflater;
+import java.util.zip.DeflaterOutputStream;
+import java.util.zip.InflaterInputStream;
+
+import static java.util.function.Function.identity;
+import static java.util.stream.Collectors.groupingBy;
+import static java.util.stream.Collectors.toConcurrentMap;
+import static java.util.stream.Collectors.toSet;
+import static org.pepsoft.worldpainter.Constants.*;
+import static org.pepsoft.worldpainter.util.ChunkUtils.skipChunk;
+
+/**
+ * What was known about the map on the server when a world was pulled, stored inside that world: the landscape, to be able
+ * to tell afterwards which parts have been edited, and what is on and just below the ground, to be able to show it.
+ *
+ * <p>It is stored as classes from the JDK only, so that the world can still be opened by versions of WorldPainter without
+ * this class.
+ */
+public final class ExistingMap {
+    private ExistingMap(HashMap<String, Object> data) {
+        this.data = data;
+    }
+
+    /**
+     * Get what is known about the map from which a world was pulled.
+     *
+     * @return The existing map, or {@code null} if the world was not pulled from a server.
+     */
+    @SuppressWarnings("unchecked") // Guaranteed by the code
+    public static ExistingMap get(World2 world) {
+        final HashMap<String, Object> data = (world != null) ? world.getAttribute(ATTRIBUTE_EXISTING_MAP).orElse(null) : null;
+        return ((data != null) && Integer.valueOf(VERSION).equals(data.get("version"))) ? new ExistingMap(data) : null;
+    }
+
+    static void remove(World2 world) {
+        if (world.getAttribute(ATTRIBUTE_EXISTING_MAP).isPresent()) {
+            world.setAttribute(ATTRIBUTE_EXISTING_MAP, null);
+        }
+    }
+
+    static ExistingMap create(Dimension dimension) {
+        final HashMap<String, Object> data = new HashMap<>();
+        data.put("version", VERSION);
+        data.put("minHeight", dimension.getMinHeight());
+        data.put("maxHeight", dimension.getMaxHeight());
+        data.put("palette", new ArrayList<String>());
+        data.put("landscape", new HashMap<Point, byte[]>());
+        data.put("objects", new HashMap<Point, byte[]>());
+        return new ExistingMap(data);
+    }
+
+    /**
+     * Whether a world still has the same height as the map on the server.
+     */
+    boolean isCompatible(Dimension dimension) {
+        return data.get("minHeight").equals(dimension.getMinHeight()) && data.get("maxHeight").equals(dimension.getMaxHeight());
+    }
+
+    /**
+     * Record that something has been built in some chunks, possibly deeper than would normally be noticed, so that they
+     * can be merged once the user has unlocked them.
+     */
+    @SuppressWarnings("unchecked") // Guaranteed by the code
+    void setBuilt(Set<Point> chunks) {
+        final Map<Point, byte[]> landscapes = (Map<Point, byte[]>) data.get("landscape");
+        for (Point coords: chunks) {
+            final Landscape landscape = getLandscape(coords.x >> 3, coords.y >> 3);
+            if (landscape != null) {
+                landscape.built[(coords.x & 7) | ((coords.y & 7) << 3)] = true;
+                landscapes.put(new Point(coords.x >> 3, coords.y >> 3), landscape.toBytes());
+            }
+        }
+    }
+
+    void store(World2 world) {
+        world.setAttribute(ATTRIBUTE_EXISTING_MAP, data);
+    }
+
+    /**
+     * Get a new version of this map, in which part of it has been replaced.
+     *
+     * <p>What stands on the ground is processed in parts, because on a large map it may not all fit in memory at the same
+     * time.
+     *
+     * @param world          The world to which this belongs.
+     * @param current        The landscape that is on the server now, or {@code null} if that is not known.
+     * @param currentStore   The map that is on the server now, or {@code null} if that is not known.
+     * @param syncedChunks   The chunks for which the landscape in the world and on the server are now considered equal.
+     * @param skippedColumns The columns, per chunk, to which that does not apply.
+     * @param builtChunks    The chunks in which something has been built will be added to this.
+     */
+    @SuppressWarnings("unchecked") // Guaranteed by the code
+    ExistingMap update(World2 world, Dimension current, JavaChunkStore currentStore, Set<Point> syncedChunks, Map<Point, BitSet> skippedColumns, Set<Point> builtChunks, ProgressReceiver progressReceiver) throws OperationCancelled {
+        final Dimension dimension = world.getDimension(Dimension.Anchor.NORMAL_DETAIL);
+        final HashMap<String, Object> newData = new HashMap<>(data);
+        newData.put("palette", new ArrayList<>((List<String>) data.get("palette")));
+        newData.put("landscape", new HashMap<>((Map<Point, byte[]>) data.get("landscape")));
+        newData.put("objects", new HashMap<>((Map<Point, byte[]>) data.get("objects")));
+        newData.put("missingObjects", new HashSet<>(getMissingObjects()));
+        final ExistingMap result = new ExistingMap(newData);
+
+        // First all of the landscape, because things may stand on more than one tile
+        final Set<Point> syncedTiles = new HashSet<>();
+        syncedChunks.forEach(coords -> syncedTiles.add(new Point(coords.x >> 3, coords.y >> 3)));
+        final Map<Point, byte[]> landscapes = syncedTiles.parallelStream().filter(coords -> dimension.isTilePresent(coords.x, coords.y)).collect(toConcurrentMap(identity(), coords -> {
+            final Tile tile = dimension.getTile(coords);
+            final Landscape landscape = result.getLandscapeOrEmpty(coords);
+            for (int i = 0; i < 64; i++) {
+                final Point chunkCoords = getChunkCoords(coords, i);
+                if (syncedChunks.contains(chunkCoords) && (! tile.getBitLayerValue(NotPresent.INSTANCE, (i & 7) << 4, (i >> 3) << 4))) {
+                    landscape.read(tile, i, skippedColumns.getOrDefault(chunkCoords, new BitSet()));
+                }
+            }
+            return landscape.toBytes();
+        }));
+        ((Map<Point, byte[]>) newData.get("landscape")).putAll(landscapes);
+        if (current == null) {
+            return result;
+        }
+
+        final Map<Point, Set<Point>> parts = new TreeMap<>(Comparator.<Point>comparingInt(coords -> coords.y).thenComparingInt(coords -> coords.x));
+        for (Point coords: current.getTileCoords()) {
+            if (dimension.isTilePresent(coords.x, coords.y)) {
+                parts.computeIfAbsent(new Point(Math.floorDiv(coords.x, SCAN_SIZE), Math.floorDiv(coords.y, SCAN_SIZE)), key -> new HashSet<>()).add(coords);
+            }
+        }
+        int done = 0;
+        for (Set<Point> tiles: parts.values()) {
+            result.updateObjects(dimension, current, currentStore, tiles, SCAN_SIZE, builtChunks, new SubProgressReceiver(progressReceiver, (float) done++ / parts.size(), 1.0f / parts.size()));
+        }
+        return result;
+    }
+
+    /**
+     * Replace what stands on the ground on some tiles by what is on the server now.
+     *
+     * @param size The size in tiles of the square in which the tiles are.
+     */
+    @SuppressWarnings("unchecked") // Guaranteed by the code
+    private void updateObjects(Dimension dimension, Dimension current, JavaChunkStore currentStore, Set<Point> tiles, int size, Set<Point> builtChunks, ProgressReceiver progressReceiver) throws OperationCancelled {
+        final Set<Point> area = new HashSet<>();
+        for (Point coords: tiles) {
+            for (int x = (coords.x << 3) - SCAN_MARGIN; x < (coords.x << 3) + 8 + SCAN_MARGIN; x++) {
+                for (int y = (coords.y << 3) - SCAN_MARGIN; y < (coords.y << 3) + 8 + SCAN_MARGIN; y++) {
+                    area.add(new Point(x, y));
+                }
+            }
+        }
+        final Scan scan = scan(currentStore, current, area, false, size > 1, progressReceiver);
+        if ((! scan.complete) && (size > 1)) {
+            // Try it with less at a time
+            scan.chunks.clear();
+            final int half = size / 2;
+            final Map<Point, Set<Point>> parts = tiles.stream().collect(groupingBy(coords -> new Point(Math.floorDiv(coords.x, half), Math.floorDiv(coords.y, half)), toSet()));
+            int done = 0;
+            for (Set<Point> part: parts.values()) {
+                updateObjects(dimension, current, currentStore, part, half, builtChunks, new SubProgressReceiver(progressReceiver, (float) done++ / parts.size(), 1.0f / parts.size()));
+            }
+            return;
+        }
+
+        // Number the new materials
+        final List<String> palette = (List<String>) data.get("palette");
+        final Map<String, Integer> ids = new HashMap<>();
+        for (String name: palette) {
+            ids.put(name, ids.size());
+        }
+        final int[] materialIds = new int[scan.materials.size()];
+        for (int i = 0; i < materialIds.length; i++) {
+            final String name = toString(scan.materials.get(i));
+            materialIds[i] = ids.computeIfAbsent(name, key -> {
+                palette.add(key);
+                return palette.size() - 1;
+            });
+        }
+
+        final Map<Point, byte[]> landscapes = tiles.parallelStream().collect(toConcurrentMap(identity(), coords -> {
+            final Tile tile = dimension.getTile(coords);
+            final Landscape landscape = getLandscapeOrEmpty(coords);
+            for (int i = 0; i < 64; i++) {
+                final Point chunkCoords = getChunkCoords(coords, i);
+                final ChunkObjects chunk = scan.chunks.get(ObjectGroups.getKey(chunkCoords.x, chunkCoords.y));
+                if (chunk != null) {
+                    // A locked chunk may have been marked because of something that is deeper than was looked at now
+                    landscape.built[i] = chunk.built || (landscape.built[i] && tile.getBitLayerValue(ReadOnly.INSTANCE, (i & 7) << 4, (i >> 3) << 4));
+                    for (int column = 0; column < 256; column++) {
+                        landscape.caves[getIndex(i, column)] = chunk.caves[column];
+                    }
+                }
+            }
+            return landscape.toBytes();
+        }));
+        ((Map<Point, byte[]>) data.get("landscape")).putAll(landscapes);
+        for (ChunkObjects chunk: scan.chunks.values()) {
+            if (chunk.built && tiles.contains(new Point(chunk.x >> 3, chunk.z >> 3))) {
+                builtChunks.add(new Point(chunk.x, chunk.z));
+            }
+        }
+
+        final Map<Point, byte[]> objects = (Map<Point, byte[]>) data.get("objects");
+        final Set<Point> missingObjects = (Set<Point>) data.get("missingObjects");
+        if (! scan.complete) {
+            // Better nothing than something that is no longer right
+            objects.keySet().removeAll(tiles);
+            missingObjects.addAll(tiles);
+            return;
+        }
+        final Map<Point, Optional<Landscape>> cache = new ConcurrentHashMap<>();
+        final Map<Point, byte[]> newObjects = tiles.parallelStream().map(coords -> new AbstractMap.SimpleEntry<>(coords, createObjects(coords, scan, materialIds, (x, z) -> {
+            final Landscape landscape = cache.computeIfAbsent(new Point(x >> TILE_SIZE_BITS, z >> TILE_SIZE_BITS), key -> Optional.ofNullable(getLandscape(key.x, key.y))).orElse(null);
+            final int index = (x & TILE_SIZE_MASK) | ((z & TILE_SIZE_MASK) << TILE_SIZE_BITS);
+            return ((landscape != null) && landscape.isPresent(index)) ? landscape.heights[index] : current.getIntHeightAt(x, z);
+        }))).filter(entry -> entry.getValue() != null).collect(toConcurrentMap(Map.Entry::getKey, Map.Entry::getValue));
+        objects.keySet().removeAll(tiles);
+        objects.putAll(newObjects);
+        missingObjects.removeAll(tiles);
+    }
+
+    /**
+     * Get the tiles for which it is not known what stands on them, because there was too much to fit in memory.
+     */
+    @SuppressWarnings("unchecked") // Guaranteed by the code
+    public Set<Point> getMissingObjects() {
+        // It is not there if this was created by an older version
+        return Collections.unmodifiableSet((Set<Point>) data.getOrDefault("missingObjects", Collections.emptySet()));
+    }
+
+    /**
+     * Record that some chunks on the server have been replaced by the ones of the world, with everything that was there.
+     */
+    @SuppressWarnings("unchecked") // Guaranteed by the code
+    ExistingMap replace(World2 world, Set<Point> chunks) {
+        final ExistingMap result;
+        try {
+            result = update(world, null, null, chunks, Collections.emptyMap(), new HashSet<>(), null);
+        } catch (OperationCancelled e) {
+            // Not possible without a progress receiver
+            throw new InternalError(e);
+        }
+        final Set<Point> tiles = new HashSet<>();
+        for (Point coords: chunks) {
+            tiles.add(new Point(coords.x >> 3, coords.y >> 3));
+        }
+        for (Point coords: tiles) {
+            final Landscape landscape = result.getLandscape(coords.x, coords.y);
+            if (landscape == null) {
+                continue;
+            }
+            for (int i = 0; i < 64; i++) {
+                if (chunks.contains(getChunkCoords(coords, i))) {
+                    landscape.built[i] = false;
+                    for (int column = 0; column < 256; column++) {
+                        landscape.caves[getIndex(i, column)] = ChunkObjects.NONE;
+                    }
+                }
+            }
+            ((Map<Point, byte[]>) result.data.get("landscape")).put(coords, landscape.toBytes());
+            // The objects are stored per tile, so what remains of the ones around the area will no longer be shown
+            ((Map<Point, byte[]>) result.data.get("objects")).remove(coords);
+        }
+        return result;
+    }
+
+    private static Point getChunkCoords(Point tileCoords, int chunk) {
+        return new Point((tileCoords.x << 3) | (chunk & 7), (tileCoords.y << 3) | (chunk >> 3));
+    }
+
+    private Landscape getLandscapeOrEmpty(Point tileCoords) {
+        final Landscape landscape = getLandscape(tileCoords.x, tileCoords.y);
+        return (landscape != null) ? landscape : new Landscape();
+    }
+
+    /**
+     * Determine what is on and just below the ground in an existing map.
+     *
+     * @param landscape        The landscape of that map.
+     * @param area             The chunks to look at. May not be empty.
+     * @param allDepths        Whether to look for constructions all the way down.
+     * @param stopWhenFull     Whether to stop looking when there is too much to fit in memory. Otherwise only what stands
+     *                         on the ground will be missing from the rest of the chunks.
+     */
+    static Scan scan(JavaChunkStore chunkStore, Dimension landscape, Set<Point> area, boolean allDepths, boolean stopWhenFull, ProgressReceiver progressReceiver) throws OperationCancelled {
+        final Scan scan = new Scan();
+        final Map<Material, Integer> ids = new ConcurrentHashMap<>();
+        final ToIntFunction<Material> getId = material -> {
+            final Integer id = ids.get(material);
+            if (id != null) {
+                return id;
+            }
+            synchronized (scan.materials) {
+                return ids.computeIfAbsent(material, key -> {
+                    scan.materials.add(key);
+                    return scan.materials.size() - 1;
+                });
+            }
+        };
+        final int minHeight = landscape.getMinHeight(), maxHeight = landscape.getMaxHeight();
+        // Leave most of the memory for the rest of the program
+        final long limit = Math.min(Runtime.getRuntime().maxMemory() / 100, 60_000_000L);
+        final AtomicLong count = new AtomicLong();
+        final AtomicInteger done = new AtomicInteger();
+        final AtomicBoolean cancelled = new AtomicBoolean();
+        final Rectangle bounds = new Rectangle(-1, -1);
+        area.forEach(coords -> bounds.add(new Rectangle(coords.x, coords.y, 1, 1)));
+        chunkStore.visitChunks(new ChunkStore.ChunkVisitor() {
+            @Override
+            public boolean visitChunk(Chunk chunk) {
+                final int chunkX = chunk.getxPos(), chunkZ = chunk.getzPos();
+                if (! area.contains(new Point(chunkX, chunkZ))) {
+                    return true;
+                }
+                try {
+                    progressReceiver.setProgress(Math.min((float) done.incrementAndGet() / area.size(), 1.0f));
+                } catch (OperationCancelled e) {
+                    cancelled.set(true);
+                }
+                if (cancelled.get() || (stopWhenFull && (! scan.complete))) {
+                    return false;
+                } else if (skipChunk(chunk)) {
+                    return true;
+                }
+                final Tile tile = landscape.getTile(chunkX >> 3, chunkZ >> 3);
+                if ((tile == null) || tile.getBitLayerValue(NotPresent.INSTANCE, (chunkX & 7) << 4, (chunkZ & 7) << 4)) {
+                    return true;
+                }
+                final short[] ground = new short[256];
+                for (int column = 0; column < 256; column++) {
+                    final int x = ((chunkX & 7) << 4) | (column & 0xf), y = ((chunkZ & 7) << 4) | (column >> 4);
+                    ground[column] = (short) (tile.getBitLayerValue(org.pepsoft.worldpainter.layers.Void.INSTANCE, x, y) ? (minHeight - 1) : tile.getIntHeight(x, y));
+                }
+                final ChunkObjects objects = ChunkObjects.scan(chunk, minHeight, maxHeight, ground, getId, allDepths);
+                if (count.addAndGet(objects.size()) > limit) {
+                    scan.complete = false;
+                    objects.positions = objects.materials = new int[0];
+                    objects.kinds = new byte[0];
+                }
+                scan.chunks.put(ObjectGroups.getKey(chunkX, chunkZ), objects);
+                return true;
+            }
+
+            @Override
+            public boolean chunkError(MinecraftCoords coords, String message) {
+                // It has been reported by the importer already
+                return true;
+            }
+        }, bounds);
+        if (cancelled.get()) {
+            throw new OperationCancelled("Operation cancelled");
+        }
+        scan.groups = scan.complete ? new ObjectGroups(scan.chunks).groups : Collections.emptyList();
+        return scan;
+    }
+
+    private static byte[] createObjects(Point tileCoords, Scan scan, int[] materialIds, ObjectGroups.ShiftProvider heights) {
+        int count = 0;
+        final Map<Integer, Integer> groupIds = new LinkedHashMap<>();
+        for (int i = 0; i < 64; i++) {
+            final ChunkObjects chunk = scan.chunks.get(ObjectGroups.getKey((tileCoords.x << 3) | (i & 7), (tileCoords.y << 3) | (i >> 3)));
+            if (chunk != null) {
+                count += chunk.size();
+                for (int group: chunk.groups) {
+                    if (group >= 0) {
+                        groupIds.putIfAbsent(group, groupIds.size());
+                    }
+                }
+            }
+        }
+        if (count == 0) {
+            return null;
+        }
+        return compress(out -> {
+            out.writeInt(groupIds.size());
+            for (int id: groupIds.keySet()) {
+                final ObjectGroups.Group group = scan.groups.get(id);
+                out.writeBoolean(group.building);
+                out.writeByte(group.contacts.length / 2);
+                for (int i = 0; i < group.contacts.length; i += 2) {
+                    out.writeInt(group.contacts[i]);
+                    out.writeInt(group.contacts[i + 1]);
+                    out.writeShort(heights.getShift(group.contacts[i], group.contacts[i + 1]));
+                }
+            }
+            // Per property, because that compresses better
+            for (int property = 0; property < 4; property++) {
+                for (int i = 0; i < 64; i++) {
+                    final ChunkObjects chunk = scan.chunks.get(ObjectGroups.getKey((tileCoords.x << 3) | (i & 7), (tileCoords.y << 3) | (i >> 3)));
+                    final int size = (chunk != null) ? chunk.size() : 0;
+                    if (property == 0) {
+                        out.writeInt(size);
+                    }
+                    int previous = 0;
+                    for (int j = 0; j < size; j++) {
+                        switch (property) {
+                            case 0:
+                                writeNumber(out, chunk.positions[j] - previous);
+                                previous = chunk.positions[j];
+                                break;
+                            case 1:
+                                writeNumber(out, materialIds[chunk.materials[j]]);
+                                break;
+                            case 2:
+                                out.writeByte(chunk.kinds[j]);
+                                break;
+                            default:
+                                writeNumber(out, (chunk.groups[j] >= 0) ? (groupIds.get(chunk.groups[j]) + 1) : 0);
+                                break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /**
+     * Get the things that stand on the ground on a tile, at the height where they will be if the landscape is sent to the
+     * server.
+     *
+     * @param dimension The current landscape.
+     */
+    @SuppressWarnings("unchecked") // Guaranteed by the code
+    public void visitObjects(Dimension dimension, int tileX, int tileY, boolean showPlants, boolean showBuildings, ObjectVisitor visitor) {
+        final byte[] bytes = ((Map<Point, byte[]>) data.get("objects")).get(new Point(tileX, tileY));
+        final Landscape landscape = getLandscape(tileX, tileY);
+        final Tile tile = dimension.getTile(tileX, tileY);
+        if ((bytes == null) || (landscape == null) || (tile == null)) {
+            return;
+        }
+        final List<String> palette = (List<String>) data.get("palette");
+        final int minHeight = (int) data.get("minHeight");
+        try (DataInputStream in = decompress(bytes)) {
+            final int groupCount = in.readInt();
+            final int[] shifts = new int[groupCount];
+            final boolean[] buildings = new boolean[groupCount];
+            for (int i = 0; i < groupCount; i++) {
+                buildings[i] = in.readBoolean();
+                final int[] contacts = new int[in.readUnsignedByte() * 2];
+                final Map<Point, Integer> heights = new HashMap<>();
+                for (int j = 0; j < contacts.length; j += 2) {
+                    contacts[j] = in.readInt();
+                    contacts[j + 1] = in.readInt();
+                    heights.put(new Point(contacts[j], contacts[j + 1]), (int) in.readShort());
+                }
+                shifts[i] = new ObjectGroups.Group(buildings[i], contacts).getShift((x, z) -> {
+                    final Tile contactTile = dimension.getTile(x >> TILE_SIZE_BITS, z >> TILE_SIZE_BITS);
+                    return (contactTile != null) ? (contactTile.getIntHeight(x & TILE_SIZE_MASK, z & TILE_SIZE_MASK) - heights.get(new Point(x, z))) : 0;
+                });
+            }
+            final int[][] positions = new int[64][], materials = new int[64][];
+            final byte[][] kinds = new byte[64][];
+            for (int property = 0; property < 4; property++) {
+                for (int i = 0; i < 64; i++) {
+                    if (property == 0) {
+                        final int size = in.readInt();
+                        positions[i] = new int[size];
+                        materials[i] = new int[size];
+                        kinds[i] = new byte[size];
+                    }
+                    final int size = positions[i].length;
+                    if (property == 2) {
+                        in.readFully(kinds[i]);
+                        continue;
+                    }
+                    for (int j = 0; j < size; j++) {
+                        final int number = readNumber(in);
+                        if (property == 0) {
+                            positions[i][j] = number + ((j > 0) ? positions[i][j - 1] : 0);
+                        } else if (property == 1) {
+                            materials[i][j] = number;
+                        } else {
+                            final boolean building = (kinds[i][j] == BlockKind.BUILDING.ordinal()) || ((kinds[i][j] == BlockKind.LOG.ordinal()) && (number > 0) && buildings[number - 1]);
+                            if (building ? (! showBuildings) : (! showPlants)) {
+                                continue;
+                            }
+                            final int column = positions[i][j] & 0xff, index = getIndex(i, column);
+                            final int shift = (number > 0) ? shifts[number - 1] : (tile.getIntHeight(index & TILE_SIZE_MASK, index >> TILE_SIZE_BITS) - landscape.heights[index]);
+                            visitor.visit((tileX << TILE_SIZE_BITS) | (index & TILE_SIZE_MASK), (tileY << TILE_SIZE_BITS) | (index >> TILE_SIZE_BITS),
+                                    (positions[i][j] >> 8) + minHeight + shift, parseMaterial(palette.get(materials[i][j])));
+                        }
+                    }
+                }
+            }
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    /**
+     * Get the landscape as it was on the server.
+     *
+     * @return The landscape, or {@code null} if that part of the map did not exist.
+     */
+    @SuppressWarnings("unchecked") // Guaranteed by the code
+    public Landscape getLandscape(int tileX, int tileY) {
+        final byte[] bytes = ((Map<Point, byte[]>) data.get("landscape")).get(new Point(tileX, tileY));
+        return (bytes != null) ? new Landscape(bytes) : null;
+    }
+
+    /** Get the index in a tile of a column of a chunk in that tile. */
+    static int getIndex(int chunk, int column) {
+        return ((chunk & 7) << 4) | (column & 0xf) | (((chunk >> 3) << 4 | (column >> 4)) << TILE_SIZE_BITS);
+    }
+
+    static String toString(Material material) {
+        final Map<String, String> properties = material.getProperties();
+        final String name = BlockKind.getCurrentName(material.name);
+        if ((properties == null) || properties.isEmpty()) {
+            return name;
+        }
+        final StringJoiner joiner = new StringJoiner(",", name + "[", "]");
+        new TreeMap<>(properties).forEach((key, value) -> joiner.add(key + "=" + value));
+        return joiner.toString();
+    }
+
+    private Material parseMaterial(String string) {
+        return materials.computeIfAbsent(string, key -> {
+            final int p = key.indexOf('[');
+            if (p == -1) {
+                return Material.get(key, (Map<String, String>) null);
+            }
+            final Map<String, String> properties = new HashMap<>();
+            for (String property: key.substring(p + 1, key.length() - 1).split(",")) {
+                final int equals = property.indexOf('=');
+                properties.put(property.substring(0, equals), property.substring(equals + 1));
+            }
+            return Material.get(key.substring(0, p), properties);
+        });
+    }
+
+    private static byte[] compress(Writer writer) {
+        final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        final Deflater deflater = new Deflater();
+        try (DataOutputStream out = new DataOutputStream(new BufferedOutputStream(new DeflaterOutputStream(bytes, deflater, 8192), 8192))) {
+            writer.write(out);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        } finally {
+            deflater.end();
+        }
+        return bytes.toByteArray();
+    }
+
+    private static DataInputStream decompress(byte[] bytes) {
+        return new DataInputStream(new BufferedInputStream(new InflaterInputStream(new ByteArrayInputStream(bytes)), 8192));
+    }
+
+    static void writeNumber(DataOutputStream out, int number) throws IOException {
+        while ((number & ~0x7f) != 0) {
+            out.writeByte(number | 0x80);
+            number >>>= 7;
+        }
+        out.writeByte(number);
+    }
+
+    private static int readNumber(DataInputStream in) throws IOException {
+        int result = 0;
+        for (int shift = 0; ; shift += 7) {
+            final int b = in.readUnsignedByte();
+            result |= (b & 0x7f) << shift;
+            if ((b & 0x80) == 0) {
+                return result;
+            }
+        }
+    }
+
+    private final HashMap<String, Object> data;
+    private final Map<String, Material> materials = new HashMap<>();
+
+    private static final AttributeKey<HashMap<String, Object>> ATTRIBUTE_EXISTING_MAP = new AttributeKey<>(World2.ATTRIBUTE_NAME_EXISTING_MAP);
+    private static final int VERSION = 1;
+    /** The number of tiles in each direction for which to look what stands on the ground at the same time. */
+    private static final int SCAN_SIZE = 16;
+    /** How many chunks to look around that, to recognise what is partly outside it. */
+    private static final int SCAN_MARGIN = 3;
+
+    /**
+     * The landscape of one tile.
+     */
+    public static final class Landscape {
+        private Landscape() {
+            Arrays.fill(caves, ChunkObjects.NONE);
+        }
+
+        private Landscape(byte[] bytes) {
+            try (DataInputStream in = decompress(bytes)) {
+                for (int i = 0; i < 64; i++) {
+                    present[i] = in.readBoolean();
+                    built[i] = in.readBoolean();
+                }
+                for (short[] plane: getPlanes()) {
+                    for (int i = 0; i < plane.length; i++) {
+                        plane[i] = in.readShort();
+                    }
+                }
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        }
+
+        private byte[] toBytes() {
+            return compress(out -> {
+                for (int i = 0; i < 64; i++) {
+                    out.writeBoolean(present[i]);
+                    out.writeBoolean(built[i]);
+                }
+                for (short[] plane: getPlanes()) {
+                    for (short value: plane) {
+                        out.writeShort(value);
+                    }
+                }
+            });
+        }
+
+        private short[][] getPlanes() {
+            return new short[][] {heights, waterLevels, terrains, biomes, caves};
+        }
+
+        private void read(Tile tile, int chunk, BitSet skippedColumns) {
+            for (int column = 0; column < 256; column++) {
+                final int index = getIndex(chunk, column), x = index & TILE_SIZE_MASK, y = index >> TILE_SIZE_BITS;
+                if (skippedColumns.get(column)) {
+                    if (! present[chunk]) {
+                        terrains[index] = FLAG_VOID;
+                    }
+                    continue;
+                }
+                heights[index] = (short) tile.getIntHeight(x, y);
+                waterLevels[index] = (short) tile.getWaterLevel(x, y);
+                terrains[index] = (short) (tile.getTerrain(x, y).ordinal() | getFlags(tile, x, y));
+                biomes[index] = (short) tile.getLayerValue(Biome.INSTANCE, x, y);
+            }
+            present[chunk] = true;
+        }
+
+        /**
+         * Determine what has been edited in a column, apart from the layers. When this was created there weren't any
+         * except the {@link #PERMANENT_LAYERS}, so all others have been added since.
+         *
+         * @return A combination of the constants of {@link Edits}, or zero if nothing has been edited.
+         */
+        int getEdits(Tile tile, int index) {
+            final int x = index & TILE_SIZE_MASK, y = index >> TILE_SIZE_BITS;
+            final int flags = getFlags(tile, x, y), oldFlags = isPresent(index) ? (terrains[index] & FLAGS) : FLAG_VOID;
+            if ((flags & FLAG_VOID) != 0) {
+                // There is nothing to put there. Creating holes is not supported
+                return ((oldFlags & FLAG_VOID) != 0) ? 0 : Edits.VOID;
+            } else if ((oldFlags & FLAG_VOID) != 0) {
+                return Edits.ALL;
+            }
+            int edits = 0;
+            if (tile.getIntHeight(x, y) != heights[index]) {
+                edits |= Edits.HEIGHT;
+            }
+            if ((tile.getWaterLevel(x, y) != waterLevels[index]) || (((flags ^ oldFlags) & FLAG_LAVA) != 0)) {
+                edits |= Edits.WATER;
+            }
+            if (tile.getTerrain(x, y).ordinal() != (terrains[index] & ~FLAGS)) {
+                edits |= Edits.TERRAIN;
+            }
+            if (((flags ^ oldFlags) & FLAG_FROST) != 0) {
+                edits |= Edits.FROST;
+            }
+            if (tile.getLayerValue(Biome.INSTANCE, x, y) != biomes[index]) {
+                edits |= Edits.BIOME;
+            }
+            return edits;
+        }
+
+        private static int getFlags(Tile tile, int x, int y) {
+            return (tile.getBitLayerValue(Frost.INSTANCE, x, y) ? FLAG_FROST : 0)
+                    | (tile.getBitLayerValue(FloodWithLava.INSTANCE, x, y) ? FLAG_LAVA : 0)
+                    | (tile.getBitLayerValue(org.pepsoft.worldpainter.layers.Void.INSTANCE, x, y) ? FLAG_VOID : 0);
+        }
+
+        boolean isPresent(int index) {
+            return present[((index & TILE_SIZE_MASK) >> 4) | ((index >> (TILE_SIZE_BITS + 4)) << 3)];
+        }
+
+        /**
+         * Get the thickness of the ground above the highest cave in a column.
+         *
+         * @param height The current height of the ground.
+         * @return The number of blocks, or -1 if there is no cave near the surface.
+         */
+        public int getCaveDepth(int index, int height) {
+            if (caves[index] == ChunkObjects.NONE) {
+                return -1;
+            }
+            final int depth = height - caves[index];
+            return (depth <= ChunkObjects.CAVE_DEPTH) ? Math.max(depth, 0) : -1;
+        }
+
+        /** Per chunk whether it existed. */
+        final boolean[] present = new boolean[64];
+        /** Per chunk whether something had been built in it, on or just below the surface. */
+        final boolean[] built = new boolean[64];
+        final short[] heights = new short[TILE_SIZE * TILE_SIZE];
+        private final short[] waterLevels = new short[TILE_SIZE * TILE_SIZE], terrains = new short[TILE_SIZE * TILE_SIZE], biomes = new short[TILE_SIZE * TILE_SIZE], caves = new short[TILE_SIZE * TILE_SIZE];
+
+        private static final int FLAG_FROST = 0x1000, FLAG_LAVA = 0x2000, FLAG_VOID = 0x4000, FLAGS = 0x7000;
+    }
+
+    /** The aspects of a column that can be edited. */
+    static final class Edits {
+        static final int HEIGHT = 1, WATER = 2, TERRAIN = 4, FROST = 8, BIOME = 16, LAYERS = 32, ALL = 64, VOID = 128;
+    }
+
+    /** The layers which do not (only) create blocks, and are therefore not used up when they are sent to the server. */
+    static final Set<Layer> PERMANENT_LAYERS = new HashSet<>(Arrays.asList(Biome.INSTANCE, Frost.INSTANCE, FloodWithLava.INSTANCE, org.pepsoft.worldpainter.layers.Void.INSTANCE, ReadOnly.INSTANCE,
+            NotPresent.INSTANCE, NotPresentBlock.INSTANCE, Populate.INSTANCE, Annotations.INSTANCE, SelectionChunk.INSTANCE, SelectionBlock.INSTANCE, GardenCategory.INSTANCE));
+
+    /**
+     * What is on and just below the ground in an existing map.
+     */
+    static final class Scan {
+        /** By their coordinates, as encoded by {@link ObjectGroups#getKey(int, int)}. */
+        final Map<Long, ChunkObjects> chunks = new ConcurrentHashMap<>();
+        final List<Material> materials = new ArrayList<>();
+        List<ObjectGroups.Group> groups;
+        /** Whether everything fitted in memory. */
+        volatile boolean complete = true;
+    }
+
+    @FunctionalInterface
+    public interface ObjectVisitor {
+        void visit(int x, int y, int height, Material material);
+    }
+
+    @FunctionalInterface
+    private interface Writer {
+        void write(DataOutputStream out) throws IOException;
+    }
+}

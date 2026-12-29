@@ -14,6 +14,9 @@ import javax.swing.Icon;
 import javax.swing.ImageIcon;
 import org.pepsoft.minecraft.Direction;
 import org.pepsoft.util.IconUtils;
+import org.pepsoft.worldpainter.axiom.AxiomLaf;
+
+import java.awt.image.BufferedImage;
 
 /**
  *
@@ -78,10 +81,16 @@ public class GlassPane extends javax.swing.JPanel {
     private javax.swing.JLabel jLabel1;
     // End of variables declaration//GEN-END:variables
 
-    private static final Icon NORTH_ARROW_TOP_LEFT     = new ImageIcon(IconUtils.loadScaledImage("org/pepsoft/worldpainter/north_arrow_top_left.png"));
-    private static final Icon NORTH_ARROW_TOP_RIGHT    = new ImageIcon(IconUtils.loadScaledImage("org/pepsoft/worldpainter/north_arrow_top_right.png"));
-    private static final Icon NORTH_ARROW_BOTTOM_RIGHT = new ImageIcon(IconUtils.loadScaledImage("org/pepsoft/worldpainter/north_arrow_bottom_right.png"));
-    private static final Icon NORTH_ARROW_BOTTOM_LEFT  = new ImageIcon(IconUtils.loadScaledImage("org/pepsoft/worldpainter/north_arrow_bottom_left.png"));
+    private static final Icon NORTH_ARROW_TOP_LEFT     = loadArrow("north_arrow_top_left");
+    private static final Icon NORTH_ARROW_TOP_RIGHT    = loadArrow("north_arrow_top_right");
+    private static final Icon NORTH_ARROW_BOTTOM_RIGHT = loadArrow("north_arrow_bottom_right");
+    private static final Icon NORTH_ARROW_BOTTOM_LEFT  = loadArrow("north_arrow_bottom_left");
+
+    private static Icon loadArrow(String name) {
+        final BufferedImage image = IconUtils.loadScaledImage("org/pepsoft/worldpainter/" + name + ".png");
+        // The arrows are black, which would be invisible on a dark background
+        return new ImageIcon(AxiomLaf.isActive() ? org.pepsoft.worldpainter.GlassPane.invert(image) : image);
+    }
 
     private static final long serialVersionUID = 1L;
 }

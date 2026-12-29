@@ -1,6 +1,19 @@
-# WorldPainter
+# evil WorldPainter
 
-WorldPainter is an interactive map generator for Minecraft. It allows you to "paint" landscapes using similar tools as a regular paint program. Sculpt and mould the terrain, paint materials, trees, snow and ice, etc. onto it, and much more.
+This is an unofficial, modified version of [WorldPainter](https://www.worldpainter.net/) by Captain Chaos (pepsoft.org), an interactive map generator for Minecraft. It allows you to "paint" landscapes using similar tools as a regular paint program. Please don't report problems with this version to the author of the original.
+
+## Download
+
+Download `WorldPainter-Windows.zip` from the [latest release](https://github.com/Corrstud0/evil-WorldPainter/releases/latest), extract the whole folder and double-click `WorldPainter.exe`. You don't need to install Java. After that WorldPainter tells you when there is a new version, and can install it for you.
+
+## What is different
+
+* A real 3D view which you can fly through, with trees, buildings, caves, textures and shadows, using the graphics card if possible
+* Synchronising with a Minecraft server: send your world to the server, merge it with what has been built there, or pull a world from the server. This needs the `WorldPainterSync` plugin on the server (Paper 26.1 or newer); see its [README](WorldPainterSync/README.txt)
+* A dark theme inspired by the Axiom mod, and a larger user interface
+* Less memory use for very tall worlds
+* Automatic updates from this repository
+* No dependency on the commercial JIDE Docking Framework, so it can be built with just Maven
 
 ## Distributing
 
@@ -8,4 +21,4 @@ WorldPainter is open source software, licensed under the GPL version 3. This mea
 
 ## Building
 
-WorldPainter is a Maven project and easy to build from the command line with Maven, or using your favourite IDE. However there are some missing dependencies which are not in Maven Central which you will have to install locally first. See the [BUILDING](BUILDING.md) file for details.
+WorldPainter is a Maven project and easy to build from the command line with Maven, or using your favourite IDE. See the [BUILDING](BUILDING.md) file for details.

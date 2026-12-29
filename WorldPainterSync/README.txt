@@ -1,0 +1,52 @@
+WorldPainter Sync - exchanges worlds between WorldPainter and your Minecraft server
+
+For Paper, Purpur or another Paper based server, Minecraft 26.1 or later. Works with Multiverse-Core.
+
+Install:
+1. Put WorldPainterSync.jar in the plugins folder of the server and restart the server.
+2. Open TCP port 25580 in the firewall of the server.
+3. Type "wpsync key" on the server console and copy the key.
+4. In WorldPainter: File > Sync to server. Enter the address of the server and the key, and press Connect.
+
+By default the world is called "worldpainter", and is created by the first sync, surrounded by void. To use another
+world, change the list in plugins/WorldPainterSync/config.yml and type "wpsync reload".
+
+File > Pull from server opens the landscape of any normal world on the server as a new world in WorldPainter. The trees,
+buildings and shallow caves that were there are shown in the 3D view. Areas in which something was built are locked with
+the Read Only layer.
+
+If a world is missing from the list, press Connect first. Then type "wpsync status" on the console: it shows which worlds
+can be pulled, by the name that the server uses for them. The world has to be loaded (/mv load <name>). A dimension from a
+data pack can be pulled and merged with, but not replaced; its name is like world_mypack_mydimension.
+
+Merge: with a world that was pulled, File > Sync to server can send only what you changed and leave the rest of the world
+as it is, including caves, ores, buildings and trees. The world has to be in the list in config.yml, too. Locked areas are
+not changed; remove the Read Only layer from an area to unlock it. Players can stay online. Chunks in which something was
+built since you pulled the world are not changed, but locked and reported. Holes to the void can't be merged. Replacing the
+whole world, on the other hand, does remove everything that was built there.
+
+Areas: to sync only part of a large map, select it on the server first, as an operator:
+- /wpsync wand gives you a golden axe: left-click a block for the first corner and right-click one for the second. Or stand
+  in the corners and type /wpsync pos1 and /wpsync pos2. On the console: wpsync pos1 <x> <z> <world>.
+- /wpsync area shows the selection, and /wpsync clear removes it. It is rounded to whole chunks (16 x 16 blocks), and
+  always goes from the bottom to the top of the world.
+- In WorldPainter, press Connect again and tick "Only the area selected on the server". It works for all three: replacing,
+  merging and pulling.
+
+Large maps are sent, and merged, in parts, one after the other. You don't have to do anything for that. To make merging
+slower but easier on the server, lower max-ms-per-tick in config.yml.
+
+Out of date: while a world that was synced or pulled is open, WorldPainter asks the server every minute whether much has
+been changed there since. If so, it says so at the bottom of the window.
+
+Backups: the last three replaced maps, merges and replaced areas are kept in plugins/WorldPainterSync/backups. Stop the
+server before you put one back. The folder of the world is world/dimensions/minecraft/<name of the world>.
+- To undo replacing a world, replace its region, entities and poi folders with the ones from the backup.
+- To undo a merge, copy the files in the region and entities folders of the backup (with _merge_ in its name) over the ones
+  in the same folders of the world, and keep the other files. It only contains the parts of the map that were changed.
+  Everything that players did there since the merge is lost, too.
+- To undo replacing an area, do the same with the backup with _area_ in its name.
+
+The key itself is never transmitted, but the map is not encrypted on its way to the server.
+
+Build (Java 25 or later): mvn package

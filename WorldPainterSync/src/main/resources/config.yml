@@ -1,0 +1,21 @@
+# The port on which to listen for WorldPainter. It must be opened in the firewall of the server.
+port: 25580
+# The address on which to listen. Use 127.0.0.1 if you connect through an SSH tunnel.
+bind-address: 0.0.0.0
+# The secret key that has to be entered in WorldPainter. Anyone who has it can replace or change the worlds below, and
+# download every world of the server. It is generated the first time; to change it, clear it and restart the server.
+key: ''
+# The worlds that may be changed by WorldPainter: replaced, or merged with. (Every world can be pulled; that does not change
+# it.) A world that does not exist yet is created, surrounded by void. The worlds that the server itself starts with (world,
+# world_nether and world_the_end) cannot be replaced, but if world is in the list it can be merged with.
+worlds:
+- worldpainter
+# How many previous versions of the map to keep, in the backups folder next to this file. The same number of backups is kept
+# for merges and for areas that were replaced, which only contain the parts of the map that were changed.
+backups: 3
+# The largest upload to accept, in megabytes. A large map is sent in parts, to each of which this applies.
+max-upload-mb: 4096
+# How many milliseconds of each tick (of 50 milliseconds) may be used at most to merge changes. If the server is busy, less
+# is used automatically. A lower number makes merging slower, and leaves more room for the players.
+max-ms-per-tick: 30
+

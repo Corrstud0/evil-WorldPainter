@@ -86,6 +86,11 @@ public class BlockPropertiesCalculator {
         for (int[] row: maxHeights) {
             Arrays.fill(row, Integer.MIN_VALUE);
         }
+        lowestSection = Math.min(minHeight, dirtyArea.getY1()) >> 4;
+        sectionsPerChunk = ((Math.max(maxHeight, dirtyArea.getY2()) - 1) >> 4) - lowestSection + 1;
+        changed = new int[(z2InChunks - z1InChunks + 1) * (x2InChunks - x1InChunks + 1) * sectionsPerChunk];
+        processed = new int[changed.length];
+        visitCount = 0;
         // Create a map of the highest block in each column that could possibly be affected (e.g. could have block light
         // > 0, sky light < 15, or leaf blocks)
         for (int chunkZ = z1InChunks; chunkZ <= z2InChunks; chunkZ++) {
@@ -116,7 +121,7 @@ public class BlockPropertiesCalculator {
         final int x1InChunks = dirtyArea.getX1() >> 4, z1InChunks = dirtyArea.getZ1() >> 4,
                 x2InChunks = (dirtyArea.getX2() - 1) >> 4, z2InChunks = (dirtyArea.getZ2() - 1) >> 4;
         int lowestY = Integer.MAX_VALUE, highestY = Integer.MIN_VALUE;
-        boolean changed = false;
+        boolean anyChanged = false;
         for (int chunkX = x1InChunks; chunkX <= x2InChunks; chunkX++) {
             for (int chunkZ = z1InChunks; chunkZ <= z2InChunks; chunkZ++) {
                 final Chunk chunk = world.getChunk(chunkX, chunkZ);
@@ -124,10 +129,18 @@ public class BlockPropertiesCalculator {
                     continue;
                 }
                 final int maxY = Math.min(dirtyArea.getY2() - 1, maxHeights[chunkZ - maxHeightsZOffset][chunkX - maxHeightsXOffset]);
+                final int firstSection = ((chunkZ - maxHeightsZOffset) * maxHeights[0].length + chunkX - maxHeightsXOffset) * sectionsPerChunk;
+                visitCount++;
                 for (int xInChunk = 0; xInChunk < 16; xInChunk++) {
                     for (int zInChunk = 0; zInChunk < 16; zInChunk++) {
                         final int x = (chunkX << 4) | xInChunk, z = (chunkZ << 4) | zInChunk;
                         for (int y = maxY; y >= dirtyArea.getY1() ; y--) {
+                            if (((y == maxY) || ((y & 0xf) == 0xf)) && (! isAffected(firstSection, (y >> 4) - lowestSection))) {
+                                // Nothing has changed in or around this section since the last time, so the result would
+                                // be the same. Skip it
+                                y &= ~0xf;
+                                continue;
+                            }
                             boolean changedBlock = false;
                             Material material = chunk.getMaterial(xInChunk, y, zInChunk);
                             if (leafDistance && material.leafBlock) {
@@ -172,7 +185,8 @@ public class BlockPropertiesCalculator {
                                 }
                             }
                             if (changedBlock) {
-                                changed = true;
+                                anyChanged = true;
+                                changed[firstSection + (y >> 4) - lowestSection] = visitCount;
                                 if (y - 1 < lowestY) {
                                     lowestY = y - 1;
                                 }
@@ -183,13 +197,36 @@ public class BlockPropertiesCalculator {
                         }
                     }
                 }
+                for (int section = (dirtyArea.getY1() >> 4) - lowestSection; section <= (maxY >> 4) - lowestSection; section++) {
+                    processed[firstSection + section] = visitCount;
+                }
             }
         }
-        if (changed) {
+        if (anyChanged) {
             dirtyArea.setY1(max(lowestY, minHeight));
             dirtyArea.setY2(Math.min(highestY + 1, maxHeight));
         }
-        return changed;
+        return anyChanged;
+    }
+
+    /**
+     * Determine whether anything has changed in a section, or in one of the six sections next to it, since the last
+     * time that section was processed.
+     *
+     * @param firstSection The index of the lowest section of the chunk.
+     * @param section      The number of the section in the chunk.
+     */
+    private boolean isAffected(int firstSection, int section) {
+        final int index = firstSection + section, lastProcessed = processed[index], row = maxHeights[0].length * sectionsPerChunk;
+        // The edges don't have to be exact, as long as nothing is missed
+        return (lastProcessed == 0)
+                || (changed[index] >= lastProcessed)
+                || ((section > 0) && (changed[index - 1] >= lastProcessed))
+                || ((section < sectionsPerChunk - 1) && (changed[index + 1] >= lastProcessed))
+                || ((index >= sectionsPerChunk) && (changed[index - sectionsPerChunk] >= lastProcessed))
+                || ((index < changed.length - sectionsPerChunk) && (changed[index + sectionsPerChunk] >= lastProcessed))
+                || ((index >= row) && (changed[index - row] >= lastProcessed))
+                || ((index < changed.length - row) && (changed[index + row] >= lastProcessed));
     }
 
     /**
@@ -604,6 +641,11 @@ public class BlockPropertiesCalculator {
     private final boolean skyLight, blockLight, leafDistance, removeFloatingLeaves;
     private final int minHeight, maxHeight, waterOpacity;
     private Box originalDirtyArea, dirtyArea;
+    /** Per section, by chunk, when a block in it was last changed and when it was last processed by {@link #secondPass()}. */
+    private int[] changed, processed;
+    /** The number of times a chunk has been processed by {@link #secondPass()}. */
+    private int visitCount;
+    private int lowestSection, sectionsPerChunk;
     private int[][] maxHeights;
     private int maxHeightsXOffset, maxHeightsZOffset;
 

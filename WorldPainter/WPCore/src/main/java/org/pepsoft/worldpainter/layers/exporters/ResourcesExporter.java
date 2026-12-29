@@ -51,7 +51,9 @@ public class ResourcesExporter extends AbstractLayerExporter<Resources> implemen
         minLevels = new int[this.activeMaterials.length];
         maxLevels = new int[this.activeMaterials.length];
         chances = new float[this.activeMaterials.length][16];
+        largeBlobs = new boolean[this.activeMaterials.length];
         for (int i = 0; i < this.activeMaterials.length; i++) {
+            largeBlobs[i] = this.activeMaterials[i].isNamedOneOf(MC_DIRT, MC_GRAVEL);
             noiseGenerators[i] = new PerlinNoise(0);
             seedOffsets[i] = resourcesSettings.getSeedOffset(this.activeMaterials[i]);
             minLevels[i] = resourcesSettings.getMinLevel(this.activeMaterials[i]);
@@ -113,7 +115,7 @@ public class ResourcesExporter extends AbstractLayerExporter<Resources> implemen
                             if ((chance <= 0.5f)
                                     && (y >= minLevels[i])
                                     && (y <= maxLevels[i])
-                                    && (activeMaterials[i].isNamedOneOf(MC_DIRT, MC_GRAVEL)
+                                    && (largeBlobs[i]
                                         ? (noiseGenerators[i].getPerlinNoise(dirtX, dirtY, dirtZ) >= chance)
                                         : (noiseGenerators[i].getPerlinNoise(dx, dy, dz) >= chance))) {
 //                                counts[oreType]++;
@@ -147,6 +149,7 @@ public class ResourcesExporter extends AbstractLayerExporter<Resources> implemen
     private final PerlinNoise[] noiseGenerators;
     private final int[] minLevels, maxLevels;
     private final float[][] chances;
+    private final boolean[] largeBlobs;
 
     private static final Map<String, Material> ORE_TO_DEEPSLATE_VARIANT = ImmutableMap.of(
             MC_COAL_ORE, DEEPSLATE_COAL_ORE,

@@ -76,7 +76,7 @@ public final class MC118AnvilChunk extends MCNamedBlocksChunk implements Section
             if (sectionTags != null) {
                 for (CompoundTag sectionTag: sectionTags) {
                     try {
-                        Section section = new Section(sectionTag);
+                        Section section = new Section(sectionTag, readOnly);
                         if ((section.level >= -undergroundSections) && (section.level < (sections.length - undergroundSections))) {
                             sections[section.level + undergroundSections] = section;
                             if ((section.skyLight != null) && (section.level > highestSectionWithSkylight)) {
@@ -117,7 +117,12 @@ public final class MC118AnvilChunk extends MCNamedBlocksChunk implements Section
             lastUpdate = getLong(REGION, TAG_LAST_UPDATE);
             xPos = getInt(REGION, TAG_X_POS_);
             zPos = getInt(REGION, TAG_Z_POS_);
-            status = getString(REGION, TAG_STATUS).intern();
+            if (readOnly && (! containsTag(REGION, TAG_STATUS)) && containsTag(REGION, TAG_STATUS_)) {
+                // Later versions of Minecraft than 26.1
+                status = (isOnlyMissingBiomes() ? STATUS_FULL : getString(REGION, TAG_STATUS_)).intern();
+            } else {
+                status = getString(REGION, TAG_STATUS).intern();
+            }
             lightOn = getBoolean(REGION, TAG_IS_LIGHT_ON_);
             inhabitedTime = getLong(REGION, TAG_INHABITED_TIME);
             if (containsTag(REGION, TAG_FLUID_TICKS_)) {
@@ -138,6 +143,19 @@ public final class MC118AnvilChunk extends MCNamedBlocksChunk implements Section
             logger.error("{} while creating chunk from NBT", e.getClass().getSimpleName());
             throw e;
         }
+    }
+
+    /**
+     * Whether this chunk is complete, apart from the biomes that Minecraft still has to determine again because it was
+     * created by an earlier version.
+     */
+    private boolean isOnlyMissingBiomes() {
+        final Map<String, Tag> retrogen = getMap(REGION, TAG_RETROGEN_);
+        if ((retrogen == null) || (! (retrogen.get(TAG_TARGET_STATUS_) instanceof StringTag)) || (! (retrogen.get(TAG_STATUSES_TO_RERUN_) instanceof ListTag))) {
+            return false;
+        }
+        return ((StringTag) retrogen.get(TAG_TARGET_STATUS_)).getValue().equals("minecraft:" + STATUS_FULL)
+                && ((ListTag<?>) retrogen.get(TAG_STATUSES_TO_RERUN_)).getValue().stream().allMatch(tag -> (tag instanceof StringTag) && ((StringTag) tag).getValue().equals("minecraft:" + STATUS_BIOMES));
     }
 
     public boolean isSectionPresent(int y) {
@@ -798,8 +816,13 @@ public final class MC118AnvilChunk extends MCNamedBlocksChunk implements Section
     private static final Logger logger = LoggerFactory.getLogger(MC118AnvilChunk.class);
 
     public static class Section extends AbstractNBTItem implements SectionedChunk.Section {
+        /**
+         * @param acceptCompactPalette Whether to accept the format of later versions of Minecraft than 26.1, in which
+         *                             properties that have their default value are omitted. This should only be done
+         *                             for chunks that will not be saved, since that format can't be written.
+         */
         @SuppressWarnings("unchecked") // Guaranteed by Minecraft
-        Section(CompoundTag tag) {
+        Section(CompoundTag tag, boolean acceptCompactPalette) {
             super(tag);
             try {
                 Tag levelTag = getTag(TAG_Y);
@@ -808,11 +831,11 @@ public final class MC118AnvilChunk extends MCNamedBlocksChunk implements Section
                 if (blockStatesTag == null) {
                     throw new IncompleteSectionException("block_states tag missing");
                 }
-                List<CompoundTag> paletteList = ((ListTag<CompoundTag>) blockStatesTag.getTag(TAG_PALETTE_)).getValue();
+                List<Tag> paletteList = ((ListTag<Tag>) blockStatesTag.getTag(TAG_PALETTE_)).getValue();
                 if (paletteList != null) {
                     final Material[] palette = new Material[paletteList.size()];
                     for (int i = 0; i < palette.length; i++) {
-                        palette[i] = getMaterial(paletteList, i);
+                        palette[i] = getMaterial(paletteList.get(i), acceptCompactPalette);
                     }
                     final LongArrayTag blockStatesDataTag = (LongArrayTag) blockStatesTag.getTag(TAG_DATA_);
                     if (blockStatesDataTag != null) {
@@ -945,10 +968,33 @@ public final class MC118AnvilChunk extends MCNamedBlocksChunk implements Section
             throw new IOException("MC118AnvilChunk.Section is not serializable");
         }
 
-        private Material getMaterial(List<CompoundTag> palette, int index) {
-            final CompoundTag blockSpecTag = palette.get(index);
-            final String name = ((StringTag) blockSpecTag.getTag(TAG_NAME)).getValue();
-            final CompoundTag propertiesTag = (CompoundTag) blockSpecTag.getTag(TAG_PROPERTIES);
+        private Material getMaterial(Tag paletteEntry, boolean acceptCompactPalette) {
+            final String name;
+            final CompoundTag propertiesTag;
+            if (acceptCompactPalette && ((! (paletteEntry instanceof CompoundTag)) || (! ((CompoundTag) paletteEntry).containsTag(TAG_NAME)))) {
+                // Either just the name, the name wrapped in a compound tag (if there are other kinds of entries in the
+                // list), or a name and the properties that don't have their default value
+                if (paletteEntry instanceof StringTag) {
+                    name = ((StringTag) paletteEntry).getValue();
+                    propertiesTag = null;
+                } else {
+                    final CompoundTag compoundTag = (CompoundTag) paletteEntry;
+                    name = ((StringTag) compoundTag.getTag(compoundTag.containsTag("") ? "" : TAG_ID_)).getValue();
+                    propertiesTag = (CompoundTag) compoundTag.getTag(TAG_PROPERTIES_);
+                }
+                final Map<String, String> defaults = DEFAULT_PROPERTIES.get(name);
+                if (defaults != null) {
+                    final Map<String, String> properties = new HashMap<>(defaults);
+                    if (propertiesTag != null) {
+                        propertiesTag.getValue().forEach((key, tag) -> properties.put(key, ((StringTag) tag).getValue()));
+                    }
+                    return Material.get(name, properties);
+                }
+            } else {
+                final CompoundTag blockSpecTag = (CompoundTag) paletteEntry;
+                name = ((StringTag) blockSpecTag.getTag(TAG_NAME)).getValue();
+                propertiesTag = (CompoundTag) blockSpecTag.getTag(TAG_PROPERTIES);
+            }
             if (name.equals(MC_AIR) && propertiesTag == null) {
                 return null;
             }
@@ -985,6 +1031,29 @@ public final class MC118AnvilChunk extends MCNamedBlocksChunk implements Section
                 paletteEntry.setTag(TAG_NAME, new StringTag(TAG_NAME, MC_AIR));
             }
             return paletteEntry;
+        }
+
+        /**
+         * The default properties, of the blocks for which it matters to WorldPainter that they are present.
+         */
+        private static final Map<String, Map<String, String>> DEFAULT_PROPERTIES;
+
+        static {
+            final Map<String, Map<String, String>> map = new HashMap<>();
+            map.put(MC_WATER, ImmutableMap.of("level", "0"));
+            map.put(MC_LAVA, ImmutableMap.of("level", "0"));
+            map.put(MC_SNOW, ImmutableMap.of("layers", "1"));
+            final Map<String, String> waterlogged = ImmutableMap.of("waterlogged", "true");
+            map.put("minecraft:conduit", waterlogged);
+            map.put("minecraft:sea_pickle", waterlogged);
+            for (String coral: new String[] {"brain", "bubble", "fire", "horn", "tube"}) {
+                for (String prefix: new String[] {"minecraft:", "minecraft:dead_"}) {
+                    for (String suffix: new String[] {"_coral", "_coral_fan", "_coral_wall_fan"}) {
+                        map.put(prefix + coral + suffix, waterlogged);
+                    }
+                }
+            }
+            DEFAULT_PROPERTIES = map;
         }
 
         public final int level;

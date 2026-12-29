@@ -13,6 +13,7 @@ package org.pepsoft.worldpainter;
 import org.pepsoft.minecraft.*;
 import org.pepsoft.util.GUIUtils;
 import org.pepsoft.util.ProgressReceiver;
+import org.pepsoft.worldpainter.update.Updater;
 import org.pepsoft.worldpainter.TileRenderer.LightOrigin;
 import org.pepsoft.worldpainter.exporting.ExportSettings;
 import org.pepsoft.worldpainter.exporting.ExportSettingsEditor;
@@ -119,9 +120,7 @@ public class PreferencesDialog extends WorldPainterDialog {
                 checkBoxPing.setSelected(false);
                 pingNotSet = true;
             }
-            if ((Main.privateContext == null)
-                    || "true".equals(System.getProperty("org.pepsoft.worldpainter.devMode"))
-                    || "true".equals(System.getProperty("org.pepsoft.worldpainter.disableUpdateCheck"))) {
+            if (! Updater.isEnabled()) {
                 checkBoxCheckForUpdates.setSelected(false);
                 checkBoxCheckForUpdates.setEnabled(false);
             } else {
@@ -183,10 +182,10 @@ public class PreferencesDialog extends WorldPainterDialog {
 
             previousMaxHeight = config.getDefaultMaxHeight();
 
-            comboBoxLookAndFeel.setSelectedIndex(config.getLookAndFeel() != null ? config.getLookAndFeel().ordinal() : 0);
+            comboBoxLookAndFeel.setSelectedIndex(config.getLookAndFeel().ordinal());
             if (config.getUiScale() == 0.0f) {
                 radioButtonUIScaleAuto.setSelected(true);
-                sliderUIScale.setValue((int) (GUIUtils.SYSTEM_UI_SCALE_FLOAT * 100));
+                sliderUIScale.setValue((int) (Main.AUTO_UI_SCALE * 100));
             } else {
                 radioButtonUIScaleManual.setSelected(true);
                 sliderUIScale.setValue((int) (config.getUiScale() * 100));
@@ -397,7 +396,7 @@ public class PreferencesDialog extends WorldPainterDialog {
 
     private void updateLabelUIScale() {
         if (radioButtonUIScaleAuto.isSelected()) {
-            labelUIScale.setText((int) (GUIUtils.SYSTEM_UI_SCALE_FLOAT * 100) + "%");
+            labelUIScale.setText((int) (Main.AUTO_UI_SCALE * 100) + "%");
         } else {
             labelUIScale.setText(sliderUIScale.getValue() + "%");
         }
@@ -752,7 +751,7 @@ public class PreferencesDialog extends WorldPainterDialog {
 
         jLabel30.setText("Visual theme:");
 
-        comboBoxLookAndFeel.setModel(new javax.swing.DefaultComboBoxModel(new String[] { "System", "Metal", "Nimbus", "Dark Metal", "Dark Nimbus" }));
+        comboBoxLookAndFeel.setModel(new javax.swing.DefaultComboBoxModel(new String[] { "System", "Metal", "Nimbus", "Dark Metal", "Dark Nimbus", "Axiom" }));
         comboBoxLookAndFeel.addActionListener(new java.awt.event.ActionListener() {
             public void actionPerformed(java.awt.event.ActionEvent evt) {
                 comboBoxLookAndFeelActionPerformed(evt);
@@ -1896,7 +1895,7 @@ public class PreferencesDialog extends WorldPainterDialog {
 
     private void radioButtonUIScaleAutoActionPerformed(java.awt.event.ActionEvent evt) {//GEN-FIRST:event_radioButtonUIScaleAutoActionPerformed
         setControlStates();
-        sliderUIScale.setValue((int) (GUIUtils.SYSTEM_UI_SCALE_FLOAT * 100));
+        sliderUIScale.setValue((int) (Main.AUTO_UI_SCALE * 100));
         updateLabelUIScale();
     }//GEN-LAST:event_radioButtonUIScaleAutoActionPerformed
 

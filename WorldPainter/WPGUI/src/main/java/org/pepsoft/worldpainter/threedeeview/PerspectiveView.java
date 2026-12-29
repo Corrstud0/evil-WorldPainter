@@ -1,0 +1,1196 @@
+package org.pepsoft.worldpainter.threedeeview;
+
+import org.pepsoft.worldpainter.ColourScheme;
+import org.pepsoft.worldpainter.Configuration;
+import org.pepsoft.worldpainter.Dimension;
+import org.pepsoft.worldpainter.Overlay;
+import org.pepsoft.worldpainter.Tile;
+import org.pepsoft.worldpainter.biomeschemes.CustomBiomeManager;
+import org.pepsoft.worldpainter.layers.Layer;
+import org.pepsoft.worldpainter.sync.ExistingMap;
+import org.pepsoft.worldpainter.threedeeview.PerspectiveRenderer.Camera;
+import org.pepsoft.worldpainter.threedeeview.PerspectiveRenderer.Scene;
+import org.pepsoft.worldpainter.threedeeview.Tile3DRenderer.LayerVisibilityMode;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import javax.swing.Timer;
+import javax.swing.*;
+import java.awt.*;
+import java.awt.event.*;
+import java.awt.geom.AffineTransform;
+import java.awt.geom.Path2D;
+import java.awt.image.BufferedImage;
+import java.awt.image.DataBufferInt;
+import java.util.List;
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BooleanSupplier;
+
+import static java.awt.event.KeyEvent.*;
+import static org.pepsoft.minecraft.Material.WATER;
+import static org.pepsoft.util.GUIUtils.getUIScale;
+import static org.pepsoft.worldpainter.Constants.*;
+import static org.pepsoft.worldpainter.threedeeview.Tile3DRenderer.LayerVisibilityMode.*;
+
+/**
+ * A perspective view of a dimension with a camera that can be moved freely. Rendering and preparing the terrain happen
+ * on background threads, which run while the component is displayable.
+ */
+class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Listener {
+    PerspectiveView(Dimension dimension, ColourScheme colourScheme, CustomBiomeManager customBiomeManager, LayerVisibilityMode layerVisibility, Set<Layer> hiddenLayers) {
+        this.dimension = dimension;
+        this.colourScheme = colourScheme;
+        this.customBiomeManager = customBiomeManager;
+        this.layerVisibility = layerVisibility;
+        this.hiddenLayers = (hiddenLayers != null) ? new HashSet<>(hiddenLayers) : new HashSet<>();
+        // A ceiling is rendered as if it were a floor, and then displayed upside down
+        upsideDown = dimension.getAnchor().invert;
+        switch (dimension.getAnchor().dim) {
+            case DIM_NETHER:
+                skyColour = 0x200808;
+                horizonColour = 0x3a1210;
+                break;
+            case DIM_END:
+                skyColour = 0x0c0a12;
+                horizonColour = 0x1c1826;
+                break;
+            default:
+                skyColour = 0x7caaff;
+                horizonColour = 0xc0d8ff;
+                break;
+        }
+        palette = new BlockPalette(colourScheme);
+        waterColour = colourScheme.getColour(WATER);
+        renderer = new PerspectiveRenderer(palette, waterColour, skyColour, horizonColour);
+
+        final Configuration config = Configuration.getInstance();
+        final int viewDistance = Math.min((config != null) ? config.getThreeDeeViewDistance() : 2000, getMaxViewDistance());
+        tileRadius = Math.max(3, (viewDistance + TILE_SIZE / 2) / TILE_SIZE);
+        detailRadius = Math.min(tileRadius, getMaxDetailRadius());
+        // Trees and other objects can take up much more memory than the terrain, so only show them closer by. They can
+        // extend into the next tile, which therefore has to have all details
+        objectRadius = Math.max(Math.min(Math.min(Math.max(MIN_OBJECT_RADIUS, tileRadius / 2), MAX_OBJECT_RADIUS), (detailRadius < tileRadius) ? (detailRadius - 1) : tileRadius), 1);
+        maxObjectMemory = Runtime.getRuntime().maxMemory() / 6;
+        scene = new Scene(0, 0, 0, new TerrainTile[0], dimension.getMinHeight(), tileRadius * TILE_SIZE);
+
+        loadSettings();
+
+        setOpaque(true);
+        setFocusable(true);
+        final MouseHandler mouseHandler = new MouseHandler();
+        addMouseListener(mouseHandler);
+        addMouseMotionListener(mouseHandler);
+        addMouseWheelListener(mouseHandler);
+        addKeyListener(new KeyAdapter() {
+            @Override
+            public void keyPressed(KeyEvent e) {
+                if (MOVEMENT_KEYS.contains(e.getKeyCode()) && (! e.isControlDown()) && (! e.isAltDown())) {
+                    if (pressedKeys.isEmpty()) {
+                        lastMove = System.nanoTime();
+                        moveTimer.start();
+                    }
+                    pressedKeys.add(e.getKeyCode());
+                    e.consume();
+                }
+                fast = e.isShiftDown();
+            }
+
+            @Override
+            public void keyReleased(KeyEvent e) {
+                pressedKeys.remove(e.getKeyCode());
+                fast = e.isShiftDown();
+            }
+        });
+        addFocusListener(new FocusAdapter() {
+            @Override
+            public void focusLost(FocusEvent e) {
+                pressedKeys.clear();
+            }
+        });
+        addComponentListener(new ComponentAdapter() {
+            @Override
+            public void componentResized(ComponentEvent e) {
+                requestRender();
+            }
+        });
+        moveTo(0, 0);
+    }
+
+    /**
+     * Get the number of tiles around the camera that can be shown with all details without using more than about an eighth
+     * of the memory.
+     */
+    private static int getMaxDetailRadius() {
+        final long maxTiles = Runtime.getRuntime().maxMemory() / 8 / BYTES_PER_TILE;
+        return Math.max(3, Math.min((int) ((Math.sqrt(maxTiles) - 1) / 2), MAX_DETAIL_RADIUS));
+    }
+
+    /**
+     * Get the largest view distance in blocks for which there is enough memory.
+     */
+    static int getMaxViewDistance() {
+        // The tiles in the distance may use about a tenth of the memory
+        final double middleSize = getMaxDetailRadius() * 4 + 1;
+        final double maxTiles = Math.max(Runtime.getRuntime().maxMemory() / 10.0 - middleSize * middleSize * BYTES_PER_MIDDLE_TILE, 0) / BYTES_PER_FAR_TILE;
+        return Math.max((int) ((Math.sqrt(maxTiles) - 1) / 2), getMaxDetailRadius()) * TILE_SIZE;
+    }
+
+    /**
+     * Get the distance in blocks up to which trees and other objects are shown.
+     */
+    int getObjectDistance() {
+        return objectRadius * TILE_SIZE;
+    }
+
+    /**
+     * Apply the settings from the configuration that can be changed while the view is open.
+     */
+    void loadSettings() {
+        final Configuration config = Configuration.getInstance();
+        if (config != null) {
+            renderer.setTextures(config.isThreeDeeTextures());
+            renderer.setShadows(config.isThreeDeeShadows());
+            quality = config.getThreeDeeQuality();
+            graphicsCard = config.isThreeDeeGraphicsCard();
+        }
+        requestRender();
+    }
+
+    /**
+     * Look at the same thing as another view.
+     */
+    void copyCamera(PerspectiveView view) {
+        final Camera camera = view.camera;
+        setCamera(camera.x, camera.y, camera.z, camera.yaw, camera.pitch);
+    }
+
+    /**
+     * Look at a location, from the current direction, but always from above.
+     */
+    void moveTo(int x, int y) {
+        final double distance = DEFAULT_DISTANCE;
+        final int z = dimension.getIntHeightAt(x, y, dimension.getMinHeight());
+        final Camera direction = new Camera(0, 0, 0, camera.yaw, Math.min(camera.pitch, Math.toRadians(-25)));
+        setCamera(x + 0.5 - direction.forwardX * distance, y + 0.5 - direction.forwardY * distance, z + 1 - direction.forwardZ * distance, direction.yaw, direction.pitch);
+    }
+
+    /**
+     * Get the location that the camera is looking at.
+     */
+    Point getFocusPoint() {
+        final double[] pivot = getPivot(getWidth() / 2, getHeight() / 2);
+        return new Point((int) Math.floor(pivot[0]), (int) Math.floor(pivot[1]));
+    }
+
+    /**
+     * Turn the camera around the location that it is looking at.
+     */
+    void rotate(double yaw) {
+        orbit(getPivot(getWidth() / 2, getHeight() / 2), yaw, 0.0);
+    }
+
+    /**
+     * Move towards (or away from) the centre of the view.
+     */
+    void zoom(double steps) {
+        zoom(getWidth() / 2, getHeight() / 2, steps);
+    }
+
+    /**
+     * Restore the default angle and distance, keeping the same location in view.
+     */
+    void reset() {
+        final Point focusPoint = getFocusPoint();
+        camera = new Camera(camera.x, camera.y, camera.z, DEFAULT_YAW, DEFAULT_PITCH);
+        moveTo(focusPoint.x, focusPoint.y);
+    }
+
+    void setLayerVisibility(LayerVisibilityMode layerVisibility) {
+        if (layerVisibility != this.layerVisibility) {
+            this.layerVisibility = layerVisibility;
+            refresh();
+        }
+    }
+
+    void setHiddenLayers(Set<Layer> hiddenLayers) {
+        final Set<Layer> newHiddenLayers = (hiddenLayers != null) ? new HashSet<>(hiddenLayers) : new HashSet<>();
+        if (! newHiddenLayers.equals(this.hiddenLayers)) {
+            this.hiddenLayers = newHiddenLayers;
+            if (layerVisibility == SYNC) {
+                refresh();
+            }
+        }
+    }
+
+    /**
+     * Update all tiles. The current ones stay visible until they have been replaced.
+     */
+    void refresh() {
+        findMissingObjects();
+        synchronized (lock) {
+            tilesChanged = true;
+            settingsVersion++;
+            buildingTiles.clear();
+            editedTiles.clear();
+            staleTiles.addAll(loadedTiles.keySet());
+            nextTiles.clear();
+            staleObjects.addAll(loadedObjects.keySet());
+            staleObjects.addAll(loadingObjects);
+            lock.notifyAll();
+        }
+    }
+
+    /**
+     * Render the current view in high quality.
+     */
+    BufferedImage renderImage(int width, int height) {
+        final BufferedImage result = new BufferedImage(width, height, BufferedImage.TYPE_INT_RGB);
+        renderer.render(scene, camera, ((DataBufferInt) result.getRaster().getDataBuffer()).getData(), width, height, 3, () -> false);
+        if (upsideDown) {
+            final BufferedImage flipped = new BufferedImage(width, height, BufferedImage.TYPE_INT_RGB);
+            final Graphics2D g2 = flipped.createGraphics();
+            try {
+                g2.drawImage(result, 0, height, width, -height, null);
+            } finally {
+                g2.dispose();
+            }
+            return flipped;
+        }
+        return result;
+    }
+
+    // JComponent
+
+    @Override
+    public void addNotify() {
+        super.addNotify();
+        dimension.addDimensionListener(this);
+        dimension.getTiles().forEach(tile -> tile.addListener(this));
+        synchronized (lock) {
+            final int session = ++currentSession;
+            startThread("3D View Renderer", () -> renderFrames(session));
+            for (int i = 0; i < LOADER_THREADS; i++) {
+                startThread("3D View Loader " + (i + 1), () -> loadTiles(session));
+            }
+        }
+        findMissingObjects();
+        updateScene(true);
+    }
+
+    @Override
+    public void removeNotify() {
+        moveTimer.stop();
+        synchronized (lock) {
+            // Makes the threads exit
+            currentSession++;
+            loadedTiles.clear();
+            staleTiles.clear();
+            nextTiles.clear();
+            editedTiles.clear();
+            loadingTiles.clear();
+            loadedObjects.clear();
+            staleObjects.clear();
+            loadingObjects.clear();
+            shownTiles.clear();
+            unmergedTiles.clear();
+            lock.notifyAll();
+        }
+        dimension.getTiles().forEach(tile -> tile.removeListener(this));
+        dimension.removeDimensionListener(this);
+        super.removeNotify();
+    }
+
+    @Override
+    protected void paintComponent(Graphics g) {
+        final Graphics2D g2 = (Graphics2D) g;
+        final BufferedImage image = frame;
+        if (image != null) {
+            g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+            if (upsideDown) {
+                g2.drawImage(image, 0, getHeight(), getWidth(), -getHeight(), null);
+            } else {
+                g2.drawImage(image, 0, 0, getWidth(), getHeight(), null);
+            }
+        } else {
+            g2.setColor(getBackground());
+            g2.fillRect(0, 0, getWidth(), getHeight());
+        }
+        paintCompass(g2);
+        final List<String> notices = getNotices();
+        if (! notices.isEmpty()) {
+            paintNotices(g2, notices);
+        }
+    }
+
+    /**
+     * Get what the user should know about things that are not shown.
+     */
+    List<String> getNotices() {
+        final List<String> notices = new ArrayList<>();
+        if (graphicsCard && (GpuRenderer.getProblem() != null)) {
+            notices.add("The 3D view is slower, because the graphics card can't be used (see Options)");
+        }
+        if (objectsLeftOut || (graphicsCard && (gpuDetailRadius < objectRadius) && (GpuRenderer.getProblem() == null))) {
+            notices.add("Not all trees and other objects are shown, because there is not enough memory");
+        }
+        if (graphicsCard && gpuTilesMissing && (GpuRenderer.getProblem() == null)) {
+            notices.add("The view distance is too large for the memory of the graphics card, so not everything is shown");
+        }
+        if (objectsMissing) {
+            notices.add("Not everything on the server is shown here, because it did not fit in memory when it was read");
+        }
+        return notices;
+    }
+
+    private void paintNotices(Graphics2D g, List<String> notices) {
+        final Graphics2D g2 = (Graphics2D) g.create();
+        try {
+            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+            g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+            g2.setFont(getFont());
+            final FontMetrics metrics = g2.getFontMetrics();
+            final int padding = Math.round(6 * getUIScale()), height = metrics.getHeight() + padding;
+            int y = padding;
+            for (String notice: notices) {
+                g2.setColor(new Color(0xb0000000, true));
+                g2.fillRoundRect(padding, y, metrics.stringWidth(notice) + padding * 2, height, padding, padding);
+                g2.setColor(new Color(0xffd070));
+                g2.drawString(notice, padding * 2, y + padding / 2 + metrics.getAscent());
+                y += height + padding / 2;
+            }
+        } finally {
+            g2.dispose();
+        }
+    }
+
+    private void paintCompass(Graphics2D g) {
+        final Graphics2D g2 = (Graphics2D) g.create();
+        try {
+            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+            final float size = 18 * getUIScale();
+            g2.translate(size * 1.6, getHeight() - size * 1.6);
+            g2.setColor(new Color(0x90000000, true));
+            g2.fillOval(Math.round(-size * 1.3f), Math.round(-size * 1.3f), Math.round(size * 2.6f), Math.round(size * 2.6f));
+            final AffineTransform transform = g2.getTransform();
+            g2.rotate(-camera.yaw);
+            final Path2D needle = new Path2D.Float();
+            needle.moveTo(0, -size * 0.7);
+            needle.lineTo(size * 0.35, size * 0.7);
+            needle.lineTo(0, size * 0.4);
+            needle.lineTo(-size * 0.35, size * 0.7);
+            needle.closePath();
+            g2.setColor(Color.WHITE);
+            g2.fill(needle);
+            g2.setTransform(transform);
+            g2.setFont(getFont().deriveFont(Font.BOLD, size * 0.55f));
+            final FontMetrics metrics = g2.getFontMetrics();
+            final double textX = Math.sin(-camera.yaw) * size, textY = -Math.cos(-camera.yaw) * size;
+            g2.drawString("N", (float) textX - metrics.stringWidth("N") / 2f, (float) textY + metrics.getAscent() / 2f - 1);
+        } finally {
+            g2.dispose();
+        }
+    }
+
+    // Camera
+
+    private void setCamera(double x, double y, double z, double yaw, double pitch) {
+        // Stay above the ground and in the vicinity of the map
+        final int minHeight = dimension.getMinHeight();
+        final double margin = tileRadius * TILE_SIZE / 2.0;
+        x = clamp(x, dimension.getLowestX() * TILE_SIZE - margin, (dimension.getHighestX() + 1) * TILE_SIZE + margin);
+        y = clamp(y, dimension.getLowestY() * TILE_SIZE - margin, (dimension.getHighestY() + 1) * TILE_SIZE + margin);
+        final int ground = dimension.getIntHeightAt((int) Math.floor(x), (int) Math.floor(y), minHeight);
+        z = clamp(z, Math.max(ground, minHeight) + 2.5, dimension.getMaxHeight() + margin);
+        camera = new Camera(x, y, z, yaw, clamp(pitch, -MAX_PITCH, MAX_PITCH));
+        // This also updates the scene
+        requestRender();
+        repaint();
+    }
+
+    private double[] getPivot(int x, int y) {
+        final int width = Math.max(getWidth(), 1), height = Math.max(getHeight(), 1);
+        final double distance = Math.min(renderer.getDistance(scene, camera, x, y, width, height), DEFAULT_DISTANCE * 4);
+        final double[] direction = getDirection(x, y);
+        return new double[] {camera.x + direction[0] * distance, camera.y + direction[1] * distance, camera.z + direction[2] * distance, distance};
+    }
+
+    private double[] getDirection(int x, int y) {
+        final double focalLength = Math.max(getHeight(), 1) / 2.0 / Math.tan(PerspectiveRenderer.FIELD_OF_VIEW / 2);
+        final double sx = (x + 0.5 - getWidth() / 2.0) / focalLength, sy = (getHeight() / 2.0 - y - 0.5) / focalLength;
+        final double dx = camera.forwardX + sx * camera.rightX + sy * camera.upX;
+        final double dy = camera.forwardY + sx * camera.rightY + sy * camera.upY;
+        final double dz = camera.forwardZ + sy * camera.upZ;
+        final double length = Math.sqrt(dx * dx + dy * dy + dz * dz);
+        return new double[] {dx / length, dy / length, dz / length};
+    }
+
+    private void orbit(double[] pivot, double yaw, double pitch) {
+        // Express the location of the camera relative to the pivot in terms of the camera's own axes, and keep that the
+        // same while rotating the axes
+        final Camera from = camera, to = new Camera(0, 0, 0, from.yaw + yaw, clamp(from.pitch + pitch, -MAX_PITCH, MAX_PITCH));
+        final double dx = from.x - pivot[0], dy = from.y - pivot[1], dz = from.z - pivot[2];
+        final double forward = dx * from.forwardX + dy * from.forwardY + dz * from.forwardZ;
+        final double right = dx * from.rightX + dy * from.rightY;
+        final double up = dx * from.upX + dy * from.upY + dz * from.upZ;
+        setCamera(pivot[0] + forward * to.forwardX + right * to.rightX + up * to.upX,
+                pivot[1] + forward * to.forwardY + right * to.rightY + up * to.upY,
+                pivot[2] + forward * to.forwardZ + up * to.upZ, to.yaw, to.pitch);
+    }
+
+    private void zoom(int x, int y, double steps) {
+        final double distance = getPivot(x, y)[3];
+        final double[] direction = getDirection(x, y);
+        final double amount = (steps > 0)
+                ? Math.max(distance - 3.0, 0.0) * (1.0 - Math.pow(0.8, steps))
+                : -Math.max(distance, 10.0) * (Math.pow(1.25, -steps) - 1.0);
+        setCamera(camera.x + direction[0] * amount, camera.y + direction[1] * amount, camera.z + direction[2] * amount, camera.yaw, camera.pitch);
+    }
+
+    private void moveByKeys() {
+        final long now = System.nanoTime();
+        final double seconds = Math.min((now - lastMove) / 1e9, 0.1);
+        lastMove = now;
+        if (pressedKeys.isEmpty()) {
+            moveTimer.stop();
+            return;
+        }
+        final int forward = getAxis(VK_W, VK_UP) - getAxis(VK_S, VK_DOWN), right = getAxis(VK_D, VK_RIGHT) - getAxis(VK_A, VK_LEFT);
+        final int up = (getAxis(VK_E, VK_SPACE) - getAxis(VK_Q, VK_Q)) * (upsideDown ? -1 : 1);
+        // Move faster when higher up
+        final int ground = dimension.getIntHeightAt((int) Math.floor(camera.x), (int) Math.floor(camera.y), dimension.getMinHeight());
+        final double speed = clamp((camera.z - ground) * 1.2, 20.0, 400.0) * (fast ? 3.0 : 1.0) * seconds;
+        setCamera(camera.x + (Math.sin(camera.yaw) * forward + camera.rightX * right) * speed,
+                camera.y + (-Math.cos(camera.yaw) * forward + camera.rightY * right) * speed,
+                camera.z + up * speed * 0.7, camera.yaw, camera.pitch);
+    }
+
+    private int getAxis(int key1, int key2) {
+        return (pressedKeys.contains(key1) || pressedKeys.contains(key2)) ? 1 : 0;
+    }
+
+    // Terrain
+
+    /**
+     * Collect the available tiles around the camera and have missing ones loaded.
+     *
+     * @param force Whether to do so even if it was done very recently.
+     */
+    private void updateScene(boolean force) {
+        final Camera camera = this.camera;
+        final int size = tileRadius * 2 + 1;
+        final int firstX = ((int) Math.floor(camera.x) >> TILE_SIZE_BITS) - tileRadius, firstY = ((int) Math.floor(camera.y) >> TILE_SIZE_BITS) - tileRadius;
+        synchronized (lock) {
+            if ((scene.size == size) && (scene.tileX == firstX) && (scene.tileY == firstY)
+                    // Don't do this for every tile while many are being loaded
+                    && ((! tilesChanged) || ((! force) && (System.nanoTime() - lastSceneUpdate < SCENE_UPDATE_INTERVAL)))) {
+                return;
+            }
+        }
+        // The dimension has its own lock, and may notify us while holding it, so don't invoke it while holding ours
+        final boolean[] present = new boolean[size * size];
+        for (int i = 0; i < present.length; i++) {
+            present[i] = dimension.isTilePresent(firstX + i % size, firstY + i / size);
+        }
+        synchronized (lock) {
+            tilesChanged = false;
+            lastSceneUpdate = System.nanoTime();
+            if ((scene.tileX != firstX) || (scene.tileY != firstY)) {
+                // Other tiles are the nearest now
+                nextTiles.clear();
+            }
+            loadedTiles.keySet().removeIf(coords -> ! isInRange(coords, firstX, firstY, size));
+            editedTiles.keySet().removeIf(coords -> ! isInRange(coords, firstX, firstY, size));
+            staleTiles.removeIf(coords -> ! isInRange(coords, firstX, firstY, size));
+            shownTiles.keySet().removeIf(coords -> ! isInRange(coords, firstX, firstY, size));
+            unmergedTiles.removeIf(coords -> ! isInRange(coords, firstX, firstY, size));
+            final int objectsMargin = tileRadius - objectRadius, objectsSize = objectRadius * 2 + 1;
+            // Keep one more row, to avoid reloading objects when going back and forth
+            for (Iterator<Point> i = loadedObjects.keySet().iterator(); i.hasNext(); ) {
+                final Point coords = i.next();
+                if (! isInRange(coords, firstX + objectsMargin - 1, firstY + objectsMargin - 1, objectsSize + 2)) {
+                    i.remove();
+                    addUnmergedTiles(coords);
+                }
+            }
+            staleObjects.removeIf(coords -> ! isInRange(coords, firstX + objectsMargin - 1, firstY + objectsMargin - 1, objectsSize + 2));
+            final TerrainTile[] tiles = new TerrainTile[size * size];
+            for (int y = 0; y < size; y++) {
+                for (int x = 0; x < size; x++) {
+                    final Point coords = new Point(firstX + x, firstY + y);
+                    if (present[x + y * size] && isInRange(coords, firstX + objectsMargin, firstY + objectsMargin, objectsSize)
+                            && (! loadedObjects.containsKey(coords)) && (! loadingObjects.contains(coords))) {
+                        staleObjects.add(coords);
+                    }
+                    final TerrainTile tile = shownTiles.get(coords);
+                    if (tile != null) {
+                        tiles[x + y * size] = tile;
+                        final int distance = Math.max(Math.abs(x - tileRadius), Math.abs(y - tileRadius)), lod = getLod(coords, distance);
+                        // Keep details a bit longer, to avoid loading tiles again and again when going back and forth
+                        if (((lod < tile.lod) || (getLod(distance - 2) > tile.lod) || showsOutlines(coords, distance - 1, tile.lod)) && (! loadingTiles.contains(coords))) {
+                            staleTiles.add(coords);
+                        }
+                    } else if ((! loadingTiles.contains(coords)) && present[x + y * size]) {
+                        staleTiles.add(coords);
+                    }
+                }
+            }
+            final boolean wereObjectsMissing = objectsMissing;
+            objectsMissing = false;
+            for (Point coords: missingObjects) {
+                if (isInRange(coords, firstX + objectsMargin, firstY + objectsMargin, objectsSize)) {
+                    objectsMissing = true;
+                    break;
+                }
+            }
+            if (objectsMissing != wereObjectsMissing) {
+                repaint();
+            }
+            scene = new Scene(firstX, firstY, size, tiles, dimension.getMinHeight(), tileRadius * TILE_SIZE);
+            lock.notifyAll();
+        }
+    }
+
+    /**
+     * Get the level of detail of the tiles at a distance from the camera.
+     */
+    private int getLod(int tileDistance) {
+        return (tileDistance <= detailRadius) ? 0 : ((tileDistance <= detailRadius * 2) ? 2 : 3);
+    }
+
+    private int getLod(Point coords, int tileDistance) {
+        final int lod = getLod(tileDistance);
+        return showsOutlines(coords, tileDistance, lod) ? 2 : lod;
+    }
+
+    /**
+     * Whether to leave out the details of a tile that would otherwise have them, because it is too far away for objects, and
+     * there are buildings on it of which the outlines can only be shown on a tile without details.
+     */
+    private boolean showsOutlines(Point coords, int tileDistance, int lod) {
+        return (lod == 0) && (tileDistance > objectRadius) && buildingTiles.contains(coords);
+    }
+
+    private int getLod(Point coords) {
+        final Camera camera = this.camera;
+        return getLod(coords, Math.max(Math.abs(coords.x - ((int) Math.floor(camera.x) >> TILE_SIZE_BITS)), Math.abs(coords.y - ((int) Math.floor(camera.y) >> TILE_SIZE_BITS))));
+    }
+
+    private static boolean isInRange(Point coords, int firstX, int firstY, int size) {
+        return (coords.x >= firstX) && (coords.y >= firstY) && (coords.x < firstX + size) && (coords.y < firstY + size);
+    }
+
+    /**
+     * Load the terrain and then the objects on it, nearest first, until the session ends.
+     */
+    private void loadTiles(int session) {
+        TerrainTile.Builder terrainBuilder = null;
+        TileObjects.Builder objectsBuilder = null;
+        int terrainVersion = -1, objectsVersion = -1;
+        while (true) {
+            Point coords;
+            boolean loadTerrain = false, loadObjects = false;
+            final int version;
+            synchronized (lock) {
+                while (true) {
+                    if (session != currentSession) {
+                        return;
+                    }
+                    final long delay = processEdits();
+                    if ((coords = getNextStaleTile()) != null) {
+                        loadTerrain = true;
+                        staleTiles.remove(coords);
+                        loadingTiles.add(coords);
+                        break;
+                    } else if ((coords = getNearestTile(unmergedTiles, loadingTiles)) != null) {
+                        unmergedTiles.remove(coords);
+                        loadingTiles.add(coords);
+                        break;
+                    }
+                    coords = getNearestTile(staleObjects, loadingObjects);
+                    final boolean room = (coords == null) || makeRoomForObjects(coords);
+                    if ((! room) || staleObjects.isEmpty()) {
+                        setObjectsLeftOut(! room);
+                    }
+                    if ((coords != null) && room) {
+                        loadObjects = true;
+                        staleObjects.remove(coords);
+                        loadingObjects.add(coords);
+                        break;
+                    }
+                    try {
+                        // Zero means until notified
+                        lock.wait(delay);
+                    } catch (InterruptedException e) {
+                        return;
+                    }
+                }
+                version = settingsVersion;
+            }
+
+            if (loadObjects) {
+                TileObjects objects = TileObjects.EMPTY;
+                try {
+                    if (version != objectsVersion) {
+                        objectsBuilder = new TileObjects.Builder(dimension, palette, layerVisibility, hiddenLayers);
+                        objectsVersion = version;
+                    }
+                    final Tile tile = dimension.getTile(coords);
+                    if (tile != null) {
+                        objects = objectsBuilder.build(tile);
+                    }
+                } catch (RuntimeException e) {
+                    logger.error("Could not prepare the objects on tile {},{} for the 3D view", coords.x, coords.y, e);
+                }
+                synchronized (lock) {
+                    if (session != currentSession) {
+                        return;
+                    }
+                    loadingObjects.remove(coords);
+                    loadedObjects.put(coords, objects);
+                    addUnmergedTiles(coords);
+                    lock.notifyAll();
+                }
+                continue;
+            }
+
+            TerrainTile terrainTile = null;
+            if (loadTerrain) {
+                try {
+                    if (version != terrainVersion) {
+                        terrainBuilder = new TerrainTile.Builder(dimension, colourScheme, palette, customBiomeManager, layerVisibility, hiddenLayers);
+                        terrainVersion = version;
+                    }
+                    final Tile tile = dimension.getTile(coords);
+                    if (tile != null) {
+                        int lod = getLod(coords);
+                        if ((lod == 0) && (! buildingTiles.contains(coords)) && terrainBuilder.hasBuildings(coords.x, coords.y)) {
+                            buildingTiles.add(coords);
+                            lod = getLod(coords);
+                        }
+                        terrainTile = (lod == 0) ? terrainBuilder.build(tile) : terrainBuilder.buildCoarse(tile, lod);
+                    }
+                } catch (RuntimeException e) {
+                    logger.error("Could not prepare tile {},{} for the 3D view", coords.x, coords.y, e);
+                    // Leave a hole, rather than trying again and again
+                    terrainTile = TerrainTile.createEmpty(dimension.getMinHeight(), getLod(coords));
+                }
+            }
+
+            // Put the objects from this tile and the ones around it on the terrain
+            final List<long[]> blocks = new ArrayList<>();
+            final boolean hidePatterns;
+            synchronized (lock) {
+                if (session != currentSession) {
+                    return;
+                }
+                if (! loadTerrain) {
+                    terrainTile = loadedTiles.get(coords);
+                }
+                final TileObjects ownObjects = loadedObjects.get(coords);
+                hidePatterns = ownObjects != null;
+                if (hidePatterns && (ownObjects.getBlocks(0, 0) != null)) {
+                    blocks.add(ownObjects.getBlocks(0, 0));
+                }
+                for (int dy = -1; dy <= 1; dy++) {
+                    for (int dx = -1; dx <= 1; dx++) {
+                        final TileObjects objects = ((dx != 0) || (dy != 0)) ? loadedObjects.get(new Point(coords.x + dx, coords.y + dy)) : null;
+                        if ((objects != null) && (objects.getBlocks(-dx, -dy) != null)) {
+                            blocks.add(objects.getBlocks(-dx, -dy));
+                        }
+                    }
+                }
+            }
+            TerrainTile shownTile = terrainTile;
+            if ((terrainTile != null) && (terrainTile.lod == 0) && (hidePatterns || (! blocks.isEmpty()))) {
+                try {
+                    shownTile = terrainTile.withObjects(palette, blocks, hidePatterns, dimension.getMinHeight());
+                } catch (RuntimeException e) {
+                    logger.error("Could not show the objects on tile {},{} in the 3D view", coords.x, coords.y, e);
+                }
+            }
+            synchronized (lock) {
+                if (session != currentSession) {
+                    return;
+                }
+                loadingTiles.remove(coords);
+                if (terrainTile != null) {
+                    loadedTiles.put(coords, terrainTile);
+                    shownTiles.put(coords, shownTile);
+                }
+                tilesChanged = true;
+                // This tile may have been marked again in the meantime
+                lock.notifyAll();
+            }
+            requestRender();
+        }
+    }
+
+    /**
+     * If the objects take up too much memory, try to make room by removing the ones furthest from the camera.
+     *
+     * @return {@code true} if there is room for the objects of the specified tile.
+     */
+    private boolean makeRoomForObjects(Point coords) {
+        if (loadedObjects.containsKey(coords)) {
+            // They are being replaced
+            return true;
+        }
+        long memoryUse = 0;
+        for (TileObjects objects: loadedObjects.values()) {
+            memoryUse += objects.getMemoryUse();
+        }
+        while (memoryUse > maxObjectMemory) {
+            Point furthest = null;
+            // Only if they are clearly further away, to avoid replacing objects over and over
+            double furthestDistance = getDistance(coords) + TILE_SIZE;
+            for (Point loadedCoords: loadedObjects.keySet()) {
+                if (getDistance(loadedCoords) > furthestDistance) {
+                    furthest = loadedCoords;
+                    furthestDistance = getDistance(loadedCoords);
+                }
+            }
+            if (furthest == null) {
+                return false;
+            }
+            memoryUse -= loadedObjects.remove(furthest).getMemoryUse();
+            addUnmergedTiles(furthest);
+        }
+        return true;
+    }
+
+    private void findMissingObjects() {
+        final Configuration config = Configuration.getInstance();
+        final ExistingMap existingMap = dimension.getAnchor().equals(Dimension.Anchor.NORMAL_DETAIL) ? ExistingMap.get(dimension.getWorld()) : null;
+        final boolean shown = (config == null) || config.isThreeDeeExistingPlants() || config.isThreeDeeExistingBuildings();
+        missingObjects = ((existingMap != null) && shown) ? existingMap.getMissingObjects() : Collections.emptySet();
+    }
+
+    private void setObjectsLeftOut(boolean objectsLeftOut) {
+        if (objectsLeftOut != this.objectsLeftOut) {
+            this.objectsLeftOut = objectsLeftOut;
+            repaint();
+        }
+    }
+
+    private double getDistance(Point coords) {
+        return Math.hypot((coords.x + 0.5) * TILE_SIZE - camera.x, (coords.y + 0.5) * TILE_SIZE - camera.y);
+    }
+
+    /**
+     * Mark the tiles on which there may be objects from a tile.
+     */
+    private void addUnmergedTiles(Point coords) {
+        for (int dy = -1; dy <= 1; dy++) {
+            for (int dx = -1; dx <= 1; dx++) {
+                final Point neighbour = new Point(coords.x + dx, coords.y + dy);
+                if (loadedTiles.containsKey(neighbour) || loadingTiles.contains(neighbour)) {
+                    unmergedTiles.add(neighbour);
+                }
+            }
+        }
+    }
+
+    /**
+     * Get the nearest tile that has to be loaded. There may be very many, so this doesn't look at all of them every time.
+     */
+    private Point getNextStaleTile() {
+        while (true) {
+            Point coords;
+            while ((coords = nextTiles.poll()) != null) {
+                if (staleTiles.contains(coords) && (! loadingTiles.contains(coords))) {
+                    return coords;
+                }
+            }
+            if (staleTiles.isEmpty() || loadingTiles.containsAll(staleTiles)) {
+                return null;
+            }
+            final Camera camera = this.camera;
+            staleTiles.stream().filter(tile -> ! loadingTiles.contains(tile))
+                    .map(tile -> new AbstractMap.SimpleEntry<>(tile, Math.hypot((tile.x + 0.5) * TILE_SIZE - camera.x, (tile.y + 0.5) * TILE_SIZE - camera.y)))
+                    .sorted(Comparator.comparingDouble(AbstractMap.SimpleEntry::getValue)).limit(Math.max(staleTiles.size() / 8, 32)).forEach(entry -> nextTiles.add(entry.getKey()));
+        }
+    }
+
+    private Point getNearestTile(Set<Point> tiles, Set<Point> excludedTiles) {
+        Point nearest = null;
+        double nearestDistance = Double.MAX_VALUE;
+        for (Point coords: tiles) {
+            final double distance = getDistance(coords);
+            if ((distance < nearestDistance) && (! excludedTiles.contains(coords))) {
+                nearest = coords;
+                nearestDistance = distance;
+            }
+        }
+        return nearest;
+    }
+
+    private void tileChanged(Tile tile, boolean shapeChanged) {
+        synchronized (lock) {
+            final Point tileCoords = new Point(tile.getX(), tile.getY());
+            tileEdited(tileCoords, true);
+            if (shapeChanged) {
+                // The sides of blocks on the edges of adjacent tiles may have become visible
+                for (int[] offset: new int[][] {{-1, 0}, {1, 0}, {0, -1}, {0, 1}}) {
+                    final Point coords = new Point(tile.getX() + offset[0], tile.getY() + offset[1]);
+                    if (loadedTiles.containsKey(coords)) {
+                        tileEdited(coords, false);
+                    }
+                }
+            }
+            lock.notifyAll();
+        }
+    }
+
+    /**
+     * Schedule a tile to be updated. While the user is painting the same tiles change many times per second, so wait for
+     * a pause.
+     */
+    private void tileEdited(Point coords, boolean objectsChanged) {
+        if (! (loadedTiles.containsKey(coords) || loadingTiles.contains(coords))) {
+            // Not visible yet, so show it as soon as possible
+            staleTiles.add(coords);
+            return;
+        }
+        final long now = System.nanoTime() / 1_000_000;
+        final Edit edit = editedTiles.computeIfAbsent(coords, key -> new Edit(now));
+        edit.last = now;
+        edit.objectsChanged |= objectsChanged;
+    }
+
+    /**
+     * Have the edited tiles updated for which it is time.
+     *
+     * @return The number of milliseconds until the next tile has to be updated, or zero if there are none.
+     */
+    private long processEdits() {
+        if (editedTiles.isEmpty()) {
+            return 0;
+        }
+        final long now = System.nanoTime() / 1_000_000;
+        long delay = Long.MAX_VALUE;
+        // What is being edited comes first
+        nextTiles.clear();
+        for (Iterator<Map.Entry<Point, Edit>> i = editedTiles.entrySet().iterator(); i.hasNext(); ) {
+            final Map.Entry<Point, Edit> entry = i.next();
+            final Point coords = entry.getKey();
+            final Edit edit = entry.getValue();
+            final long untilPause = edit.last + EDIT_PAUSE - now, untilUpdate = edit.updated + EDIT_UPDATE_INTERVAL - now;
+            if (untilPause <= 0) {
+                staleTiles.add(coords);
+                if (edit.objectsChanged && (loadedObjects.containsKey(coords) || loadingObjects.contains(coords))) {
+                    staleObjects.add(coords);
+                }
+                i.remove();
+                continue;
+            } else if (untilUpdate <= 0) {
+                // The user is still painting. Show the terrain, which is quick, but not yet the objects
+                staleTiles.add(coords);
+                edit.updated = now;
+            }
+            delay = Math.min(delay, Math.min(untilPause, edit.updated + EDIT_UPDATE_INTERVAL - now));
+        }
+        return (delay != Long.MAX_VALUE) ? Math.max(delay, 1) : 0;
+    }
+
+    // Rendering
+
+    private void requestRender() {
+        synchronized (lock) {
+            frameVersion++;
+            lock.notifyAll();
+        }
+    }
+
+    /**
+     * Render frames until the session ends. While things are changing the resolution is adjusted to the speed of the
+     * computer; afterwards the frame is rendered again at full resolution with anti-aliasing.
+     */
+    private void renderFrames(int session) {
+        long renderedVersion = -1;
+        boolean refined = false;
+        double scale = 2.0;
+        final GpuRenderer gpuRenderer = new GpuRenderer(palette, waterColour, skyColour, horizonColour);
+        try {
+            while (true) {
+                final long version;
+                final boolean refine;
+                synchronized (lock) {
+                    try {
+                        if ((frameVersion == renderedVersion) && (! refined)) {
+                            lock.wait(REFINE_DELAY);
+                        }
+                        while ((session == currentSession) && (frameVersion == renderedVersion) && refined) {
+                            lock.wait();
+                        }
+                    } catch (InterruptedException e) {
+                        return;
+                    }
+                    if (session != currentSession) {
+                        return;
+                    }
+                    version = frameVersion;
+                    refine = version == renderedVersion;
+                }
+                final int width = getWidth(), height = getHeight();
+                if ((width <= 0) || (height <= 0)) {
+                    renderedVersion = version;
+                    refined = true;
+                    continue;
+                }
+                try {
+                    // Make sure that nothing is missing from the last frame
+                    updateScene(refine);
+                    final double divisor = refine ? 1.0 : scale;
+                    final int imageWidth = Math.max((int) (width / divisor), 1), imageHeight = Math.max((int) (height / divisor), 1);
+                    final BufferedImage image = new BufferedImage(imageWidth, imageHeight, BufferedImage.TYPE_INT_RGB);
+                    final long start = System.nanoTime();
+                    final boolean completed = render(gpuRenderer, ((DataBufferInt) image.getRaster().getDataBuffer()).getData(), imageWidth, imageHeight,
+                            refine, () -> (refine && (frameVersion != version)) || (session != currentSession));
+                    if (completed) {
+                        frame = image;
+                        repaint();
+                        if (! refine) {
+                            // The rendering time is proportional to the number of pixels
+                            final double duration = (System.nanoTime() - start) / 1e6;
+                            scale = clamp(scale * Math.sqrt(clamp(duration / TARGET_FRAME_TIMES[quality], 0.5, 2.0)), 1.0, 5.0);
+                        }
+                    }
+                    refined = refine && completed;
+                } catch (RuntimeException e) {
+                    logger.error("Could not render the 3D view", e);
+                    refined = true;
+                }
+                renderedVersion = version;
+            }
+        } finally {
+            gpuRenderer.dispose();
+        }
+    }
+
+    /**
+     * Render a frame on the graphics card, or if that is not possible, on the processor.
+     */
+    private boolean render(GpuRenderer gpuRenderer, int[] buffer, int width, int height, boolean refine, BooleanSupplier cancelled) {
+        final int samples = refine ? REFINE_SAMPLES[quality] : 1;
+        if (graphicsCard && (GpuRenderer.getProblem() == null)) {
+            try {
+                final boolean completed = gpuRenderer.render(scene, camera, buffer, width, height, samples, renderer.isTextures(), renderer.isShadows(), refine, cancelled);
+                gpuDetailRadius = gpuRenderer.getDetailRadius();
+                gpuTilesMissing = gpuRenderer.isTilesMissing();
+                return completed;
+            } catch (GpuRenderer.GpuException e) {
+                // This has already been logged
+                repaint();
+            }
+        }
+        return renderer.render(scene, camera, buffer, width, height, samples, cancelled);
+    }
+
+    private static void startThread(String name, Runnable task) {
+        final Thread thread = new Thread(task, name);
+        thread.setDaemon(true);
+        thread.setPriority(Thread.NORM_PRIORITY - 1);
+        thread.start();
+    }
+
+    private static double clamp(double value, double min, double max) {
+        return Math.max(min, Math.min(value, max));
+    }
+
+    // Dimension.Listener
+
+    @Override
+    public void tilesAdded(Dimension dimension, Set<Tile> tiles) {
+        tiles.forEach(tile -> {
+            tile.addListener(this);
+            tileChanged(tile, true);
+        });
+    }
+
+    @Override
+    public void tilesRemoved(Dimension dimension, Set<Tile> tiles) {
+        synchronized (lock) {
+            tiles.forEach(tile -> {
+                tile.removeListener(this);
+                tileChanged(tile, true);
+                final Point coords = new Point(tile.getX(), tile.getY());
+                staleTiles.remove(coords);
+                editedTiles.remove(coords);
+                loadedTiles.remove(coords);
+                shownTiles.remove(coords);
+                staleObjects.remove(coords);
+                if (loadedObjects.remove(coords) != null) {
+                    addUnmergedTiles(coords);
+                }
+            });
+            tilesChanged = true;
+        }
+        requestRender();
+    }
+
+    @Override public void overlayAdded(Dimension dimension, int index, Overlay overlay) {}
+    @Override public void overlayRemoved(Dimension dimension, int index, Overlay overlay) {}
+
+    // Tile.Listener
+
+    @Override
+    public void heightMapChanged(Tile tile) {
+        tileChanged(tile, true);
+    }
+
+    @Override
+    public void terrainChanged(Tile tile) {
+        tileChanged(tile, false);
+    }
+
+    @Override
+    public void waterLevelChanged(Tile tile) {
+        tileChanged(tile, true);
+    }
+
+    @Override
+    public void layerDataChanged(Tile tile, Set<Layer> changedLayers) {
+        for (Layer layer: changedLayers) {
+            if ((layerVisibility == SYNC)
+                    || (layer instanceof org.pepsoft.worldpainter.layers.Void)
+                    || ((layerVisibility == SURFACE) && (! Tile3DRenderer.DEFAULT_HIDDEN_LAYERS.contains(layer)))) {
+                tileChanged(tile, layer instanceof org.pepsoft.worldpainter.layers.Void);
+            }
+        }
+    }
+
+    @Override
+    public void allBitLayerDataChanged(Tile tile) {
+        tileChanged(tile, true);
+    }
+
+    @Override
+    public void allNonBitlayerDataChanged(Tile tile) {
+        tileChanged(tile, false);
+    }
+
+    @Override
+    public void seedsChanged(Tile tile) {
+        // Seeds are not shown
+    }
+
+    private final Dimension dimension;
+    private final ColourScheme colourScheme;
+    private final CustomBiomeManager customBiomeManager;
+    private final BlockPalette palette;
+    private final PerspectiveRenderer renderer;
+    private final int waterColour, skyColour, horizonColour;
+    /** Whether to use the graphics card, if possible. */
+    private volatile boolean graphicsCard = true;
+    /** The number of tiles in each direction for which there is room for the details on the graphics card. */
+    private volatile int gpuDetailRadius = Integer.MAX_VALUE;
+    private volatile boolean gpuTilesMissing;
+    private final boolean upsideDown;
+    private final int tileRadius, detailRadius, objectRadius;
+    /** The tiles for which it is not known what stands on them on the server. */
+    private volatile Set<Point> missingObjects = Collections.emptySet();
+    /** The tiles on which there are buildings that were on the server, as far as is known. */
+    private final Set<Point> buildingTiles = ConcurrentHashMap.newKeySet();
+    private volatile boolean objectsLeftOut, objectsMissing;
+    private final long maxObjectMemory;
+    private final Set<Integer> pressedKeys = new HashSet<>();
+    private final Timer moveTimer = new Timer(15, e -> moveByKeys());
+    private long lastMove;
+    private boolean fast;
+
+    /** Guards the fields below, and is notified when any of them change. */
+    private final Object lock = new Object();
+    /** The terrain by itself, and combined with the objects on it. */
+    private final Map<Point, TerrainTile> loadedTiles = new HashMap<>(), shownTiles = new HashMap<>();
+    private final Map<Point, TileObjects> loadedObjects = new HashMap<>();
+    private final Set<Point> staleObjects = new HashSet<>(), loadingObjects = new HashSet<>();
+    /** Tiles of which the terrain has to be combined with the objects again. */
+    private final Set<Point> unmergedTiles = new HashSet<>();
+    private final Set<Point> staleTiles = new HashSet<>(), loadingTiles = new HashSet<>();
+    /** Tiles which have been changed recently and will become stale soon. */
+    private final Map<Point, Edit> editedTiles = new HashMap<>();
+    /** The nearest of the {@link #staleTiles}, in order of distance. May also contain others. */
+    private final Deque<Point> nextTiles = new ArrayDeque<>();
+    private boolean tilesChanged;
+    private long lastSceneUpdate = System.nanoTime() - SCENE_UPDATE_INTERVAL;
+    private int settingsVersion;
+    private volatile int currentSession;
+    private volatile long frameVersion;
+
+    private volatile LayerVisibilityMode layerVisibility;
+    private volatile Set<Layer> hiddenLayers;
+    private volatile Camera camera = new Camera(0, 0, 0, DEFAULT_YAW, DEFAULT_PITCH);
+    private volatile Scene scene;
+    private volatile BufferedImage frame;
+    private volatile int quality = 1;
+
+    private static final double DEFAULT_YAW = Math.toRadians(30), DEFAULT_PITCH = Math.toRadians(-35), MAX_PITCH = Math.toRadians(89);
+    private static final double DEFAULT_DISTANCE = 250;
+    private static final int BYTES_PER_TILE = 400_000, BYTES_PER_MIDDLE_TILE = 16_000, BYTES_PER_FAR_TILE = 4_800;
+    private static final int MAX_DETAIL_RADIUS = 24, MIN_OBJECT_RADIUS = 8, MAX_OBJECT_RADIUS = 16;
+    /** In nanoseconds. */
+    private static final long SCENE_UPDATE_INTERVAL = 100_000_000;
+    private static final int REFINE_DELAY = 150;
+    /** The number of milliseconds per frame to aim for while moving, and the anti-aliasing afterwards, per quality. */
+    private static final int[] TARGET_FRAME_TIMES = {16, 25, 45}, REFINE_SAMPLES = {1, 2, 3};
+    /** How long to wait for a pause while painting, and how often to show the terrain in the meantime, in milliseconds. */
+    private static final int EDIT_PAUSE = 250, EDIT_UPDATE_INTERVAL = 1000;
+    private static final int LOADER_THREADS = Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors() / 2));
+    private static final List<Integer> MOVEMENT_KEYS = Arrays.asList(VK_W, VK_A, VK_S, VK_D, VK_Q, VK_E, VK_SPACE, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT);
+    private static final Logger logger = LoggerFactory.getLogger(PerspectiveView.class);
+    private static final long serialVersionUID = 1L;
+
+    private static final class Edit {
+        Edit(long now) {
+            updated = now;
+        }
+
+        long last, updated;
+        boolean objectsChanged;
+    }
+
+    private final class MouseHandler extends MouseAdapter {
+        @Override
+        public void mousePressed(MouseEvent e) {
+            requestFocusInWindow();
+            previousX = e.getX();
+            previousY = e.getY();
+            pivot = SwingUtilities.isLeftMouseButton(e) ? getPivot(getWidth() / 2, getHeight() / 2) : getPivot(e.getX(), flip(e.getY()));
+        }
+
+        @Override
+        public void mouseDragged(MouseEvent e) {
+            final int dx = e.getX() - previousX, dy = (e.getY() - previousY) * (upsideDown ? -1 : 1);
+            previousX = e.getX();
+            previousY = e.getY();
+            if (pivot == null) {
+                return;
+            }
+            if (SwingUtilities.isLeftMouseButton(e)) {
+                orbit(pivot, dx * ROTATE_SPEED, -dy * ROTATE_SPEED);
+            } else {
+                // Move horizontally, such that the terrain follows the mouse
+                final double blocksPerPixel = pivot[3] * 2.0 * Math.tan(PerspectiveRenderer.FIELD_OF_VIEW / 2) / Math.max(getHeight(), 1);
+                final double right = -dx * blocksPerPixel, forward = dy * blocksPerPixel / Math.max(Math.abs(Math.sin(camera.pitch)), 0.35);
+                setCamera(camera.x + camera.rightX * right + Math.sin(camera.yaw) * forward,
+                        camera.y + camera.rightY * right - Math.cos(camera.yaw) * forward,
+                        camera.z, camera.yaw, camera.pitch);
+            }
+        }
+
+        @Override
+        public void mouseWheelMoved(MouseWheelEvent e) {
+            zoom(e.getX(), flip(e.getY()), -e.getPreciseWheelRotation());
+        }
+
+        private int flip(int y) {
+            return upsideDown ? getHeight() - 1 - y : y;
+        }
+
+        private int previousX, previousY;
+        private double[] pivot;
+
+        private static final double ROTATE_SPEED = 0.006;
+    }
+}

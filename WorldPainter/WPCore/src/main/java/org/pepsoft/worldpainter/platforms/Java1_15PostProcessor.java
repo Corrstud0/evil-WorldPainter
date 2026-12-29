@@ -9,6 +9,10 @@ import org.pepsoft.worldpainter.exporting.PostProcessor;
 import org.pepsoft.worldpainter.objects.MinecraftWorldObject;
 import org.pepsoft.worldpainter.platforms.JavaExportSettings.FloatMode;
 
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Set;
+
 import static org.pepsoft.minecraft.Constants.*;
 import static org.pepsoft.minecraft.Material.*;
 
@@ -93,9 +97,17 @@ public class Java1_15PostProcessor extends PostProcessor {
 //                    logger.warn("Non-bedrock block @ " + x + "," + y + ",0: " + BLOCKS[blockTypeAbove].name);
 //                }
                 final int columnMaxZ = Math.min(minecraftWorld.getHighestNonAirBlock(x, y), maxZ);
+                boolean groundBelow = false;
                 for (int z = minZ; z <= columnMaxZ; z++) {
                     Material material = materialAbove;
                     materialAbove = (z < worldMaxZ) ? minecraftWorld.getMaterialAt(x, y, z + 1) : AIR;
+                    // Most blocks are solid ground, for which there is nothing to do
+                    final boolean ground = isGround(material);
+                    if (ground && groundBelow) {
+                        materialBelow = material;
+                        continue;
+                    }
+                    groundBelow = ground;
                     if (((materialBelow.isNamedOneOf(MC_GRASS_BLOCK, MC_MYCELIUM, MC_FARMLAND, MC_DIRT_PATH, MC_GRASS_PATH)))
                             && (material.containsWater() || (material == ICE) || material.opaque)) {
                         // Covered grass, mycelium, tilled earth etc. blocks should be dirt
@@ -407,6 +419,10 @@ public class Java1_15PostProcessor extends PostProcessor {
                     for (int z = minZ + 1; z <= columnMaxZ; z++) {
                         Material material = materialAbove;
                         materialAbove = (z < worldMaxZ) ? minecraftWorld.getMaterialAt(x, y, z + 1) : AIR;
+                        if (isGround(material)) {
+                            materialBelow = material;
+                            continue;
+                        }
                         if (flowWater && containsAnyWater(material) && (! isWaterContained(minecraftWorld, x, y, z, materialBelow))) {
                             minecraftWorld.markForUpdateWorld(x, y, z);
                         } else if (flowLava && material.isNamed(MC_LAVA) && (! isLavaContained(minecraftWorld, x, y, z, materialBelow))) {
@@ -424,6 +440,14 @@ public class Java1_15PostProcessor extends PostProcessor {
         }
     }
 
+    /**
+     * Determine whether a material is one of the common ones that never need any processing by themselves, nor influence
+     * that of a similar material on top of them.
+     */
+    private static boolean isGround(Material material) {
+        return (material == STONE) || GROUND.contains(material);
+    }
+
     private static Material clearBlock(MinecraftWorld minecraftWorld, int x, int y, int z) {
         if (minecraftWorld.getMaterialAt(x, y, z).containsWater()) {
             minecraftWorld.setMaterialAt(x, y, z, STATIONARY_WATER);
@@ -433,4 +457,8 @@ public class Java1_15PostProcessor extends PostProcessor {
             return AIR;
         }
     }
+
+    private static final Set<Material> GROUND = new HashSet<>(Arrays.asList(STONE, GRANITE, DIORITE, ANDESITE, DEEPSLATE_Y, DIRT, BEDROCK,
+            COAL, COPPER_ORE, IRON_ORE, GOLD_ORE, LAPIS_LAZULI_ORE, REDSTONE_ORE, DIAMOND_ORE, EMERALD_ORE,
+            DEEPSLATE_COAL_ORE, DEEPSLATE_COPPER_ORE, DEEPSLATE_IRON_ORE, DEEPSLATE_GOLD_ORE, DEEPSLATE_LAPIS_ORE, DEEPSLATE_REDSTONE_ORE, DEEPSLATE_DIAMOND_ORE, DEEPSLATE_EMERALD_ORE));
 }

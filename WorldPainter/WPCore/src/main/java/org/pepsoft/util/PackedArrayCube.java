@@ -1,10 +1,17 @@
 package org.pepsoft.util;
 
 import java.lang.reflect.Array;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
 
 /**
  * A configurable-sized cube of values packed into a {@code long} array of indexes and a linear palette.
+ *
+ * <p>The values are also stored that way in memory, since an export needs a very large number of these. An index takes
+ * no space at all as long as all values are the same, and otherwise four, eight or sixteen bits.
+ *
+ * <p>This class is not thread safe, not even for changes to different values, except for concurrent reads.
  */
 public class PackedArrayCube<T> {
     /**
@@ -17,21 +24,22 @@ public class PackedArrayCube<T> {
      *                        seems that Minecraft 1.15 supports this, whereas Minecraft 1.16+ does not.
      * @param type            The type of values to be stored in the packed array cube.
      */
-    @SuppressWarnings("unchecked") // Guaranteed by Java library
     public PackedArrayCube(int size, int minimumWordSize, boolean straddleLongs, Class<T> type) {
         this.minimumWordSize = minimumWordSize;
         this.straddleLongs = straddleLongs;
         this.type = type;
-        bitsPerCoordinate = (int) Math.ceil(Math.log(size) / Math.log(2));
+        bitsPerCoordinate = getWordSize(size);
         arraySize = size * size * size;
-        values = (T[]) Array.newInstance(type, arraySize);
+        palette = createArray(1);
+        paletteSize = 1;
     }
 
     /**
      * Create a packed array cube of the specified size by unpacking an existing data array and palette.
      *
      * @param size            Length of one edge of the cube.
-     * @param data            The data array to unpack.
+     * @param data            The data array to unpack. It is not modified, but may be referenced by the new cube, so it
+     *                        should not be modified afterwards.
      * @param palette         The palette of values.
      * @param minimumWordSize The minimum word size for the packed data. In Minecraft this varies, from 4 for block
      *                        states (resulting in unnecessarily large arrays) to 1 for biomes.
@@ -49,73 +57,91 @@ public class PackedArrayCube<T> {
             }
         }
 
-        final int wordSize = Math.max(minimumWordSize, (int) Math.ceil(Math.log(palette.length) / Math.log(2)));
-        final int expectedPackedDataArrayLengthInBytes = wordSize * arraySize / 8;
-        final int dataArrayLengthInBytes = data.length * 8;
-        if (wordSize == 4) {
-            // Optimised special case
-            for (int w = 0; w < arraySize; w += 16) {
-                final long arrayValue = data[w >> 4];
-                values[w]      = palette[(int) (arrayValue  & 0x000000000000000fL)];
-                values[w +  1] = palette[(int) ((arrayValue & 0x00000000000000f0L) >>   4)];
-                values[w +  2] = palette[(int) ((arrayValue & 0x0000000000000f00L) >>   8)];
-                values[w +  3] = palette[(int) ((arrayValue & 0x000000000000f000L) >>  12)];
-                values[w +  4] = palette[(int) ((arrayValue & 0x00000000000f0000L) >>  16)];
-                values[w +  5] = palette[(int) ((arrayValue & 0x0000000000f00000L) >>  20)];
-                values[w +  6] = palette[(int) ((arrayValue & 0x000000000f000000L) >>  24)];
-                values[w +  7] = palette[(int) ((arrayValue & 0x00000000f0000000L) >>  28)];
-                values[w +  8] = palette[(int) ((arrayValue & 0x0000000f00000000L) >>  32)];
-                values[w +  9] = palette[(int) ((arrayValue & 0x000000f000000000L) >>  36)];
-                values[w + 10] = palette[(int) ((arrayValue & 0x00000f0000000000L) >>  40)];
-                values[w + 11] = palette[(int) ((arrayValue & 0x0000f00000000000L) >>  44)];
-                values[w + 12] = palette[(int) ((arrayValue & 0x000f000000000000L) >>  48)];
-                values[w + 13] = palette[(int) ((arrayValue & 0x00f0000000000000L) >>  52)];
-                values[w + 14] = palette[(int) ((arrayValue & 0x0f00000000000000L) >>  56)];
-                values[w + 15] = palette[(int) ((arrayValue & 0xf000000000000000L) >>> 60)];
-            }
-        } else if (dataArrayLengthInBytes != expectedPackedDataArrayLengthInBytes) {
-            // A weird format where the values are packed per long (leaving bits unused). Unpack each long individually
-            final long mask = (long) (Math.pow(2, wordSize)) - 1;
-            final int bitsInUse = (64 / wordSize) * wordSize;
-            int materialIndex = 0;
-            outer:
-            for (long packedData: data) {
-                for (int offset = 0; offset < bitsInUse; offset += wordSize) {
-                    values[materialIndex++] = palette[(int) ((packedData & (mask << offset)) >>> offset)];
-                    if (materialIndex >= arraySize) {
-                        // The last long was not fully used
-                        break outer;
-                    }
+        this.palette = createArray(palette.length);
+        System.arraycopy(palette, 0, this.palette, 0, palette.length);
+        paletteSize = palette.length;
+        final int wordSize = Math.max(minimumWordSize, getWordSize(palette.length));
+        if ((wordSize == 4) && (data.length == (arraySize >> 4))) {
+            // The same format as is used here
+            this.data = data;
+            dataShared = true;
+            setWordShift(2);
+            if (paletteSize < 16) {
+                for (int i = 0; i < arraySize; i++) {
+                    checkIndex(getIndex(i), palette.length);
                 }
+            }
+            return;
+        }
+
+        allocate();
+        final int expectedPackedDataArrayLengthInBytes = wordSize * arraySize / 8;
+        final long mask = (1L << wordSize) - 1;
+        if ((wordSize != 4) && ((data.length * 8) == expectedPackedDataArrayLengthInBytes)) {
+            // The values are packed without any gaps, and may therefore straddle two longs
+            for (int i = 0; i < arraySize; i++) {
+                final int bit = i * wordSize, shift = bit & 63;
+                long value = data[bit >> 6] >>> shift;
+                if (shift + wordSize > 64) {
+                    value |= data[(bit >> 6) + 1] << (64 - shift);
+                }
+                setIndex(i, checkIndex((int) (value & mask), palette.length));
             }
         } else {
-            final BitSet bitSet = BitSet.valueOf(data);
-            for (int w = 0; w < arraySize; w++) {
-                final int wordOffset = w * wordSize;
-                int index = 0;
-                for (int b = 0; b < wordSize; b++) {
-                    index |= bitSet.get(wordOffset + b) ? 1 << b : 0;
+            // A weird format where the values are packed per long (leaving bits unused)
+            final int wordsPerLong = 64 / wordSize, valueCount = (wordSize == 4) ? arraySize : Math.min(arraySize, data.length * wordsPerLong);
+            if (valueCount < arraySize) {
+                // The rest is empty
+                System.arraycopy(palette, 0, this.palette = createArray(palette.length + 1), 0, palette.length);
+                paletteSize = palette.length + 1;
+                allocate();
+                for (int i = valueCount; i < arraySize; i++) {
+                    setIndex(i, palette.length);
                 }
-                values[w] = palette[index];
+            }
+            for (int i = 0; i < valueCount; i++) {
+                setIndex(i, checkIndex((int) ((data[i / wordsPerLong] >>> ((i % wordsPerLong) * wordSize)) & mask), palette.length));
             }
         }
     }
 
     public T getValue(int x, int y, int z) {
-        return values[offset(x, y, z)];
+        return palette[getIndex(offset(x, y, z))];
     }
 
     public void setValue(int x, int y, int z, T value) {
-        values[offset(x, y, z)] = value;
+        int index = lastIndex;
+        if ((index >= paletteSize) || (palette[index] != value)) {
+            index = findOrAdd(value);
+            lastIndex = index;
+        }
+        if (data == null) {
+            if (index == 0) {
+                return;
+            }
+            allocate();
+        } else if (dataShared) {
+            data = data.clone();
+            dataShared = false;
+        }
+        setIndex(offset(x, y, z), index);
     }
 
     public void fill(T value) {
-        Arrays.fill(values, value);
+        palette = createArray(1);
+        palette[0] = value;
+        paletteSize = 1;
+        data = null;
+        dataShared = false;
+        setWordShift(0);
     }
 
     public boolean isEmpty() {
+        if (data == null) {
+            return palette[0] == null;
+        }
         for (int i = 0; i < arraySize; i++) {
-            if (values[i] != null) {
+            if (palette[getIndex(i)] != null) {
                 return false;
             }
         }
@@ -139,107 +165,181 @@ public class PackedArrayCube<T> {
      *                       one of the palette entries may be {@code null}.
      * @return The packed data.
      */
-    @SuppressWarnings("unchecked") // Guaranteed by Java library
     public PackedData pack(T nullSubstitute) {
-        // Create the palette. We have to do this first, because otherwise we don't know how many bits the indices will
-        // be and therefore how big to make the data array
-        final Map<T, Integer> reversePalette = new HashMap<>();
-        final List<T> palette = new LinkedList<>();
-        for (T value: values) {
-            if (value == null) {
-                value = nullSubstitute;
-            }
-            if (! reversePalette.containsKey(value)) {
-                reversePalette.put(value, palette.size());
-                palette.add(value);
+        // Create the palette, containing only the values that are actually in use, in the order in which they occur. We
+        // have to do this first, because otherwise we don't know how many bits the indices will be and therefore how
+        // big to make the data array
+        final List<T> packedPalette = new ArrayList<>();
+        final int[] packedIndices = new int[paletteSize];
+        Arrays.fill(packedIndices, -1);
+        for (int i = 0; i < arraySize; i++) {
+            final int index = getIndex(i);
+            if (packedIndices[index] == -1) {
+                final T value = (palette[index] == null) ? nullSubstitute : palette[index];
+                int packedIndex = packedPalette.indexOf(value);
+                if (packedIndex == -1) {
+                    packedIndex = packedPalette.size();
+                    packedPalette.add(value);
+                }
+                packedIndices[index] = packedIndex;
             }
         }
 
         // Create the data array and fill it, using the appropriate length palette indices so that it just fits
-        final int paletteIndexSize = Math.max((int) Math.ceil(Math.log(palette.size()) / Math.log(2)), minimumWordSize);
-        final long[] data;
-        if ((paletteIndexSize == 4) && ((values.length % 16) == 0)) {
-            // Optimised special case
-            data = new long[values.length >> 4];
-            for (int i = 0; i < values.length; i += 16) {
-                data[i >> 4] =
-                               reversePalette.get(substituteNull(values[i],      nullSubstitute))
-                    |         (reversePalette.get(substituteNull(values[i +  1], nullSubstitute))  <<  4)
-                    |         (reversePalette.get(substituteNull(values[i +  2], nullSubstitute))  <<  8)
-                    |         (reversePalette.get(substituteNull(values[i +  3], nullSubstitute))  << 12)
-                    |         (reversePalette.get(substituteNull(values[i +  4], nullSubstitute))  << 16)
-                    |         (reversePalette.get(substituteNull(values[i +  5], nullSubstitute))  << 20)
-                    |         (reversePalette.get(substituteNull(values[i +  6], nullSubstitute))  << 24)
-                    | ((long) (reversePalette.get(substituteNull(values[i +  7], nullSubstitute))) << 28)
-                    | ((long) (reversePalette.get(substituteNull(values[i +  8], nullSubstitute))) << 32)
-                    | ((long) (reversePalette.get(substituteNull(values[i +  9], nullSubstitute))) << 36)
-                    | ((long) (reversePalette.get(substituteNull(values[i + 10], nullSubstitute))) << 40)
-                    | ((long) (reversePalette.get(substituteNull(values[i + 11], nullSubstitute))) << 44)
-                    | ((long) (reversePalette.get(substituteNull(values[i + 12], nullSubstitute))) << 48)
-                    | ((long) (reversePalette.get(substituteNull(values[i + 13], nullSubstitute))) << 52)
-                    | ((long) (reversePalette.get(substituteNull(values[i + 14], nullSubstitute))) << 56)
-                    | ((long) (reversePalette.get(substituteNull(values[i + 15], nullSubstitute))) << 60);
+        final int packedWordSize = Math.max(getWordSize(packedPalette.size()), minimumWordSize);
+        final long[] packedData;
+        if (straddleLongs) {
+            packedData = new long[(arraySize * packedWordSize + 63) >> 6];
+            for (int i = 0; i < arraySize; i++) {
+                final long index = packedIndices[getIndex(i)];
+                final int bit = i * packedWordSize, shift = bit & 63;
+                packedData[bit >> 6] |= index << shift;
+                if (shift + packedWordSize > 64) {
+                    packedData[(bit >> 6) + 1] |= index >>> (64 - shift);
+                }
             }
         } else {
-            if (straddleLongs) {
-                final BitSet dataBits = new BitSet(arraySize * paletteIndexSize);
-                for (int i = 0; i < arraySize; i++) {
-                    final int offset = i * paletteIndexSize;
-                    final int index = reversePalette.get(substituteNull(values[i], nullSubstitute));
-                    for (int j = 0; j < paletteIndexSize; j++) {
-                        if ((index & (1 << j)) != 0) {
-                            dataBits.set(offset + j);
-                        }
-                    }
+            final int wordsPerLong = 64 / packedWordSize;
+            packedData = new long[(arraySize + wordsPerLong - 1) / wordsPerLong];
+            for (int i = 0, offset = 0; offset < arraySize; i++) {
+                long value = 0;
+                for (int shift = 0; (shift < wordsPerLong * packedWordSize) && (offset < arraySize); shift += packedWordSize) {
+                    value |= (long) packedIndices[getIndex(offset++)] << shift;
                 }
-                final long[] dataArray = dataBits.toLongArray();
-                // Pad with zeros if necessary TODOMC118 why?
-                final int requiredLength = 64 * paletteIndexSize; // TODOMC118 where does this 64 come from?
-                if (dataArray.length != requiredLength) {
-                    final long[] expandedArray = new long[requiredLength];
-                    System.arraycopy(dataArray, 0, expandedArray, 0, dataArray.length);
-                    data = expandedArray;
-                } else {
-                    data = dataArray;
-                }
-            } else {
-                final int wordsPerLong = 64 / paletteIndexSize;
-                final int dataSize = arraySize / wordsPerLong + (((arraySize % wordsPerLong) == 0) ? 0 : 1); // Round up
-                final BitSet dataBits = new BitSet(dataSize * 64);
-                for (int i = 0; i < arraySize; i++) {
-                    final int offset = (i / wordsPerLong) * 64 + (i % wordsPerLong) * paletteIndexSize;
-                    final int index = reversePalette.get(substituteNull(values[i], nullSubstitute));
-                    for (int j = 0; j < paletteIndexSize; j++) {
-                        if ((index & (1 << j)) != 0) {
-                            dataBits.set(offset + j);
-                        }
-                    }
-                }
-                final long[] dataArray = dataBits.toLongArray();
-                if (dataArray.length == dataSize) {
-                    data = dataArray;
-                } else {
-                    // If the last bits of the BitSet are zero, toLongArray() does not return those longs, but
-                    // Minecraft can't handle that
-                    data = Arrays.copyOf(dataArray, dataSize);
-                }
+                packedData[i] = value;
             }
         }
-        return new PackedData(data, palette.toArray((T[]) Array.newInstance(type, palette.size())));
+        return new PackedData(packedData, packedPalette.toArray(createArray(packedPalette.size())));
     }
 
     private int offset(int x, int y, int z) {
         return x | ((y | (z << bitsPerCoordinate)) << bitsPerCoordinate);
     }
 
-    private T substituteNull(T value, T nullSubstitute) {
-        return (value == null) ? nullSubstitute : value;
+    private int getIndex(int offset) {
+        final long[] data = this.data;
+        return (data == null) ? 0 : ((int) (data[offset >> longShift] >>> ((offset & longMask) << wordShift)) & wordMask);
+    }
+
+    private void setIndex(int offset, int index) {
+        final int shift = (offset & longMask) << wordShift;
+        data[offset >> longShift] = (data[offset >> longShift] & ~((long) wordMask << shift)) | ((long) index << shift);
+    }
+
+    private static int checkIndex(int index, int paletteSize) {
+        if (index >= paletteSize) {
+            throw new ArrayIndexOutOfBoundsException("Index " + index + " out of bounds for palette of length " + paletteSize);
+        }
+        return index;
+    }
+
+    /**
+     * Get the index in the palette of a value, adding it, and making room for it, if necessary.
+     */
+    private int findOrAdd(T value) {
+        for (int i = 0; i < paletteSize; i++) {
+            if (palette[i] == value) {
+                return i;
+            }
+        }
+        if (value != null) {
+            for (int i = 0; i < paletteSize; i++) {
+                if (value.equals(palette[i])) {
+                    return i;
+                }
+            }
+        }
+        if ((data != null) && (paletteSize > wordMask)) {
+            // Values that have been overwritten may still be in the palette. If there are only a few of those then don't
+            // bother, otherwise this might have to be done over and over again
+            removeUnused();
+            if (paletteSize > (wordMask + 1) / 4 * 3) {
+                widen();
+            }
+        }
+        if (paletteSize == palette.length) {
+            palette = Arrays.copyOf(palette, paletteSize * 2);
+        }
+        palette[paletteSize] = value;
+        return paletteSize++;
+    }
+
+    private void removeUnused() {
+        final int[] newIndices = new int[paletteSize];
+        Arrays.fill(newIndices, -1);
+        final T[] newPalette = createArray(palette.length);
+        final long[] newData = new long[data.length];
+        int newSize = 0;
+        for (int i = 0; i < arraySize; i++) {
+            final int index = getIndex(i);
+            if (newIndices[index] == -1) {
+                newPalette[newSize] = palette[index];
+                newIndices[index] = newSize++;
+            }
+            newData[i >> longShift] |= (long) newIndices[index] << ((i & longMask) << wordShift);
+        }
+        palette = newPalette;
+        paletteSize = newSize;
+        data = newData;
+        dataShared = false;
+    }
+
+    /**
+     * Double the size of the indices.
+     */
+    private void widen() {
+        final int[] indices = new int[arraySize];
+        for (int i = 0; i < arraySize; i++) {
+            indices[i] = getIndex(i);
+        }
+        setWordShift(wordShift + 1);
+        data = new long[(arraySize + longMask) >> longShift];
+        dataShared = false;
+        for (int i = 0; i < arraySize; i++) {
+            setIndex(i, indices[i]);
+        }
+    }
+
+    /**
+     * Create the indices, all of them zero, with room for at least the current palette.
+     */
+    private void allocate() {
+        setWordShift((paletteSize <= 16) ? 2 : ((paletteSize <= 256) ? 3 : 4));
+        data = new long[(arraySize + longMask) >> longShift];
+        dataShared = false;
+    }
+
+    private void setWordShift(int wordShift) {
+        this.wordShift = wordShift;
+        longShift = 6 - wordShift;
+        longMask = (1 << longShift) - 1;
+        wordMask = (1 << (1 << wordShift)) - 1;
+    }
+
+    @SuppressWarnings("unchecked") // Guaranteed by Java library
+    private T[] createArray(int length) {
+        return (T[]) Array.newInstance(type, length);
+    }
+
+    /**
+     * Get the number of bits needed to distinguish between a number of values.
+     */
+    private static int getWordSize(int valueCount) {
+        return (valueCount > 1) ? (32 - Integer.numberOfLeadingZeros(valueCount - 1)) : 0;
     }
 
     private final Class<T> type;
     private final int arraySize, minimumWordSize, bitsPerCoordinate;
     private final boolean straddleLongs;
-    private final T[] values;
+    /** The values that may be in use. */
+    private T[] palette;
+    private int paletteSize, lastIndex;
+    /** The indices in the palette, or {@code null} if all of them are zero. */
+    private long[] data;
+    /** Whether the indices belong to someone else, and should be copied before changing them. */
+    private boolean dataShared;
+    /** The size in bits of an index is {@code 1 << wordShift}, and the number of indices in a long {@code 1 << longShift}. */
+    private int wordShift, longShift, longMask, wordMask;
 
     public class PackedData {
         public PackedData(long[] data, T[] palette) {

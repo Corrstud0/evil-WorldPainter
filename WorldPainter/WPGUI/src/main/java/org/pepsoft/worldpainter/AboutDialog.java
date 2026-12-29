@@ -125,7 +125,7 @@ public class AboutDialog extends javax.swing.JDialog implements WindowListener {
             MessageFormat formatter = new MessageFormat(template);
             Configuration.DonationStatus donationStatus = Configuration.getInstance().getDonationStatus();
             return formatter.format(new Object[] {
-                Version.VERSION,
+                Version.VERSION + " (evil " + Version.RELEASE + ")",
                 (donationStatus != null)
                     ? donationStatus.ordinal()
                     : Configuration.DonationStatus.NO_THANK_YOU.ordinal(),

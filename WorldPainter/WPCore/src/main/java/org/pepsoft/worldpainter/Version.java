@@ -22,6 +22,8 @@ public class Version {
     
     public static final String VERSION;
     public static final String BUILD;
+    /** The version of this modified WorldPainter, as opposed to that of the original it is based on. */
+    public static final String RELEASE;
     public static final org.pepsoft.util.Version VERSION_OBJ;
 
     static {
@@ -30,6 +32,7 @@ public class Version {
             versionProps.load(Version.class.getResourceAsStream("/org.pepsoft.worldpainter.properties"));
             VERSION = versionProps.getProperty("org.pepsoft.worldpainter.version");
             BUILD = versionProps.getProperty("org.pepsoft.worldpainter.build");
+            RELEASE = versionProps.getProperty("org.pepsoft.worldpainter.release");
             VERSION_OBJ = org.pepsoft.util.Version.parse(VERSION);
         } catch (IOException e) {
             throw new RuntimeException("I/O error loading version number from classpath", e);

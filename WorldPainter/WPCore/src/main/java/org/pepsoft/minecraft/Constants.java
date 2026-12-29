@@ -662,6 +662,11 @@ public final class Constants {
     public static final String TAG_VERSION                 = "Version";
     public static final String TAG_LEVEL_NAME              = "LevelName";
     public static final String TAG_ID_                     = "id";
+    public static final String TAG_PROPERTIES_             = "properties";
+    public static final String TAG_STATUS_                 = "status";
+    public static final String TAG_RETROGEN_               = "retrogen";
+    public static final String TAG_TARGET_STATUS_          = "target_status";
+    public static final String TAG_STATUSES_TO_RERUN_      = "statuses_to_rerun";
     public static final String TAG_ID                      = "Id";
     public static final String TAG_POS                     = "Pos";
     public static final String TAG_POS_                    = "pos";

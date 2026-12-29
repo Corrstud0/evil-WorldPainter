@@ -526,7 +526,7 @@ public class JavaWorldMerger extends JavaWorldExporter { // TODO can this be mad
                                     logger.debug("Region " + regionCoords + " will be merged");
                                 }
                                 final Map<Point, Tile> tiles = tilesByRegion.get(regionCoords);
-                                executor.execute(() -> {
+                                executor.execute(limitMemory(combined, null, regionCoords, () -> {
                                     if (abort.get()) {
                                         return;
                                     }
@@ -580,7 +580,7 @@ public class JavaWorldMerger extends JavaWorldExporter { // TODO can this be mad
                                             progressReceiver1.exceptionThrown(t);
                                         }
                                     }
-                                });
+                                }));
                             } else {
                                 // Region only exists in existing world. Copy it to the new world
                                 final Map<DataType, File> regions = new HashMap<>();
@@ -616,7 +616,7 @@ public class JavaWorldMerger extends JavaWorldExporter { // TODO can this be mad
                             if (logger.isDebugEnabled()) {
                                 logger.debug("Region " + regionCoords + " does not exist in existing map and will be created as new");
                             }
-                            executor.execute(() -> {
+                            executor.execute(limitMemory(combined, null, regionCoords, () -> {
                                 if (abort.get()) {
                                     return;
                                 }
@@ -663,7 +663,7 @@ public class JavaWorldMerger extends JavaWorldExporter { // TODO can this be mad
                                         progressReceiver1.exceptionThrown(t);
                                     }
                                 }
-                            });
+                            }));
                         }
                     }
                     additionalRegions.forEach((coords, regions) -> {

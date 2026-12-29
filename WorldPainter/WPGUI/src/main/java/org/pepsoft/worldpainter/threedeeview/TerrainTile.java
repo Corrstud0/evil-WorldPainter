@@ -1,0 +1,746 @@
+package org.pepsoft.worldpainter.threedeeview;
+
+import org.pepsoft.minecraft.Material;
+import org.pepsoft.util.ColourUtils;
+import org.pepsoft.worldpainter.Dimension;
+import org.pepsoft.worldpainter.*;
+import org.pepsoft.worldpainter.biomeschemes.CustomBiomeManager;
+import org.pepsoft.worldpainter.layers.*;
+import org.pepsoft.worldpainter.layers.exporters.AnnotationsExporter;
+import org.pepsoft.worldpainter.sync.ExistingMap;
+import org.pepsoft.worldpainter.threedeeview.Tile3DRenderer.LayerVisibilityMode;
+
+import java.awt.image.BufferedImage;
+import java.awt.image.DataBufferInt;
+import java.util.*;
+import java.util.List;
+
+import static java.util.Collections.singleton;
+import static java.util.stream.Collectors.toSet;
+import static org.pepsoft.minecraft.Material.*;
+import static org.pepsoft.worldpainter.Constants.*;
+import static org.pepsoft.worldpainter.TileRenderer.FLUIDS_AS_LAYER;
+import static org.pepsoft.worldpainter.threedeeview.Tile3DRenderer.ALWAYS_HIDDEN_LAYERS;
+import static org.pepsoft.worldpainter.threedeeview.Tile3DRenderer.DEFAULT_HIDDEN_LAYERS;
+
+/**
+ * An immutable snapshot of the shape and colours of one tile, in a form that can be ray traced quickly by
+ * {@link PerspectiveRenderer}.
+ */
+final class TerrainTile {
+    // Use Builder
+    private TerrainTile() {
+        lod = 0;
+        sideColours = null;
+        tops = new short[TILE_SIZE * TILE_SIZE];
+        water = new short[TILE_SIZE * TILE_SIZE];
+        colours = new int[TILE_SIZE * TILE_SIZE];
+        columnMax = new short[TILE_SIZE * TILE_SIZE];
+        cellMax = new short[CELLS * CELLS];
+        stripOffsets = new int[TILE_SIZE * TILE_SIZE];
+        topMaterials = new short[TILE_SIZE * TILE_SIZE];
+    }
+
+    /**
+     * Create a tile with less detail.
+     */
+    private TerrainTile(int lod) {
+        this.lod = lod;
+        final int size = TILE_SIZE >> lod;
+        tops = new short[size * size];
+        water = new short[size * size];
+        colours = new int[size * size];
+        sideColours = new int[size * size];
+        columnMax = new short[size * size];
+        cellMax = new short[CELLS * CELLS];
+        stripOffsets = null;
+        topMaterials = null;
+    }
+
+    private TerrainTile(TerrainTile terrain, int[] colours, boolean hasObjects) {
+        lod = 0;
+        sideColours = null;
+        tops = terrain.tops;
+        water = terrain.water;
+        this.colours = colours;
+        columnMax = hasObjects ? terrain.columnMax.clone() : terrain.columnMax;
+        cellMax = hasObjects ? terrain.cellMax.clone() : terrain.cellMax;
+        max = terrain.max;
+        stripOffsets = terrain.stripOffsets;
+        strips = terrain.strips;
+        stripMaterials = terrain.stripMaterials;
+        stoneColour = terrain.stoneColour;
+        stoneMaterial = terrain.stoneMaterial;
+        topMaterials = hasObjects ? terrain.topMaterials.clone() : terrain.topMaterials;
+    }
+
+    static TerrainTile createEmpty(int minHeight, int lod) {
+        final TerrainTile result = (lod == 0) ? new TerrainTile() : new TerrainTile(lod);
+        Arrays.fill(result.tops, (short) (minHeight - 1));
+        Arrays.fill(result.water, Short.MIN_VALUE);
+        Arrays.fill(result.columnMax, (short) minHeight);
+        Arrays.fill(result.cellMax, (short) minHeight);
+        if (result.stripOffsets != null) {
+            Arrays.fill(result.stripOffsets, -1);
+        }
+        result.max = minHeight;
+        return result;
+    }
+
+    /**
+     * Create a version of this tile with trees and other objects on it.
+     *
+     * @param palette      The palette with which the blocks were created.
+     * @param blocks       The blocks from this and surrounding tiles, in order of precedence.
+     * @param hidePatterns Whether to hide the patterns with which the layers that contain the objects are painted on
+     *                     the terrain.
+     */
+    TerrainTile withObjects(BlockPalette palette, List<long[]> blocks, boolean hidePatterns, int minHeight) {
+        final int[] baseColours = (hidePatterns && (coloursWithoutPatterns != null)) ? coloursWithoutPatterns : colours;
+        final TerrainTile result = new TerrainTile(this, blocks.isEmpty() ? baseColours : baseColours.clone(), ! blocks.isEmpty());
+        if (blocks.isEmpty()) {
+            return result;
+        }
+
+        // Merge the blocks, keeping the first one if there are multiple in the same location
+        long[] merged = blocks.get(0);
+        for (int i = 1; i < blocks.size(); i++) {
+            merged = merge(merged, blocks.get(i));
+        }
+
+        final int[] offsets = new int[TILE_SIZE * TILE_SIZE];
+        Arrays.fill(offsets, -1);
+        int[] data = new int[merged.length * 2 + 16];
+        short[] materials = new short[data.length];
+        int length = 0;
+        final boolean[] covered = new boolean[TILE_SIZE * TILE_SIZE];
+        for (int start = 0, end; start < merged.length; start = end) {
+            final int index = TileObjects.getIndex(merged[start]);
+            end = start + 1;
+            while ((end < merged.length) && (TileObjects.getIndex(merged[end]) == index)) {
+                end++;
+            }
+            // Below the bottom of the world if there is no ground here, for instance because of the Void layer. There can
+            // still be something above that
+            final int surface = tops[index];
+            int first = start;
+            while ((first < end) && (TileObjects.getLevel(merged[first]) + minHeight <= surface)) {
+                if (TileObjects.getLevel(merged[first]) + minHeight == surface) {
+                    // Replaces the surface
+                    result.colours[index] = getBlock(palette, merged[first]) & 0xffffff;
+                    result.topMaterials[index] = (short) TileObjects.getMaterialId(merged[first]);
+                }
+                first++;
+            }
+            if (first == end) {
+                continue;
+            }
+            final int lowest = TileObjects.getLevel(merged[first]), highest = TileObjects.getLevel(merged[end - 1]);
+            final int count = highest - lowest + 1;
+            if (length + count + 2 > data.length) {
+                data = Arrays.copyOf(data, Math.max(data.length * 2, length + count + 2));
+                materials = Arrays.copyOf(materials, data.length);
+            }
+            offsets[index] = length;
+            data[length++] = lowest + minHeight;
+            data[length++] = count;
+            for (int i = first; i < end; i++) {
+                int block = getBlock(palette, merged[i]);
+                final int shape = block >>> 24, level = TileObjects.getLevel(merged[i]);
+                if (shape == BlockShapes.LEAVES) {
+                    // Less light reaches the lower leaves
+                    block = (block & 0xff000000) | ColourUtils.multiply(block & 0xffffff, 256 - Math.min(highest - level, 6) * 10);
+                }
+                if ((shape != BlockShapes.PLANT) && (shape != BlockShapes.FLOWER) && (shape != BlockShapes.CARPET)) {
+                    covered[index] = true;
+                }
+                data[length + level - lowest] = block;
+                materials[length + level - lowest] = (short) TileObjects.getMaterialId(merged[i]);
+            }
+            length += count;
+
+            final int cell = ((index & TILE_SIZE_MASK) >> CELL_BITS) + (index >> (TILE_SIZE_BITS + CELL_BITS)) * CELLS;
+            result.columnMax[index] = (short) Math.max(result.columnMax[index], highest + minHeight + 1);
+            result.cellMax[cell] = (short) Math.max(result.cellMax[cell], highest + minHeight + 1);
+            result.max = Math.max(result.max, highest + minHeight + 1);
+        }
+        if (length > 0) {
+            result.objectOffsets = offsets;
+            result.objects = Arrays.copyOf(data, length);
+            result.objectMaterials = Arrays.copyOf(materials, length);
+            addShadows(result.colours, covered);
+        }
+        return result;
+    }
+
+    /** Get the shape (in the highest eight bits) and colour of a block. */
+    private static int getBlock(BlockPalette palette, long encodedBlock) {
+        final int block = palette.getBlock(TileObjects.getMaterialId(encodedBlock)), brightness = TileObjects.getBrightness(encodedBlock);
+        return (brightness == 256) ? block : ((block & 0xff000000)
+                | (Math.min((((block >> 16) & 0xff) * brightness) >> 8, 255) << 16)
+                | (Math.min((((block >> 8) & 0xff) * brightness) >> 8, 255) << 8)
+                | Math.min(((block & 0xff) * brightness) >> 8, 255));
+    }
+
+    private static long[] merge(long[] blocks1, long[] blocks2) {
+        final long[] result = new long[blocks1.length + blocks2.length];
+        int i = 0, j = 0, length = 0;
+        while ((i < blocks1.length) || (j < blocks2.length)) {
+            final long location1 = (i < blocks1.length) ? blocks1[i] >>> 32 : Long.MAX_VALUE, location2 = (j < blocks2.length) ? blocks2[j] >>> 32 : Long.MAX_VALUE;
+            if (location1 <= location2) {
+                result[length++] = blocks1[i++];
+                if (location1 == location2) {
+                    j++;
+                }
+            } else {
+                result[length++] = blocks2[j++];
+            }
+        }
+        return (length < result.length) ? Arrays.copyOf(result, length) : result;
+    }
+
+    /**
+     * Darken the ground beneath and close to objects.
+     */
+    private static void addShadows(int[] colours, boolean[] covered) {
+        for (int y = 0; y < TILE_SIZE; y++) {
+            for (int x = 0; x < TILE_SIZE; x++) {
+                int count = 0, total = 0;
+                for (int y2 = Math.max(y - SHADOW_RADIUS, 0); y2 <= Math.min(y + SHADOW_RADIUS, TILE_SIZE - 1); y2++) {
+                    for (int x2 = Math.max(x - SHADOW_RADIUS, 0); x2 <= Math.min(x + SHADOW_RADIUS, TILE_SIZE - 1); x2++) {
+                        total++;
+                        if (covered[x2 | (y2 << TILE_SIZE_BITS)]) {
+                            count++;
+                        }
+                    }
+                }
+                if (count > 0) {
+                    final int index = x | (y << TILE_SIZE_BITS);
+                    colours[index] = ColourUtils.multiply(colours[index], 256 - 110 * count / total);
+                }
+            }
+        }
+    }
+
+    /** Get the colour of a block below the surface of a column. */
+    int getSideColour(int index, int z) {
+        if (sideColours != null) {
+            return sideColours[index];
+        }
+        final int offset = stripOffsets[index], depth = tops[index] - 1 - z;
+        return ((offset >= 0) && (depth < strips[offset])) ? strips[offset + 1 + depth] : stoneColour;
+    }
+
+    /** Get the number of the material of a block below the surface of a column. */
+    int getSideMaterial(int index, int z) {
+        final int offset = stripOffsets[index], depth = tops[index] - 1 - z;
+        return (((offset >= 0) && (depth < strips[offset])) ? stripMaterials[offset + 1 + depth] : stoneMaterial) & 0xffff;
+    }
+
+    /**
+     * The level of detail: zero for all details, otherwise the binary logarithm of the size of the columns in blocks. In
+     * that case there are no materials and objects. At most {@link #CELL_BITS}.
+     */
+    final int lod;
+    /** The colour of the sides per column, or {@code null} if this tile has all details. */
+    private final int[] sideColours;
+    /** The level of the highest solid block per column, or one below the bottom of the world if there is none. */
+    final short[] tops;
+    /** The level of the highest water block per column. Only relevant if higher than the top. */
+    final short[] water;
+    /** The colour of the highest solid block per column. */
+    final int[] colours;
+    /** The number in the palette of the material of the highest solid block per column. */
+    final short[] topMaterials;
+    /** The colours without the layers that are shown as objects, or {@code null} if there are none. */
+    private int[] coloursWithoutPatterns;
+    /** The top of the highest block, including water and objects, per column. */
+    final short[] columnMax;
+    /** The top of the highest block in every area of {@link #CELL_SIZE} by {@link #CELL_SIZE} blocks. */
+    final short[] cellMax;
+    /** The top of the highest block in the tile. */
+    int max;
+    /** Offset in {@link #strips} of the exposed side colours per column (first the count, then top to bottom), or -1. */
+    final int[] stripOffsets;
+    int[] strips;
+    /** The materials that go with {@link #strips}. */
+    short[] stripMaterials;
+    int stoneColour;
+    short stoneMaterial;
+    /** Offset in {@link #objects} of the blocks above the surface per column, or -1. {@code null} if there are none. */
+    int[] objectOffsets;
+    /**
+     * Blocks above the surface. Per column the level of the lowest block, the number of blocks and then from bottom to
+     * top the shape (in the highest eight bits; zero for no block) and colour of each block.
+     */
+    int[] objects;
+    /** The numbers in the palette of the materials of the blocks, at the same offsets as in {@link #objects}. */
+    short[] objectMaterials;
+
+    private static final int SHADOW_RADIUS = 2, MAX_GAP = 64;
+    static final int CELL_BITS = 3, CELL_SIZE = 1 << CELL_BITS, CELLS = TILE_SIZE / CELL_SIZE;
+
+    /**
+     * Creates {@link TerrainTile}s. Not thread safe.
+     */
+    static final class Builder {
+        Builder(Dimension dimension, ColourScheme colourScheme, BlockPalette palette, CustomBiomeManager customBiomeManager, LayerVisibilityMode layerVisibility, Set<Layer> hiddenLayers) {
+            this.dimension = dimension;
+            this.colourScheme = colourScheme;
+            this.palette = palette;
+            this.customBiomeManager = customBiomeManager;
+            this.layerVisibility = layerVisibility;
+            this.hiddenLayers = hiddenLayers;
+            minHeight = dimension.getMinHeight();
+            tileRenderer = createTileRenderer(dimension, colourScheme, customBiomeManager, layerVisibility, hiddenLayers, 0);
+            tileRendererWithoutPatterns = createTileRenderer(dimension, colourScheme, customBiomeManager, layerVisibility, hiddenLayers, 0);
+            hideFrost = (layerVisibility == LayerVisibilityMode.NONE) || ((layerVisibility == LayerVisibilityMode.SYNC) && hiddenLayers.contains(Frost.INSTANCE));
+            hideFluids = (layerVisibility == LayerVisibilityMode.SYNC) && hiddenLayers.contains(FLUIDS_AS_LAYER);
+            switch (dimension.getAnchor().dim) {
+                case DIM_NETHER:
+                    stoneColour = colourScheme.getColour(NETHERRACK);
+                    stoneMaterial = getId(NETHERRACK);
+                    break;
+                case DIM_END:
+                    stoneColour = colourScheme.getColour(END_STONE);
+                    stoneMaterial = getId(END_STONE);
+                    break;
+                default:
+                    stoneColour = colourScheme.getColour(STONE);
+                    stoneMaterial = getId(STONE);
+                    break;
+            }
+            waterColour = colourScheme.getColour(WATER);
+            lavaColour = colourScheme.getColour(LAVA);
+            iceColour = colourScheme.getColour(ICE);
+            platform = tileRenderer.getPlatform();
+            final Configuration config = Configuration.getInstance();
+            // This only exists for the surface
+            final ExistingMap surfaceMap = dimension.getAnchor().equals(Dimension.Anchor.NORMAL_DETAIL) ? ExistingMap.get(dimension.getWorld()) : null;
+            existingMap = ((config == null) || config.isThreeDeeExistingCaves()) ? surfaceMap : null;
+            existingBuildings = ((config == null) || config.isThreeDeeExistingBuildings()) ? surfaceMap : null;
+        }
+
+        /**
+         * Whether there are buildings on a tile that were on the server from which the world was pulled, and which should be
+         * shown.
+         */
+        boolean hasBuildings(int tileX, int tileY) {
+            if (existingBuildings == null) {
+                return false;
+            }
+            final boolean[] found = {false};
+            existingBuildings.visitObjects(dimension, tileX, tileY, false, true, (x, y, z, material) -> found[0] = true);
+            return found[0];
+        }
+
+        private static TileRenderer createTileRenderer(Dimension dimension, ColourScheme colourScheme, CustomBiomeManager customBiomeManager, LayerVisibilityMode layerVisibility, Set<Layer> hiddenLayers, int zoom) {
+            final TileRenderer tileRenderer = new TileRenderer(dimension, colourScheme, customBiomeManager, zoom, true, null);
+            tileRenderer.setContourLines(false);
+            // The relief shading of the 2D view is too coarse for this; see getSunlight()
+            tileRenderer.setLightOrigin(TileRenderer.LightOrigin.ABOVE);
+            switch (layerVisibility) {
+                case NONE:
+                    tileRenderer.setHideAllLayers(true);
+                    tileRenderer.addHiddenLayers(ALWAYS_HIDDEN_LAYERS);
+                    break;
+                case SYNC:
+                    tileRenderer.addHiddenLayers(hiddenLayers);
+                    tileRenderer.addHiddenLayers(ALWAYS_HIDDEN_LAYERS);
+                    break;
+                case SURFACE:
+                    tileRenderer.addHiddenLayers(DEFAULT_HIDDEN_LAYERS);
+                    break;
+                default:
+                    throw new InternalError();
+            }
+            if ((layerVisibility != LayerVisibilityMode.NONE) && ((dimension.getLayerSettings(Annotations.INSTANCE) == null) || (! ((AnnotationsExporter.AnnotationsSettings) dimension.getLayerSettings(Annotations.INSTANCE)).isExport()))) {
+                tileRenderer.addHiddenLayers(singleton(Annotations.INSTANCE));
+            }
+            return tileRenderer;
+        }
+
+        TerrainTile build(Tile tile) {
+            final TerrainTile result = new TerrainTile();
+            result.stoneColour = stoneColour;
+            result.stoneMaterial = stoneMaterial;
+            final int[] pixels = ((DataBufferInt) image.getRaster().getDataBuffer()).getData();
+            tileRenderer.renderTile(tile, image, 0, 0);
+            System.arraycopy(pixels, 0, result.colours, 0, result.colours.length);
+            final Set<Layer> objectLayers = tile.getLayers(dimension.getMinimumLayers()).stream().filter(TileObjects::isObjectLayer).collect(toSet());
+            if (! objectLayers.isEmpty()) {
+                tileRendererWithoutPatterns.addHiddenLayers(objectLayers);
+                tileRendererWithoutPatterns.renderTile(tile, image, 0, 0);
+                result.coloursWithoutPatterns = pixels.clone();
+            }
+
+            // Gather the heights, including those of the edges of the adjacent tiles
+            final Tile west = dimension.getTile(tile.getX() - 1, tile.getY()), east = dimension.getTile(tile.getX() + 1, tile.getY());
+            final Tile north = dimension.getTile(tile.getX(), tile.getY() - 1), south = dimension.getTile(tile.getX(), tile.getY() + 1);
+            for (int i = 0; i < TILE_SIZE; i++) {
+                setHeights(west, TILE_SIZE - 1, i, -1, i);
+                setHeights(east, 0, i, TILE_SIZE, i);
+                setHeights(north, i, TILE_SIZE - 1, i, -1);
+                setHeights(south, i, 0, i, TILE_SIZE);
+                for (int x = 0; x < TILE_SIZE; x++) {
+                    setHeights(tile, x, i, x, i);
+                }
+            }
+
+            final ExistingMap.Landscape existingLandscape = (existingMap != null) ? existingMap.getLandscape(tile.getX(), tile.getY()) : null;
+            final long seed = dimension.getSeed();
+            final boolean coverSteepTerrain = dimension.isCoverSteepTerrain(), topLayersRelativeToTerrain = dimension.getTopLayerAnchor() == Dimension.LayerAnchor.TERRAIN;
+            stripsLength = 0;
+            Arrays.fill(result.columnMax, (short) minHeight);
+            Arrays.fill(result.cellMax, (short) minHeight);
+            result.max = minHeight;
+            for (int y = 0; y < TILE_SIZE; y++) {
+                for (int x = 0; x < TILE_SIZE; x++) {
+                    final int index = x | (y << TILE_SIZE_BITS), edgeIndex = edgeIndex(x, y);
+                    final int top = tops[edgeIndex], terrainHeight = terrainHeights[edgeIndex];
+                    result.tops[index] = (short) top;
+                    result.stripOffsets[index] = -1;
+                    result.water[index] = Short.MIN_VALUE;
+                    if (top < minHeight) {
+                        continue;
+                    }
+                    result.topMaterials[index] = getTopMaterial(tile, x, y, top, terrainHeight, seed, topLayersRelativeToTerrain);
+                    if (top > terrainHeight) {
+                        // Covered by an opaque fluid
+                        result.colours[index] = tile.getBitLayerValue(FloodWithLava.INSTANCE, x, y) ? lavaColour : iceColour;
+                        if (result.coloursWithoutPatterns != null) {
+                            result.coloursWithoutPatterns[index] = result.colours[index];
+                        }
+                    } else if ((! hideFluids) && (tile.getWaterLevel(x, y) > top)) {
+                        result.water[index] = (short) tile.getWaterLevel(x, y);
+                    }
+                    if (top == terrainHeight) {
+                        final int sunlight = getSunlight(x, y, terrainHeight);
+                        result.colours[index] = ColourUtils.multiply(result.colours[index], sunlight);
+                        if (result.coloursWithoutPatterns != null) {
+                            result.coloursWithoutPatterns[index] = ColourUtils.multiply(result.coloursWithoutPatterns[index], sunlight);
+                        }
+                    }
+                    if (existingLandscape != null) {
+                        final int caveDepth = existingLandscape.getCaveDepth(index, terrainHeight);
+                        if (caveDepth >= 0) {
+                            // The thinner the ground above the cave, the stronger the colour
+                            final int strength = Math.max(170 - caveDepth * 8, 40);
+                            result.colours[index] = mix(result.colours[index], CAVE_COLOUR, strength);
+                            if (result.coloursWithoutPatterns != null) {
+                                result.coloursWithoutPatterns[index] = mix(result.coloursWithoutPatterns[index], CAVE_COLOUR, strength);
+                            }
+                        }
+                    }
+                    final int highest = Math.max(top, result.water[index]) + 1;
+                    final int cell = (x >> CELL_BITS) + (y >> CELL_BITS) * CELLS;
+                    result.columnMax[index] = (short) highest;
+                    result.cellMax[cell] = (short) Math.max(result.cellMax[cell], highest);
+                    result.max = Math.max(result.max, highest);
+
+                    // Store the colours of the blocks that are exposed on the sides
+                    final int lowestNeighbour = Math.max(Math.min(
+                            Math.min(tops[edgeIndex - 1], tops[edgeIndex + 1]),
+                            Math.min(tops[edgeIndex - EDGE_SIZE], tops[edgeIndex + EDGE_SIZE])), minHeight - 1);
+                    if (top - 1 > lowestNeighbour) {
+                        result.stripOffsets[index] = stripsLength;
+                        final int count = top - 1 - lowestNeighbour;
+                        if (stripsLength + count + 1 > strips.length) {
+                            strips = Arrays.copyOf(strips, Math.max(strips.length * 2, stripsLength + count + 1));
+                            stripMaterials = Arrays.copyOf(stripMaterials, strips.length);
+                        }
+                        strips[stripsLength++] = count;
+                        addSideColours(tile, x, y, edgeIndex, terrainHeight, top - 1, lowestNeighbour + 1, seed, coverSteepTerrain, topLayersRelativeToTerrain);
+                    }
+                }
+            }
+            result.strips = Arrays.copyOf(strips, stripsLength);
+            result.stripMaterials = Arrays.copyOf(stripMaterials, stripsLength);
+            return result;
+        }
+
+        /**
+         * Create a tile of which only one in so many columns is looked at, for use in the distance. This takes only a
+         * fraction of the time and memory.
+         *
+         * @param lod The level of detail; see {@link TerrainTile#lod}. Not zero.
+         */
+        TerrainTile buildCoarse(Tile tile, int lod) {
+            final TerrainTile result = new TerrainTile(lod);
+            final int size = TILE_SIZE >> lod, scale = 1 << lod;
+            if (coarseTileRenderers[lod] == null) {
+                coarseTileRenderers[lod] = createTileRenderer(dimension, colourScheme, customBiomeManager, layerVisibility, hiddenLayers, -lod);
+                coarseImages[lod] = new BufferedImage(size, size, BufferedImage.TYPE_INT_RGB);
+            }
+            coarseTileRenderers[lod].renderTile(tile, coarseImages[lod], 0, 0);
+            System.arraycopy(((DataBufferInt) coarseImages[lod].getRaster().getDataBuffer()).getData(), 0, result.colours, 0, size * size);
+            // The heights in the northwest corners of the columns, because those are the colours too
+            for (int y = 0; y < size; y++) {
+                for (int x = 0; x < size; x++) {
+                    setHeights(tile, x << lod, y << lod, x, y);
+                }
+            }
+            Arrays.fill(result.columnMax, (short) minHeight);
+            Arrays.fill(result.cellMax, (short) minHeight);
+            result.max = minHeight;
+            for (int y = 0; y < size; y++) {
+                for (int x = 0; x < size; x++) {
+                    final int index = x + y * size, edgeIndex = edgeIndex(x, y), tileX = x << lod, tileY = y << lod;
+                    final int top = tops[edgeIndex], terrainHeight = terrainHeights[edgeIndex];
+                    result.tops[index] = (short) top;
+                    result.water[index] = Short.MIN_VALUE;
+                    if (top < minHeight) {
+                        continue;
+                    }
+                    if (top > terrainHeight) {
+                        result.colours[index] = tile.getBitLayerValue(FloodWithLava.INSTANCE, tileX, tileY) ? lavaColour : iceColour;
+                    } else if ((! hideFluids) && (tile.getWaterLevel(tileX, tileY) > top)) {
+                        result.water[index] = (short) tile.getWaterLevel(tileX, tileY);
+                    }
+                    int lowest = top;
+                    int[] slope = {0, 0};
+                    for (int direction = 0; direction < 2; direction++) {
+                        final int position = (direction == 0) ? x : y, step = (direction == 0) ? 1 : EDGE_SIZE;
+                        final int before = (position > 0) ? tops[edgeIndex - step] : top, after = (position < size - 1) ? tops[edgeIndex + step] : top;
+                        // At the edge of the world it goes down to the bottom, but that says nothing about the slope
+                        final int from = (before >= minHeight) ? before : top, to = (after >= minHeight) ? after : top;
+                        lowest = Math.min(lowest, Math.min(from, to));
+                        slope[direction] = (((position > 0) && (position < size - 1)) ? 1 : 2) * (to - from);
+                    }
+                    if (top == terrainHeight) {
+                        result.colours[index] = ColourUtils.multiply(result.colours[index], Math.round(256 * Math.max(0.75f, Math.min(1.0f + (float) (slope[0] + slope[1]) / (2 * scale) * 0.2f, 1.2f))));
+                    }
+                    // Gentle slopes consist of small steps of which mostly the top is visible; cliffs show what is below it
+                    final double steepness = (double) (top - lowest) / scale;
+                    result.sideColours[index] = mix(result.colours[index], stoneColour, (int) (Math.max(0.0, Math.min(steepness - 1.0, 1.0)) * 220));
+                    final int highest = Math.max(top, result.water[index]) + 1, cell = (tileX >> CELL_BITS) + (tileY >> CELL_BITS) * CELLS;
+                    result.columnMax[index] = (short) highest;
+                    result.cellMax[cell] = (short) Math.max(result.cellMax[cell], highest);
+                    result.max = Math.max(result.max, highest);
+                }
+            }
+            if (existingBuildings != null) {
+                addCoarseBuildings(tile, result);
+            }
+            return result;
+        }
+
+        /**
+         * Put the outlines of the buildings that were on the server on a tile of which the columns consist of more than one
+         * block. Things that are too small are left out, but lines and walls are made as thick as a column, because they
+         * would be too thin to see.
+         */
+        private void addCoarseBuildings(Tile tile, TerrainTile result) {
+            final int lod = result.lod, size = TILE_SIZE >> lod, scale = 1 << lod;
+            // Per column and range of levels the number of blocks, the sums of their colours and the lowest and highest levels
+            final TreeMap<Integer, long[]> cells = new TreeMap<>();
+            existingBuildings.visitObjects(dimension, tile.getX(), tile.getY(), false, true, (x, y, z, material) -> {
+                final int block = palette.getBlock(getId(material) & 0xffff);
+                if (((block >>> 24) == 0) || (z < minHeight)) {
+                    return;
+                }
+                final int index = ((x & TILE_SIZE_MASK) >> lod) + ((y & TILE_SIZE_MASK) >> lod) * size;
+                final long[] cell = cells.computeIfAbsent((index << 16) | ((z - minHeight) >> lod), key -> new long[] {0, 0, 0, 0, z, z});
+                cell[0]++;
+                cell[1] += (block >> 16) & 0xff;
+                cell[2] += (block >> 8) & 0xff;
+                cell[3] += block & 0xff;
+                cell[4] = Math.min(cell[4], z);
+                cell[5] = Math.max(cell[5], z);
+            });
+            cells.values().removeIf(cell -> cell[0] * 2 < scale);
+            if (cells.isEmpty()) {
+                return;
+            }
+            final int[] offsets = new int[size * size];
+            Arrays.fill(offsets, -1);
+            int[] data = new int[1024];
+            int length = 0;
+            for (int index = 0; index < size * size; index++) {
+                final int top = result.tops[index];
+                int lowest = Integer.MAX_VALUE, highest = Integer.MIN_VALUE;
+                final List<long[]> column = new ArrayList<>();
+                for (long[] cell: cells.subMap(index << 16, true, (index + 1) << 16, false).descendingMap().values()) {
+                    if (cell[5] <= top) {
+                        break;
+                    } else if ((! column.isEmpty()) && (lowest - cell[5] > MAX_GAP)) {
+                        // The space in between has to be stored too, which would take up too much memory
+                        break;
+                    }
+                    column.add(cell);
+                    cell[4] = Math.max(Math.min(cell[4], cell[5] - scale / 2 + 1), top + 1);
+                    lowest = (int) Math.min(lowest, cell[4]);
+                    highest = (int) Math.max(highest, cell[5]);
+                }
+                if (column.isEmpty()) {
+                    continue;
+                }
+                final int count = highest - lowest + 1;
+                if (length + count + 2 > data.length) {
+                    data = Arrays.copyOf(data, Math.max(data.length * 2, length + count + 2));
+                }
+                offsets[index] = length;
+                data[length] = lowest;
+                data[length + 1] = count;
+                for (long[] cell: column) {
+                    final int block = (BlockShapes.CUBE << 24) | ((int) (cell[1] / cell[0]) << 16) | ((int) (cell[2] / cell[0]) << 8) | (int) (cell[3] / cell[0]);
+                    for (int z = (int) cell[4]; z <= cell[5]; z++) {
+                        data[length + 2 + z - lowest] = block;
+                    }
+                }
+                length += count + 2;
+                final int cell = (((index % size) << lod) >> CELL_BITS) + (((index / size) << lod) >> CELL_BITS) * CELLS;
+                result.columnMax[index] = (short) Math.max(result.columnMax[index], highest + 1);
+                result.cellMax[cell] = (short) Math.max(result.cellMax[cell], highest + 1);
+                result.max = Math.max(result.max, highest + 1);
+            }
+            if (length > 0) {
+                result.objectOffsets = offsets;
+                result.objects = Arrays.copyOf(data, length);
+                // There are no textures in the distance
+                result.objectMaterials = new short[length];
+            }
+        }
+
+        /** @param strength The strength of the second colour, out of 256. */
+        private static int mix(int colour1, int colour2, int strength) {
+            int result = 0;
+            for (int shift = 0; shift < 24; shift += 8) {
+                result |= ((((colour1 >> shift) & 0xff) * (256 - strength) + ((colour2 >> shift) & 0xff) * strength) >> 8) << shift;
+            }
+            return result;
+        }
+
+        private short getTopMaterial(Tile tile, int x, int y, int top, int terrainHeight, long seed, boolean topLayersRelativeToTerrain) {
+            if (top > terrainHeight) {
+                return getId(tile.getBitLayerValue(FloodWithLava.INSTANCE, x, y) ? LAVA : ICE);
+            } else if ((! hideFrost) && tile.getBitLayerValue(Frost.INSTANCE, x, y) && (tile.getWaterLevel(x, y) <= top)) {
+                return getId(SNOW_BLOCK);
+            }
+            final Terrain terrain = tile.getTerrain(x, y);
+            final MixedMaterial mixedMaterial = terrain.isCustom() ? Terrain.getCustomMaterial(terrain.getCustomTerrainIndex()) : null;
+            final int offset = getTopLayerOffset(mixedMaterial, terrainHeight, topLayersRelativeToTerrain);
+            final int worldX = (tile.getX() << TILE_SIZE_BITS) | x, worldY = (tile.getY() << TILE_SIZE_BITS) | y;
+            return getId((offset != 0)
+                    ? mixedMaterial.getMaterial(seed, worldX, worldY, terrainHeight + offset)
+                    : terrain.getMaterial(platform, seed, worldX, worldY, terrainHeight, terrainHeight));
+        }
+
+        private static int getTopLayerOffset(MixedMaterial mixedMaterial, int terrainHeight, boolean topLayersRelativeToTerrain) {
+            return ((mixedMaterial != null) && topLayersRelativeToTerrain && (mixedMaterial.getMode() == MixedMaterial.Mode.LAYERED))
+                    ? -(terrainHeight - mixedMaterial.getPatternHeight() + 1)
+                    : 0;
+        }
+
+        private short getId(Material material) {
+            if (material != lastMaterial) {
+                lastId = (short) palette.getId(material);
+                lastMaterial = material;
+            }
+            return lastId;
+        }
+
+        /**
+         * Get the amount of light on the surface, out of 256, from the direction and steepness of the slope around it,
+         * with the sun in the northwest.
+         */
+        private int getSunlight(int x, int y, int height) {
+            final int west = Math.max(x - SLOPE_DISTANCE, -1), east = Math.min(x + SLOPE_DISTANCE, TILE_SIZE);
+            final int north = Math.max(y - SLOPE_DISTANCE, -1), south = Math.min(y + SLOPE_DISTANCE, TILE_SIZE);
+            final float slopeX = (float) (getHeight(east, y, height) - getHeight(west, y, height)) / (east - west);
+            final float slopeY = (float) (getHeight(x, south, height) - getHeight(x, north, height)) / (south - north);
+            return Math.round(256 * Math.max(0.75f, Math.min(1.0f + (slopeX + slopeY) * 0.2f, 1.2f)));
+        }
+
+        private int getHeight(int x, int y, int defaultHeight) {
+            final int height = terrainHeights[edgeIndex(x, y)];
+            return (height != Integer.MAX_VALUE) ? height : defaultHeight;
+        }
+
+        private void addSideColours(Tile tile, int x, int y, int edgeIndex, int terrainHeight, int highest, int lowest, long seed, boolean coverSteepTerrain, boolean topLayersRelativeToTerrain) {
+            final int worldX = (tile.getX() << TILE_SIZE_BITS) | x, worldY = (tile.getY() << TILE_SIZE_BITS) | y;
+            int stoneHeight = Math.max(terrainHeight - dimension.getTopLayerDepth(worldX, worldY, terrainHeight), minHeight);
+            if (coverSteepTerrain) {
+                stoneHeight = Math.min(stoneHeight, Math.min(
+                        Math.min(terrainHeights[edgeIndex - 1], terrainHeights[edgeIndex + 1]),
+                        Math.min(terrainHeights[edgeIndex - EDGE_SIZE], terrainHeights[edgeIndex + EDGE_SIZE])));
+            }
+            final Terrain terrain = tile.getTerrain(x, y);
+            final MixedMaterial mixedMaterial = terrain.isCustom() ? Terrain.getCustomMaterial(terrain.getCustomTerrainIndex()) : null;
+            final int topLayerOffset = getTopLayerOffset(mixedMaterial, terrainHeight, topLayersRelativeToTerrain);
+            for (int z = highest; z >= lowest; z--) {
+                final int colour;
+                short id = 0;
+                if (z > terrainHeight) {
+                    colour = tile.getBitLayerValue(FloodWithLava.INSTANCE, x, y) ? lavaColour : waterColour;
+                } else if (z <= stoneHeight) {
+                    colour = stoneColour;
+                    id = stoneMaterial;
+                } else if ((mixedMaterial != null) && (mixedMaterial.getColour() != null)) {
+                    colour = mixedMaterial.getColour();
+                } else if (topLayerOffset != 0) {
+                    final Material material = mixedMaterial.getMaterial(seed, worldX, worldY, z + topLayerOffset);
+                    colour = colourScheme.getColour(material);
+                    id = getId(material);
+                } else {
+                    Material material = terrain.getMaterial(platform, seed, worldX, worldY, z, terrainHeight);
+                    if ((z < terrainHeight) && ((material == GRASS_BLOCK) || (material == MYCELIUM) || (material == FARMLAND))) {
+                        material = DIRT;
+                    }
+                    colour = colourScheme.getColour(material);
+                    id = getId(material);
+                }
+                stripMaterials[stripsLength] = id;
+                strips[stripsLength++] = colour;
+            }
+        }
+
+        private void setHeights(Tile tile, int x, int y, int edgeX, int edgeY) {
+            final int index = edgeIndex(edgeX, edgeY);
+            if ((tile == null)
+                    || tile.getBitLayerValue(org.pepsoft.worldpainter.layers.Void.INSTANCE, x, y)
+                    || tile.getBitLayerValue(NotPresent.INSTANCE, x, y)
+                    || tile.getBitLayerValue(NotPresentBlock.INSTANCE, x, y)) {
+                tops[index] = minHeight - 1;
+                terrainHeights[index] = Integer.MAX_VALUE;
+                return;
+            }
+            final int height = tile.getIntHeight(x, y), fluidLevel = tile.getWaterLevel(x, y);
+            terrainHeights[index] = height;
+            final boolean opaqueFluid = (! hideFluids) && (fluidLevel > height)
+                    && (tile.getBitLayerValue(FloodWithLava.INSTANCE, x, y) || ((! hideFrost) && tile.getBitLayerValue(Frost.INSTANCE, x, y)));
+            tops[index] = opaqueFluid ? fluidLevel : height;
+        }
+
+        private static int edgeIndex(int x, int y) {
+            return (x + 1) + (y + 1) * EDGE_SIZE;
+        }
+
+        private final Dimension dimension;
+        private final ColourScheme colourScheme;
+        private final TileRenderer tileRenderer, tileRendererWithoutPatterns;
+        /** By level of detail. */
+        private final TileRenderer[] coarseTileRenderers = new TileRenderer[CELL_BITS + 1];
+        private final BufferedImage[] coarseImages = new BufferedImage[CELL_BITS + 1];
+        private final CustomBiomeManager customBiomeManager;
+        private final LayerVisibilityMode layerVisibility;
+        private final Set<Layer> hiddenLayers;
+        private final Platform platform;
+        private final ExistingMap existingMap, existingBuildings;
+        private final boolean hideFrost, hideFluids;
+        private final int minHeight, stoneColour, waterColour, lavaColour, iceColour;
+        private final BufferedImage image = new BufferedImage(TILE_SIZE, TILE_SIZE, BufferedImage.TYPE_INT_RGB);
+        private final int[] tops = new int[EDGE_SIZE * EDGE_SIZE], terrainHeights = new int[EDGE_SIZE * EDGE_SIZE];
+        private int[] strips = new int[TILE_SIZE * TILE_SIZE];
+        private short[] stripMaterials = new short[TILE_SIZE * TILE_SIZE];
+        private int stripsLength;
+        private final BlockPalette palette;
+        private final short stoneMaterial;
+        private Material lastMaterial;
+        private short lastId;
+
+        /** The colour of the ground above caves near the surface. */
+        private static final int CAVE_COLOUR = 0xff5000;
+        private static final int EDGE_SIZE = TILE_SIZE + 2, SLOPE_DISTANCE = 4;
+    }
+}

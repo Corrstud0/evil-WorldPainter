@@ -142,9 +142,10 @@ public final class RegionFile implements AutoCloseable {
 
             if ((file.length() & 0xfff) != 0) {
                 /* the file size is not a multiple of 4KB, grow it */
-                for (int i = 0; i < (file.length() & 0xfff); ++i) {
-                    file.write((byte) 0);
-                }
+                // Do this at the end; the file pointer is still at the start here, where the chunk offset table is
+                final long length = file.length();
+                file.seek(length);
+                file.write(emptySector, 0, SECTOR_BYTES - (int) (length & 0xfff));
             }
         }
 

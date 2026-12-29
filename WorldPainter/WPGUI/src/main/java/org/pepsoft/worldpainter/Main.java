@@ -10,16 +10,17 @@ import ch.qos.logback.classic.joran.JoranConfigurator;
 import ch.qos.logback.core.joran.spi.JoranException;
 import ch.qos.logback.core.util.StatusPrinter;
 import com.jidesoft.plaf.LookAndFeelFactory;
-import com.jidesoft.utils.Lm;
 import org.intellij.lang.annotations.Language;
 import org.pepsoft.util.*;
 import org.pepsoft.util.plugins.PluginManager;
+import org.pepsoft.worldpainter.axiom.AxiomLaf;
 import org.pepsoft.worldpainter.biomeschemes.BiomeSchemeManager;
 import org.pepsoft.worldpainter.layers.renderers.VoidRenderer;
 import org.pepsoft.worldpainter.operations.MouseOrTabletOperation;
 import org.pepsoft.worldpainter.plugins.PlatformManager;
 import org.pepsoft.worldpainter.plugins.Plugin;
 import org.pepsoft.worldpainter.plugins.WPPluginManager;
+import org.pepsoft.worldpainter.update.Updater;
 import org.pepsoft.worldpainter.util.BetterAction;
 import org.pepsoft.worldpainter.vo.EventVO;
 import org.slf4j.LoggerFactory;
@@ -114,34 +115,7 @@ public class Main {
         if (! configDir.isDirectory()) {
             configDir.mkdirs();
         }
-        Path lockFilePath = new File(configDir, "wpsession.lock").toPath();
-        try {
-            Files.createFile(lockFilePath);
-        } catch (FileAlreadyExistsException e) {
-            // We can't yet conclude another instance is running, because it may have crashed and left the lock file
-            // behind
-        }
-        FileChannel lockFileChannel = FileChannel.open(lockFilePath, StandardOpenOption.WRITE);
-        FileLock lock = lockFileChannel.tryLock();
-        boolean autosaveInhibited;
-        if (lock == null) {
-            lockFileChannel.close();
-            autosaveInhibited = true;
-        } else {
-            Runtime.getRuntime().addShutdownHook(new Thread("Lock File Eraser") {
-                @Override
-                public void run() {
-                    try {
-                        lock.release();
-                        lockFileChannel.close();
-                        Files.delete(lockFilePath);
-                    } catch (IOException e) {
-                        logger.error("Could not delete lock file " + lockFilePath, e);
-                    }
-                }
-            });
-            autosaveInhibited = false;
-        }
+        final boolean autosaveInhibited = ! SessionLock.tryAcquire(configDir);
 
         // Configure logging
         String logLevel;
@@ -422,25 +396,17 @@ public class Main {
             world = null;
         }
 
-        // Install JIDE licence, if present
-        InputStream in = ClassLoader.getSystemResourceAsStream("jide_licence.properties");
-        if (in != null) {
-            try {
-                Properties jideLicenceProps = new Properties();
-                jideLicenceProps.load(in);
-                Lm.verifyLicense(jideLicenceProps.getProperty("companyName"), jideLicenceProps.getProperty("projectName"), jideLicenceProps.getProperty("licenceKey"));
-            } finally {
-                in.close();
-            }
-        }
-
-        final Configuration.LookAndFeel lookAndFeel = (config.getLookAndFeel() != null) ? config.getLookAndFeel() : Configuration.LookAndFeel.SYSTEM;
+        final Configuration.LookAndFeel lookAndFeel = config.getLookAndFeel();
         SwingUtilities.invokeLater(() -> {
             Configuration myConfig = Configuration.getInstance();
             if (myConfig.isSafeMode()) {
                 GUIUtils.setUIScale(1.0f);
                 logger.info("[SAFE MODE] Not installing visual theme");
             } else {
+                if (myConfig.getUiScale() == 0.0f) {
+                    // No manual scale configured
+                    GUIUtils.setUIScale(AUTO_UI_SCALE);
+                }
                 // Install configured look and feel
                 try {
                     String laf;
@@ -462,14 +428,23 @@ public class Main {
                             laf = "org.netbeans.swing.laf.dark.DarkNimbusLookAndFeel";
                             IconUtils.setTheme("dark_nimbus");
                             break;
+                        case AXIOM:
+                            laf = null;
+                            IconUtils.setTheme("dark_metal");
+                            break;
                         default:
                             throw new InternalError();
                     }
-                    logger.debug("Installing look and feel: " + laf);
-                    UIManager.setLookAndFeel(laf);
+                    logger.debug("Installing look and feel: " + lookAndFeel);
+                    if (laf != null) {
+                        UIManager.setLookAndFeel(laf);
+                    } else {
+                        AxiomLaf.install(getUIScale());
+                    }
                     LookAndFeelFactory.installJideExtension();
                     if (((lookAndFeel == Configuration.LookAndFeel.DARK_METAL)
-                            || (lookAndFeel == Configuration.LookAndFeel.DARK_NIMBUS))) {
+                            || (lookAndFeel == Configuration.LookAndFeel.DARK_NIMBUS)
+                            || (lookAndFeel == Configuration.LookAndFeel.AXIOM))) {
                         // Patch some things to make dark themes look better
                         VoidRenderer.setColour(UIManager.getColor("Panel.background").getRGB());
                         if (lookAndFeel == Configuration.LookAndFeel.DARK_METAL) {
@@ -481,7 +456,7 @@ public class Main {
                     logger.warn("Could not install selected look and feel", e);
                 }
 
-                if (getUIScale() != 1.0f) {
+                if ((getUIScale() != 1.0f) && (! AxiomLaf.isActive())) {
                     // Scale the look and feel to the UI
                     GUIUtils.scaleLookAndFeel(getUIScale());
                 }
@@ -542,6 +517,7 @@ public class Main {
                         MerchDialog.maybeShowMerchDialog(app);
                     }
                 }
+                Updater.start(app, app::saveIfNecessary);
             });
         });
     }
@@ -562,6 +538,12 @@ public class Main {
         logger.error("Exception while initialising configuration", e);
         StartupMessages.addError("Could not read configuration file! Configuration was reset.\n\nException type: " + e.getClass().getSimpleName() + "\nMessage: " + e.getMessage());
     }
+
+    /**
+     * The UI scale to use when the user has not configured one: somewhat larger than the system default, for legibility
+     * on small screens.
+     */
+    static final float AUTO_UI_SCALE = GUIUtils.SYSTEM_UI_SCALE_FLOAT * 1.25f;
 
     @Language("HTML")
     private static final String SNAPSHOT_MESSAGE = "<html><h1>Warning: Snapshot Release</h1>" +

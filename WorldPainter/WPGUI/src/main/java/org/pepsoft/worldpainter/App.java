@@ -5,7 +5,6 @@
 
 package org.pepsoft.worldpainter;
 
-import com.jidesoft.docking.*;
 import com.jidesoft.swing.JideLabel;
 import org.jetbrains.annotations.NonNls;
 import org.jetbrains.annotations.Nullable;
@@ -18,6 +17,9 @@ import org.pepsoft.util.swing.*;
 import org.pepsoft.util.undo.UndoManager;
 import org.pepsoft.worldpainter.Dimension.Anchor;
 import org.pepsoft.worldpainter.biomeschemes.BiomeHelper;
+import org.pepsoft.worldpainter.axiom.AxiomLaf;
+import org.pepsoft.worldpainter.docking.DockableFrame;
+import org.pepsoft.worldpainter.docking.DockingManager;
 import org.pepsoft.worldpainter.biomeschemes.BiomeSchemeManager;
 import org.pepsoft.worldpainter.biomeschemes.CustomBiome;
 import org.pepsoft.worldpainter.biomeschemes.CustomBiomeManager;
@@ -54,6 +56,11 @@ import org.pepsoft.worldpainter.plugins.PlatformManager;
 import org.pepsoft.worldpainter.ramps.ColourGradient;
 import org.pepsoft.worldpainter.ramps.DefaultColourRamp;
 import org.pepsoft.worldpainter.selection.*;
+import org.pepsoft.worldpainter.sync.ExistingMap;
+import org.pepsoft.worldpainter.sync.PullDialog;
+import org.pepsoft.worldpainter.update.Updater;
+import org.pepsoft.worldpainter.sync.SyncDialog;
+import org.pepsoft.worldpainter.sync.SyncMonitor;
 import org.pepsoft.worldpainter.threedeeview.ThreeDeeFrame;
 import org.pepsoft.worldpainter.tools.BiomesViewerFrame;
 import org.pepsoft.worldpainter.tools.Eyedropper.PaintType;
@@ -73,6 +80,7 @@ import javax.swing.*;
 import javax.swing.Box;
 import javax.swing.Timer;
 import javax.swing.border.BevelBorder;
+import javax.swing.border.Border;
 import java.awt.*;
 import java.awt.event.*;
 import java.awt.image.BufferedImage;
@@ -92,8 +100,8 @@ import java.util.List;
 import java.util.function.Function;
 import java.util.zip.GZIPInputStream;
 
-import static com.jidesoft.docking.DockContext.DOCK_SIDE_EAST;
-import static com.jidesoft.docking.DockContext.DOCK_SIDE_WEST;
+import static org.pepsoft.worldpainter.docking.DockContext.DOCK_SIDE_EAST;
+import static org.pepsoft.worldpainter.docking.DockContext.DOCK_SIDE_WEST;
 import static java.awt.Color.BLACK;
 import static java.awt.Color.WHITE;
 import static java.awt.GridBagConstraints.HORIZONTAL;
@@ -117,6 +125,7 @@ import static org.pepsoft.util.swing.MessageUtils.*;
 import static org.pepsoft.util.swing.ProgressDialog.NOT_CANCELABLE;
 import static org.pepsoft.util.swing.ProgressDialog.NO_FOCUS_STEALING;
 import static org.pepsoft.worldpainter.App.TerrainMode.SHOW_TERRAIN;
+import static org.pepsoft.worldpainter.Configuration.LookAndFeel.AXIOM;
 import static org.pepsoft.worldpainter.Configuration.LookAndFeel.DARK_METAL;
 import static org.pepsoft.worldpainter.Constants.*;
 import static org.pepsoft.worldpainter.DefaultPlugin.JAVA_MCREGION;
@@ -144,7 +153,7 @@ import static org.pepsoft.worldpainter.util.BiomeUtils.getBiomeScheme;
 @SuppressWarnings("MagicConstant")
 public final class App extends JFrame implements BrushControl,
         BiomesViewerFrame.SeedListener, BrushOptions.Listener, CustomBiomeListener,
-        DockableHolder, PropertyChangeListener, Dimension.Listener, Tile.Listener, MapDragControl {
+        PropertyChangeListener, Dimension.Listener, Tile.Listener, MapDragControl {
     private App() {
         super((mode == Mode.WORLDPAINTER) ? "WorldPainter" : "MinecraftMapEditor"); // NOI18N
 
@@ -167,7 +176,7 @@ public final class App extends JFrame implements BrushControl,
         };
         defaultColourScheme = colourSchemes[0];
         Configuration config = Configuration.getInstance();
-        darkMode = (! "true".equalsIgnoreCase(System.getProperty("org.pepsoft.worldpainter.safeMode"))) && (config.getLookAndFeel() == DARK_METAL);
+        darkMode = (! "true".equalsIgnoreCase(System.getProperty("org.pepsoft.worldpainter.safeMode"))) && ((config.getLookAndFeel() == DARK_METAL) || (config.getLookAndFeel() == AXIOM));
         final String customColourSchemeLocation = System.getProperty("org.pepsoft.worldpainter.colourSchemeFile");
         if (customColourSchemeLocation != null) {
             throw new UnsupportedOperationException("The org.pepsoft.worldpainter.colourSchemeFile advanced setting is no longer supported (colour schemes are once again available from the View menu)");
@@ -226,6 +235,9 @@ public final class App extends JFrame implements BrushControl,
                 autosaveTimer.setDelay(config.getAutosaveDelay() / 2);
                 if (config.isAutosaveEnabled() && (! config.isAutosaveInhibited())) {
                     autosaveTimer.start();
+                }
+                if (config.isAutosaveInhibited()) {
+                    waitForOtherInstance();
                 }
             }
 
@@ -317,7 +329,9 @@ public final class App extends JFrame implements BrushControl,
             undoManagers.clear();
 
             ACTION_EXPORT_WORLD.setEnabled(false);
+            ACTION_SYNC_WORLD.setEnabled(false);
             ACTION_MERGE_WORLD.setEnabled(false);
+            syncMonitor.reset();
 
             // Unload all custom terrain types
             clearCustomTerrains();
@@ -388,6 +402,7 @@ public final class App extends JFrame implements BrushControl,
             }
 
             doLaterOnEventThread(this::open3DViewBesideEditor);
+            syncMonitor.reset();
 
             final Configuration config = Configuration.getInstance();
             if (config.isDefaultViewDistanceEnabled() != view.isDrawViewDistance()) {
@@ -401,9 +416,11 @@ public final class App extends JFrame implements BrushControl,
             if (config.isEasyMode()) {
                 boolean imported = world.getImportedFrom() != null;
                 ACTION_EXPORT_WORLD.setEnabled(!imported);
+                ACTION_SYNC_WORLD.setEnabled(!imported);
                 ACTION_MERGE_WORLD.setEnabled(imported);
             } else {
                 ACTION_EXPORT_WORLD.setEnabled(true);
+                ACTION_SYNC_WORLD.setEnabled(true);
                 ACTION_MERGE_WORLD.setEnabled(true);
             }
 
@@ -506,13 +523,6 @@ public final class App extends JFrame implements BrushControl,
                 currentUndoManager.unregisterActions();
                 currentUndoManager = null;
             }
-
-            Map<String, byte[]> layoutData = config.getJideLayoutData();
-            if (layoutData == null) {
-                layoutData = new HashMap<>();
-            }
-            layoutData.put(this.dimension.getId().toString(), dockingManager.getLayoutRawData());
-            config.setJideLayoutData(layoutData);
 
             // Remove the existing custom object layers and save the list of custom layers to the dimension to preserve
             // layers which aren't currently in use
@@ -717,15 +727,6 @@ public final class App extends JFrame implements BrushControl,
 
             updateZoomLabel();
             updateRadiusLabel();
-
-            final Map<String, byte[]> layoutData = config.getJideLayoutData();
-            final String key = dimension.getId().toString();
-            if ((layoutData != null) && layoutData.containsKey(key)) {
-                dockingManager.loadLayoutFrom(new ByteArrayInputStream(layoutData.get(key)));
-                // This works around a bug in JIDE that otherwise causes painting to be shifted if this resulted in
-                // resized docks:
-                view.componentResized(new ComponentEvent(view, COMPONENT_RESIZED));
-            }
 
             if (! refreshTerrainMode()) {
                 view.refreshTiles();
@@ -1885,13 +1886,6 @@ public final class App extends JFrame implements BrushControl,
         }
     }
     
-    // DockableHolder
-
-    @Override
-    public DockingManager getDockingManager() {
-        return dockingManager;
-    }
-
     // JFrame
 
     @Override
@@ -2402,13 +2396,6 @@ public final class App extends JFrame implements BrushControl,
                             throw new IOException("Could not move " + tempFile.getName() + " to " + normalisedFile.getName() + "; world is saved as " + tempFile.getName());
                         }
 
-                        Map<String, byte[]> layoutData = config.getJideLayoutData();
-                        if (layoutData == null) {
-                            layoutData = new HashMap<>();
-                        }
-                        layoutData.put(dimension.getId().toString(), dockingManager.getLayoutRawData());
-                        config.setJideLayoutData(layoutData);
-
                         return null;
                     } catch (IOException e) {
                         throw new RuntimeException("I/O error saving file (message: " + e.getMessage() + ")", e);
@@ -2561,6 +2548,46 @@ public final class App extends JFrame implements BrushControl,
                     "It has not been autosaved. If this keeps happening,\n" +
                     "please report it to the author.", "Autosave Failed");
         }
+    }
+
+    /**
+     * Enable autosave as soon as the other instance of WorldPainter that is preventing it has exited.
+     */
+    private void waitForOtherInstance() {
+        if (otherInstanceTimer != null) {
+            return;
+        }
+        otherInstanceTimer = new Timer(OTHER_INSTANCE_CHECK_INTERVAL, event -> {
+            // If there is an autosave the other instance must have crashed. Keep it, so that it can be recovered
+            // the next time WorldPainter is started
+            if (getAutosaveFile().exists()) {
+                return;
+            }
+            try {
+                if (! SessionLock.tryAcquire(Configuration.getConfigDir())) {
+                    return;
+                }
+            } catch (IOException e) {
+                logger.warn("Could not check whether another instance of WorldPainter is still running", e);
+                return;
+            }
+            logger.info("The other instance of WorldPainter has exited; enabling autosave");
+            otherInstanceTimer.stop();
+            final Configuration config = Configuration.getInstance();
+            config.setAutosaveInhibited(false);
+            if (config.isAutosaveEnabled()) {
+                autosaveTimer.start();
+            }
+            if (autosaveWarningLabel != null) {
+                if (config.isSafeMode()) {
+                    autosaveWarningLabel.setText("Safe mode");
+                    autosaveWarningLabel.setToolTipText(null);
+                } else {
+                    autosaveWarningLabel.setVisible(false);
+                }
+            }
+        });
+        otherInstanceTimer.start();
     }
 
     private boolean isAutosaveFile(File file) {
@@ -2749,19 +2776,8 @@ public final class App extends JFrame implements BrushControl,
         // Set up docking framework
         JPanel contentContainer = new JPanel(new BorderLayout());
         getContentPane().add(contentContainer, BorderLayout.CENTER);
-        dockingManager = new DefaultDockingManager(this, contentContainer);
-        if (SystemUtils.isLinux()) {
-            // On Linux, at least in the GTK look and feel, the default
-            // (whatever it is) doesn't work; nothing is displayed
-            dockingManager.setOutlineMode(DockingManager.MIX_OUTLINE_MODE);
-        }
-        dockingManager.setGroupAllowedOnSidePane(false);
-        dockingManager.setTabbedPaneCustomizer(tabbedPane -> tabbedPane.setTabPlacement(JTabbedPane.LEFT));
-        // Stop JIDE from swallowing the Esc key
-        dockingManager.getMainContainer().unregisterKeyboardAction(getKeyStroke(VK_ESCAPE, 0));
-        Workspace workspace = dockingManager.getWorkspace();
-        workspace.setLayout(new BorderLayout());
-        workspace.add(viewContainer, BorderLayout.CENTER);
+        dockingManager = new DockingManager(contentContainer);
+        contentContainer.add(viewContainer, BorderLayout.CENTER);
 
         setJMenuBar(createMenuBar());
         
@@ -2800,12 +2816,6 @@ public final class App extends JFrame implements BrushControl,
 
         infoPanel = createInfoPanel();
         dockingManager.addFrame(new DockableFrameBuilder(infoPanel, "Info", DOCK_SIDE_EAST, 2).withId("infoPanel").expand().withIcon(loadScaledIcon("information")).build());
-
-        if (config.getDefaultJideLayoutData() != null) {
-            dockingManager.loadLayoutFrom(new ByteArrayInputStream(config.getDefaultJideLayoutData()));
-        } else {
-            dockingManager.resetToDefault();
-        }
 
         MouseAdapter viewListener = new MouseAdapter() {
             @Override
@@ -2865,16 +2875,6 @@ public final class App extends JFrame implements BrushControl,
         view.addMouseMotionListener(viewListener);
         view.addMouseListener(viewListener);
         view.addMouseWheelListener(viewListener);
-
-        if (config.getShowCalloutCount() > 0) {
-            BufferedImage callout = loadCallout("callout_1");
-            view.addOverlay("callout_1", 0, dockingManager.getFrame("tools"), callout);
-            callout = loadCallout("callout_2");
-            view.addOverlay("callout_2", -callout.getWidth(), dockingManager.getFrame("brushes"), callout);
-            callout = loadCallout("callout_3");
-            view.addOverlay("callout_3", 0, dockingManager.getFrame("layers"), callout);
-            config.setShowCalloutCount(config.getShowCalloutCount() - 1);
-        }
 
         JRootPane rootPane = getRootPane();
         ActionMap actionMap = rootPane.getActionMap();
@@ -3001,37 +3001,13 @@ public final class App extends JFrame implements BrushControl,
         return new InfoPanel(view, customBiomeManager);
     }
 
-    private BufferedImage loadCallout(String key) {
-        try {
-            BufferedImage callout = ImageIO.read(App.class.getResourceAsStream("/org/pepsoft/worldpainter/" + key + ".png"));
-            callouts.put(key, callout);
-            return callout;
-        } catch (IOException e) {
-            throw new RuntimeException("I/O error loading callout image from classpath", e);
-        }
-    }
-
-    /**
-     * Close the callout with the specified key, if it is currently showing.
-     * Does nothing if it is not showing.
-     *
-     * @param key The key of the callout to close.
-     * @return {@code true} if the callout was showing and was closed;
-     * {@code false} otherwise.
-     */
-    private boolean closeCallout(String key) {
-        if (callouts.containsKey(key)) {
-            view.removeOverlay(key);
-            callouts.remove(key);
-            return true;
-        } else {
-            return false;
-        }
-    }
-
     private JPanel createStatusBar() {
         JPanel statusBar = new JPanel();
         statusBar.setLayout(new FlowLayout(FlowLayout.LEADING));
+        if (AxiomLaf.isActive()) {
+            ((FlowLayout) statusBar.getLayout()).setVgap(2);
+            statusBar.setBackground(UIManager.getColor("StatusBar.background"));
+        }
         StringBuilder warnings = new StringBuilder();
         Configuration config = Configuration.getInstance();
         if (config.isAutosaveEnabled() && config.isAutosaveInhibited()) {
@@ -3045,36 +3021,57 @@ public final class App extends JFrame implements BrushControl,
         }
         if (warnings.length() > 0) {
             JLabel warningsLabel = new JLabel(warnings.toString(), IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/error.png"), SwingConstants.LEADING);
-            warningsLabel.setBorder(new BevelBorder(BevelBorder.LOWERED));
+            warningsLabel.setBorder(createStatusBarBorder());
+            if (config.isAutosaveEnabled() && config.isAutosaveInhibited()) {
+                warningsLabel.setToolTipText("<html>Another copy of WorldPainter was open when this one was started.<br>Autosave will be enabled when the other one has been closed.</html>");
+                autosaveWarningLabel = warningsLabel;
+            }
             statusBar.add(warningsLabel);
         }
+        final JLabel serverLabel = new JLabel("The world on the server has changed", IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/error.png"), SwingConstants.LEADING);
+        serverLabel.setBorder(createStatusBarBorder());
+        serverLabel.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+        serverLabel.setVisible(false);
+        serverLabel.addMouseListener(new MouseAdapter() {
+            @Override
+            public void mouseClicked(MouseEvent e) {
+                showServerChanges();
+            }
+        });
+        statusBar.add(serverLabel);
+        syncMonitor = new SyncMonitor(() -> world, message -> {
+            serverChanges = message;
+            serverLabel.setToolTipText((message != null) ? ("<html>" + message.replace("\n", "<br>") + "<br>Click for more information.</html>") : null);
+            serverLabel.setVisible(message != null);
+        });
+        syncMonitor.start();
         locationLabel = new JLabel(MessageFormat.format(strings.getString("location.0.1"), "-99,999", "-99,999"));
-        locationLabel.setBorder(new BevelBorder(BevelBorder.LOWERED));
+        locationLabel.setBorder(createStatusBarBorder());
         statusBar.add(locationLabel);
         heightLabel = new JLabel(MessageFormat.format(strings.getString("height.0.of.1"), "-9,999", "9,999"));
-        heightLabel.setBorder(new BevelBorder(BevelBorder.LOWERED));
+        heightLabel.setBorder(createStatusBarBorder());
         statusBar.add(heightLabel);
         slopeLabel = new JLabel("Slope: 90°");
-        slopeLabel.setBorder(new BevelBorder(BevelBorder.LOWERED));
+        slopeLabel.setBorder(createStatusBarBorder());
         statusBar.add(slopeLabel);
         materialLabel = new JLabel(MessageFormat.format(strings.getString("material.0"), Material.MOSSY_COBBLESTONE.toString()));
-        materialLabel.setBorder(new BevelBorder(BevelBorder.LOWERED));
+        materialLabel.setBorder(createStatusBarBorder());
         statusBar.add(materialLabel);
         waterLabel = new JLabel(MessageFormat.format(strings.getString("fluid.level.1.depth.2"), 0, "-9,999", "9,999"));
-        waterLabel.setBorder(new BevelBorder(BevelBorder.LOWERED));
+        waterLabel.setBorder(createStatusBarBorder());
         statusBar.add(waterLabel);
         biomeLabel = new JLabel("Auto biome: Mega Spruce Taiga Hills (ID 161)");
-        biomeLabel.setBorder(new BevelBorder(BevelBorder.LOWERED));
+        biomeLabel.setBorder(createStatusBarBorder());
         statusBar.add(biomeLabel);
         radiusLabel = new JLabel(MessageFormat.format(strings.getString("radius.0"), 15984));
         radiusLabel.setToolTipText(strings.getString("scroll.the.mouse.wheel"));
-        radiusLabel.setBorder(new BevelBorder(BevelBorder.LOWERED));
+        radiusLabel.setBorder(createStatusBarBorder());
         statusBar.add(radiusLabel);
         zoomLabel = new JLabel(MessageFormat.format(strings.getString("zoom.0"), 3200));
-        zoomLabel.setBorder(new BevelBorder(BevelBorder.LOWERED));
+        zoomLabel.setBorder(createStatusBarBorder());
         statusBar.add(zoomLabel);
         final JProgressBar memoryBar = new JProgressBar();
-        memoryBar.setBorder(new BevelBorder(BevelBorder.LOWERED));
+        memoryBar.setBorder(createStatusBarBorder());
         java.awt.Dimension preferredSize = memoryBar.getPreferredSize();
         preferredSize.width = 100;
         memoryBar.setPreferredSize(preferredSize);
@@ -3106,9 +3103,36 @@ public final class App extends JFrame implements BrushControl,
         return statusBar;
     }
 
+    private void showServerChanges() {
+        if (serverChanges == null) {
+            return;
+        }
+        final boolean canMerge = (world != null) && (ExistingMap.get(world) != null);
+        showMessageDialog(this, serverChanges + "\n\nYour copy is out of date. To get the changes:\n" + (canMerge
+                ? "1. Merge what you edited, with Sync to server.\n2. Pull the world again, with Pull from server."
+                : "Pull the world, with Pull from server. If you replace the world on the server instead, they will be lost there."), "Server", INFORMATION_MESSAGE);
+    }
+
+    private static Border createStatusBarBorder() {
+        if (AxiomLaf.isActive()) {
+            return BorderFactory.createCompoundBorder(BorderFactory.createMatteBorder(0, 0, 0, 1, UIManager.getColor("Separator.foreground")), BorderFactory.createEmptyBorder(1, 2, 1, 8));
+        } else {
+            return new BevelBorder(BevelBorder.LOWERED);
+        }
+    }
+
+    /**
+     * Create a layout for a grid of buttons, with space between the buttons if the theme calls for it.
+     */
+    private static GridLayout createButtonGridLayout(int columns) {
+        final int gap = AxiomLaf.isActive() ? Math.round(3 * getUIScale()) : 0;
+        return new GridLayout(0, columns, gap, gap);
+    }
+
     private JPanel createToolPanel() {
         JPanel toolPanel = new JPanel();
-        toolPanel.setLayout(new GridLayout(0, 4));
+        final int columns = AxiomLaf.isActive() ? 6 : 4;
+        toolPanel.setLayout(createButtonGridLayout(columns));
         // TODO: use function keys as accelerators?
         toolPanel.add(createButtonForOperation(new SprayPaint(view), 'r'));
         toolPanel.add(createButtonForOperation(new Pencil(view), 'p'));
@@ -3210,7 +3234,7 @@ public final class App extends JFrame implements BrushControl,
         clearSelectionButton.putClientProperty(KEY_HELP_KEY, "Operation/ClearSelection");
         toolPanel.add(clearSelectionButton);
 
-        while ((toolPanel.getComponentCount() % 4) != 0) {
+        while ((toolPanel.getComponentCount() % columns) != 0) {
             toolPanel.add(Box.createGlue());
         }
         for (Operation operation: operations) {
@@ -3462,7 +3486,7 @@ public final class App extends JFrame implements BrushControl,
             layerPanel.add(soloCheckBox, constraints);
         }
 
-        JPanel colourGrid = new JPanel(new GridLayout(0, 4));
+        JPanel colourGrid = new JPanel(createButtonGridLayout(4));
         for (int i = 1; i < 16; i++) {
             final int layerValue = i;
             JToggleButton button = new JToggleButton(createScaledColourIcon(Annotations.getColour(layerValue, selectedColourScheme)));
@@ -3522,7 +3546,7 @@ public final class App extends JFrame implements BrushControl,
             terrainPanel.add(checkBoxSoloTerrain, constraints);
         }
 
-        JPanel buttonPanel = new JPanel(new GridLayout(0, 5));
+        JPanel buttonPanel = new JPanel(createButtonGridLayout(5));
         // Surface
         buttonPanel.add(createTerrainButton(GRASS));
         buttonPanel.add(createTerrainButton(PERMADIRT));
@@ -3627,7 +3651,7 @@ public final class App extends JFrame implements BrushControl,
     
     private JPanel createCustomTerrainPanel() {
         customTerrainPanel = new JPanel();
-        customTerrainPanel.setLayout(new GridLayout(0, 4));
+        customTerrainPanel.setLayout(createButtonGridLayout(4));
 
         JButton addCustomTerrainButton = new JButton(ACTION_SHOW_CUSTOM_TERRAIN_POPUP);
         addCustomTerrainButton.setMargin(App.BUTTON_INSETS);
@@ -3639,7 +3663,7 @@ public final class App extends JFrame implements BrushControl,
     private JPanel createBrushPanel() {
         JPanel optionsPanel = new JPanel();
         optionsPanel.setLayout(new GridBagLayout());
-        JPanel brushPanel = new JPanel(new GridLayout(0, 3));
+        JPanel brushPanel = new JPanel(createButtonGridLayout(3));
         brushPanel.add(createBrushButton(SymmetricBrush.SPIKE_CIRCLE));
         brushPanel.add(createBrushButton(SymmetricBrush.SPIKE_SQUARE));
         brushPanel.add(createBrushButton(new BitmapBrush(App.class.getResourceAsStream("resources/brush_noise.png"), strings.getString("noise"))));
@@ -3674,7 +3698,7 @@ public final class App extends JFrame implements BrushControl,
     private JPanel createCustomBrushPanel(String title, BrushGroup brushGroup) {
         JPanel customBrushesPanel = new JPanel();
         customBrushesPanel.setLayout(new GridBagLayout());
-        JPanel customBrushPanel = new JPanel(new GridLayout(0, 3));
+        JPanel customBrushPanel = new JPanel(createButtonGridLayout(3));
         for (Brush customBrush: brushGroup.brushes) {
             customBrushPanel.add(createBrushButton(customBrush));
         }
@@ -3897,6 +3921,14 @@ public final class App extends JFrame implements BrushControl,
 
         menuItem = new JMenuItem(ACTION_SAVE_WORLD_AS);
         menuItem.setMnemonic('a');
+        menu.add(menuItem);
+
+        menuItem = new JMenuItem(ACTION_SYNC_WORLD);
+        menuItem.setMnemonic('y');
+        menu.add(menuItem);
+
+        menuItem = new JMenuItem(ACTION_PULL_WORLD);
+        menuItem.setMnemonic('l');
         menu.add(menuItem);
 
         menuItem = new JMenuItem(ACTION_EXPORT_WORLD);
@@ -4243,27 +4275,6 @@ public final class App extends JFrame implements BrushControl,
         
         menu.addSeparator();
 
-        JMenu workspaceLayoutMenu = new JMenu("Workspace layout");
-
-        menuItem = new JMenuItem(ACTION_RESET_DOCKS);
-        menuItem.setMnemonic('r');
-        workspaceLayoutMenu.add(menuItem);
-
-        menuItem = new JMenuItem(ACTION_RESET_ALL_DOCKS);
-        menuItem.setMnemonic('a');
-        workspaceLayoutMenu.add(menuItem);
-
-        ACTION_LOAD_LAYOUT.setEnabled(config.getDefaultJideLayoutData() != null);
-        menuItem = new JMenuItem(ACTION_LOAD_LAYOUT);
-        menuItem.setMnemonic('l');
-        workspaceLayoutMenu.add(menuItem);
-
-        menuItem = new JMenuItem(ACTION_SAVE_LAYOUT);
-        menuItem.setMnemonic('s');
-        workspaceLayoutMenu.add(menuItem);
-        menu.add(workspaceLayoutMenu);
-
-        menu.addSeparator();
         
         menuItem = new JMenuItem(strings.getString("show.3d.view") + "...");
         menuItem.addActionListener(e -> show3DView());
@@ -4473,6 +4484,11 @@ public final class App extends JFrame implements BrushControl,
         });
         menu.add(menuItem);
 
+        menuItem = new JMenuItem("Check for Updates...");
+        menuItem.setMnemonic('u');
+        menuItem.addActionListener(e -> Updater.checkNow(App.this, App.this::saveIfNecessary));
+        menu.add(menuItem);
+
         if (! hideAbout) {
             menuItem = new JMenuItem(strings.getString("about"));
             menuItem.setMnemonic('a');
@@ -4618,6 +4634,8 @@ public final class App extends JFrame implements BrushControl,
         toolBar.add(ACTION_OPEN_WORLD);
         toolBar.add(ACTION_SAVE_WORLD);
         toolBar.add(ACTION_EXPORT_WORLD);
+        toolBar.add(ACTION_SYNC_WORLD);
+        toolBar.add(ACTION_PULL_WORLD);
         toolBar.addSeparator();
         toolBar.add(ACTION_UNDO);
         toolBar.add(ACTION_REDO);
@@ -4909,16 +4927,6 @@ public final class App extends JFrame implements BrushControl,
                 if (operation instanceof PaintOperation) {
                     ((PaintOperation) operation).setPaint(paint);
                 }
-                if (closeCallout("callout_1")) {
-                    // If the user picked an operation which doesn't need a brush, close the "select brush" callout too
-                    if (! (operation instanceof BrushOperation)) {
-                        closeCallout("callout_2");
-                    }
-                    // If the user picked an operation which doesn't use paint, close the "select paint" callout too
-                    if (! (operation instanceof PaintOperation)) {
-                        closeCallout("callout_3");
-                    }
-                }
                 ((GlobalOperation) operation).invoke();
             });
         } else {
@@ -5006,18 +5014,6 @@ public final class App extends JFrame implements BrushControl,
                         deselectTool();
                         DesktopUtils.beep();
                         return;
-                    }
-                    if (closeCallout("callout_1")) {
-                        // If the user picked an operation which doesn't need a
-                        // brush, close the "select brush" callout too
-                        if (! (operation instanceof BrushOperation)) {
-                            closeCallout("callout_2");
-                        }
-                        // If the user picked an operation which doesn't use paint,
-                        // close the "select paint" callout too
-                        if (! (operation instanceof PaintOperation)) {
-                            closeCallout("callout_3");
-                        }
                     }
                     JPanel optionsPanel = operation.getOptionsPanel();
                     if (optionsPanel != null) {
@@ -5167,7 +5163,6 @@ public final class App extends JFrame implements BrushControl,
             ((PaintOperation) activeOperation).setPaint(paint);
         }
         updateLayerVisibility();
-        closeCallout("callout_3");
         cancelPaintSelection();
     }
 
@@ -5277,12 +5272,6 @@ public final class App extends JFrame implements BrushControl,
                     }
                     view.setBrushShape(brush.getBrushShape());
                 }
-            }
-        });
-        button.addMouseListener(new java.awt.event.MouseAdapter() {
-            @Override
-            public void mouseClicked(MouseEvent e) {
-                closeCallout("callout_2");
             }
         });
         brushButtonGroup.add(button);
@@ -6144,6 +6133,69 @@ public final class App extends JFrame implements BrushControl,
         }
     };
     
+    private final BetterAction ACTION_SYNC_WORLD = new BetterAction("syncToServer", "Sync to server...", ICON_SYNC_WORLD, false) {
+        {
+            setShortDescription("Send the world to your Minecraft server");
+        }
+
+        @Override
+        public void performAction(ActionEvent e) {
+            if ((world == null) || (world.getDimension(NORMAL_DETAIL) == null)) {
+                DesktopUtils.beep();
+                return;
+            }
+            pauseAutosave();
+            try {
+                if (world.getImportedFrom() != null) {
+                    DesktopUtils.beep();
+                    if (showConfirmDialog(App.this, strings.getString("this.is.an.imported.world"), strings.getString("imported"), YES_NO_OPTION, WARNING_MESSAGE) != YES_OPTION) {
+                        return;
+                    }
+                }
+                saveCustomBiomes();
+                saveCustomLayers();
+                view.setInhibitUpdates(true);
+                try {
+                    new SyncDialog(App.this, world).setVisible(true);
+                } finally {
+                    view.setInhibitUpdates(false);
+                }
+                syncMonitor.reset();
+                if (threeDeeFrame != null) {
+                    // What is on the server might have changed
+                    threeDeeFrame.refresh(false);
+                }
+            } finally {
+                resumeAutosave();
+            }
+        }
+
+        private static final long serialVersionUID = 1L;
+    };
+
+    private final BetterAction ACTION_PULL_WORLD = new BetterAction("pullFromServer", "Pull from server...", ICON_PULL_WORLD) {
+        {
+            setShortDescription("Open the landscape of a world on your Minecraft server");
+        }
+
+        @Override
+        public void performAction(ActionEvent e) {
+            if (! saveIfNecessary()) {
+                return;
+            }
+            final PullDialog dialog = new PullDialog(App.this);
+            dialog.setVisible(true);
+            if (dialog.getWorld() != null) {
+                clearWorld();
+                // Not marked as saved, so that the user is asked to save it
+                setWorld(dialog.getWorld(), false);
+                lastSelectedFile = null;
+            }
+        }
+
+        private static final long serialVersionUID = 1L;
+    };
+
     private final BetterAction ACTION_IMPORT_MAP = new BetterAction("importMinecraftMap", strings.getString("existing.minecraft.map") + "...", false) {
         {
             setAcceleratorKey(getKeyStroke(VK_I, PLATFORM_COMMAND_MASK));
@@ -6609,53 +6661,6 @@ public final class App extends JFrame implements BrushControl,
         }
     };
     
-    private final BetterAction ACTION_RESET_DOCKS = new BetterAction("resetDockLayout", "Reset current and default") {
-        @Override
-        protected void performAction(ActionEvent e) {
-            DesktopUtils.beep();
-            if (JOptionPane.showConfirmDialog(App.this, "Are you sure you want to reset the workspace?", "Confirm Workspace Reset", YES_NO_OPTION) == YES_OPTION) {
-                dockingManager.resetToDefault();
-                Configuration config = Configuration.getInstance();
-                config.setDefaultJideLayoutData(null);
-                ACTION_LOAD_LAYOUT.setEnabled(false);
-            }
-        }
-    };
-
-    private final BetterAction ACTION_RESET_ALL_DOCKS = new BetterAction("resetAllDockLayout", "Reset current, default and all saved worlds") {
-        @Override
-        protected void performAction(ActionEvent e) {
-            DesktopUtils.beep();
-            if (JOptionPane.showConfirmDialog(App.this, "Are you sure you want to reset the workspace for all worlds?", "Confirm Workspace Reset", YES_NO_OPTION) == YES_OPTION) {
-                dockingManager.resetToDefault();
-                Configuration config = Configuration.getInstance();
-                config.setDefaultJideLayoutData(null);
-                config.setJideLayoutData(null);
-                ACTION_LOAD_LAYOUT.setEnabled(false);
-            }
-        }
-    };
-
-    private final BetterAction ACTION_LOAD_LAYOUT = new BetterAction("loadDockLayout", "Load workspace layout") {
-        @Override
-        protected void performAction(ActionEvent e) {
-            Configuration config = Configuration.getInstance();
-            if (config.getDefaultJideLayoutData() != null) {
-                dockingManager.loadLayoutFrom(new ByteArrayInputStream(config.getDefaultJideLayoutData()));
-            }
-        }
-    };
-
-    private final BetterAction ACTION_SAVE_LAYOUT = new BetterAction("resetDocks", "Save workspace layout") {
-        @Override
-        protected void performAction(ActionEvent e) {
-            Configuration config = Configuration.getInstance();
-            config.setDefaultJideLayoutData(dockingManager.getLayoutRawData());
-            ACTION_LOAD_LAYOUT.setEnabled(true);
-            showInfo(App.this, "Workspace layout saved", "Workspace layout saved");
-        }
-    };
-
     private final BetterAction ACTION_SWITCH_TO_FROM_CEILING = new BetterAction("switchCeiling", "Switch to/from Ceiling") {
         {
             setAcceleratorKey(getKeyStroke(VK_C, PLATFORM_COMMAND_MASK));
@@ -6752,7 +6757,6 @@ public final class App extends JFrame implements BrushControl,
     private final List<Operation> operations;
     private final BrushOptions brushOptions;
     private final CustomBiomeManager customBiomeManager = new CustomBiomeManager();
-    private final Map<String, BufferedImage> callouts = new HashMap<>();
     private final ObservableBoolean selectionState = new ObservableBoolean(true);
     private final boolean darkMode;
     private final MapSelectionController mapSelectionController;
@@ -6767,6 +6771,9 @@ public final class App extends JFrame implements BrushControl,
     private int backgroundZoom;
     private Operation activeOperation;
     private File lastSelectedFile;
+    private SyncMonitor syncMonitor;
+    /** A description of what has changed on the server, or {@code null} if that isn't much. */
+    private String serverChanges;
     private JLabel heightLabel, slopeLabel, locationLabel, waterLabel, materialLabel, radiusLabel, zoomLabel, biomeLabel, levelLabel, brushRotationLabel;
     private int radius = 50;
     private Brush brush = SymmetricBrush.PLATEAU_CIRCLE, toolBrush = SymmetricBrush.COSINE_CIRCLE;
@@ -6796,7 +6803,9 @@ public final class App extends JFrame implements BrushControl,
     };
     private JMenu recentMenu;
     private JPanel toolSettingsPanel, customTerrainPanel;
-    private Timer autosaveTimer;
+    private Timer autosaveTimer, otherInstanceTimer;
+    private JLabel autosaveWarningLabel;
+    private static final int OTHER_INSTANCE_CHECK_INTERVAL = 5000;
     private int pauseAutosave;
     private long autosaveInhibitedUntil;
     private InfoPanel infoPanel;
@@ -6847,6 +6856,8 @@ public final class App extends JFrame implements BrushControl,
     private static final Icon ICON_NEW_WORLD            = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/page_white.png");
     private static final Icon ICON_OPEN_WORLD           = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/folder_page_white.png");
     private static final Icon ICON_SAVE_WORLD           = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/disk.png");
+    private static final Icon ICON_PULL_WORLD           = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/arrow_down.png");
+    private static final Icon ICON_SYNC_WORLD           = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/arrow_up.png");
     private static final Icon ICON_EXPORT_WORLD         = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/map_go.png");
     private static final Icon ICON_EXIT                 = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/door_in.png");
     private static final Icon ICON_ZOOM_IN              = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/magnifier_zoom_in.png");

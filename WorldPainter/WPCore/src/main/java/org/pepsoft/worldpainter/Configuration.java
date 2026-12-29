@@ -262,11 +262,12 @@ public final class Configuration implements Serializable, EventLogger, Minecraft
     }
 
     public synchronized boolean isCheckForUpdates() {
-        return checkForUpdates;
+        return (checkForReleases == null) || checkForReleases;
     }
 
     public synchronized void setCheckForUpdates(boolean checkForUpdates) {
         this.checkForUpdates = checkForUpdates;
+        checkForReleases = checkForUpdates;
     }
 
     public synchronized int getDefaultContourSeparation() {
@@ -552,7 +553,7 @@ public final class Configuration implements Serializable, EventLogger, Minecraft
     }
 
     public synchronized LookAndFeel getLookAndFeel() {
-        return lookAndFeel;
+        return (lookAndFeel != null) ? lookAndFeel : LookAndFeel.AXIOM;
     }
 
     public synchronized void setLookAndFeel(LookAndFeel lookAndFeel) {
@@ -729,6 +730,101 @@ public final class Configuration implements Serializable, EventLogger, Minecraft
 
     public synchronized void setViewDistance(int viewDistance) {
         this.viewDistance = viewDistance;
+    }
+
+    // The Minecraft server to which worlds are synced
+
+    public synchronized String getSyncServerAddress() {
+        return syncServerAddress;
+    }
+
+    public synchronized void setSyncServerAddress(String syncServerAddress) {
+        this.syncServerAddress = syncServerAddress;
+    }
+
+    public synchronized String getSyncServerKey() {
+        return syncServerKey;
+    }
+
+    public synchronized void setSyncServerKey(String syncServerKey) {
+        this.syncServerKey = syncServerKey;
+    }
+
+    public synchronized String getSyncServerWorld() {
+        return syncServerWorld;
+    }
+
+    public synchronized void setSyncServerWorld(String syncServerWorld) {
+        this.syncServerWorld = syncServerWorld;
+    }
+
+    /** How far to show the terrain in the 3D view, in blocks. */
+    public synchronized int getThreeDeeViewDistance() {
+        return (threeDeeViewDistance != null) ? threeDeeViewDistance : 2000;
+    }
+
+    public synchronized void setThreeDeeViewDistance(int threeDeeViewDistance) {
+        this.threeDeeViewDistance = threeDeeViewDistance;
+    }
+
+    /** The quality of the 3D view: 0 for low, 1 for normal or 2 for high. */
+    public synchronized int getThreeDeeQuality() {
+        return (threeDeeQuality != null) ? Math.max(0, Math.min(threeDeeQuality, 2)) : 1;
+    }
+
+    public synchronized void setThreeDeeQuality(int threeDeeQuality) {
+        this.threeDeeQuality = threeDeeQuality;
+    }
+
+    /** Whether to show the textures of blocks in the 3D view. */
+    public synchronized boolean isThreeDeeTextures() {
+        return (threeDeeTextures == null) || threeDeeTextures;
+    }
+
+    public synchronized void setThreeDeeTextures(boolean threeDeeTextures) {
+        this.threeDeeTextures = threeDeeTextures;
+    }
+
+    /** Whether to show shadows in the 3D view. */
+    public synchronized boolean isThreeDeeExistingPlants() {
+        return (threeDeeExistingPlants == null) || threeDeeExistingPlants;
+    }
+
+    public synchronized void setThreeDeeExistingPlants(boolean threeDeeExistingPlants) {
+        this.threeDeeExistingPlants = threeDeeExistingPlants;
+    }
+
+    public synchronized boolean isThreeDeeExistingBuildings() {
+        return (threeDeeExistingBuildings == null) || threeDeeExistingBuildings;
+    }
+
+    public synchronized void setThreeDeeExistingBuildings(boolean threeDeeExistingBuildings) {
+        this.threeDeeExistingBuildings = threeDeeExistingBuildings;
+    }
+
+    public synchronized boolean isThreeDeeExistingCaves() {
+        return (threeDeeExistingCaves == null) || threeDeeExistingCaves;
+    }
+
+    public synchronized void setThreeDeeExistingCaves(boolean threeDeeExistingCaves) {
+        this.threeDeeExistingCaves = threeDeeExistingCaves;
+    }
+
+    public synchronized boolean isThreeDeeShadows() {
+        return (threeDeeShadows == null) || threeDeeShadows;
+    }
+
+    public synchronized void setThreeDeeShadows(boolean threeDeeShadows) {
+        this.threeDeeShadows = threeDeeShadows;
+    }
+
+    /** Whether to use the graphics card for the 3D view, if possible. */
+    public synchronized boolean isThreeDeeGraphicsCard() {
+        return (threeDeeGraphicsCard == null) || threeDeeGraphicsCard;
+    }
+
+    public synchronized void setThreeDeeGraphicsCard(boolean threeDeeGraphicsCard) {
+        this.threeDeeGraphicsCard = threeDeeGraphicsCard;
     }
 
     // Transient settings which aren't stored on disk
@@ -1281,6 +1377,11 @@ public final class Configuration implements Serializable, EventLogger, Minecraft
     private int undoLevels = 100, defaultGridSize = 128, defaultContourSeparation = 10, defaultWidth = 5, defaultHeight = 5, defaultMaxHeight = DEFAULT_PLATFORM.standardMaxHeight;
     private Dimension defaultTerrainAndLayerSettings = new World2(DEFAULT_PLATFORM, World2.DEFAULT_OCEAN_SEED, TileFactoryFactory.createNoiseTileFactory(new Random().nextLong(), surface, DEFAULT_PLATFORM.minZ, defaultMaxHeight, level, waterLevel, lava, beaches, 20, 1.0)).getDimension(NORMAL_DETAIL);
     private boolean toolbarsLocked;
+    /**
+     * Whether to check for releases on GitHub, or {@code null} if the user has not chosen. {@link #checkForUpdates} can't be
+     * used for this because it was always turned off by saving the preferences when there was no update checker.
+     */
+    private Boolean checkForReleases;
     private int version = CURRENT_VERSION, worldFileBackups = 3;
     private float defaultRange = 20, uiScale;
     private double defaultScale = 1.0;
@@ -1331,6 +1432,10 @@ public final class Configuration implements Serializable, EventLogger, Minecraft
     private File overlaysDirectory;
     private Integer maxThreadCount;
     private int viewDistance = 192; // 12 chunks (default of Minecraft 1.18.2)
+    // Settings of the 3D view, or null for the defaults
+    private Integer threeDeeViewDistance, threeDeeQuality;
+    private Boolean threeDeeTextures, threeDeeShadows, threeDeeGraphicsCard, threeDeeExistingPlants, threeDeeExistingBuildings, threeDeeExistingCaves;
+    private String syncServerAddress, syncServerKey, syncServerWorld;
 
     /**
      * The acceleration type is only stored here at runtime. It is saved to disk
@@ -1354,7 +1459,7 @@ public final class Configuration implements Serializable, EventLogger, Minecraft
 
     public enum DonationStatus {DONATED, NO_THANK_YOU}
     
-    public enum LookAndFeel {SYSTEM, METAL, NIMBUS, DARK_METAL, DARK_NIMBUS}
+    public enum LookAndFeel {SYSTEM, METAL, NIMBUS, DARK_METAL, DARK_NIMBUS, AXIOM}
 
     public enum OverlayType {SCALE_ON_LOAD, OPTIMISE_ON_LOAD, SCALE_ON_PAINT}
 

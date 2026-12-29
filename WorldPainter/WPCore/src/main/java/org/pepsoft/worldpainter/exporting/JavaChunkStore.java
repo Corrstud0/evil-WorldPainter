@@ -65,13 +65,24 @@ public class JavaChunkStore implements ChunkStore {
     }
 
     public boolean visitRegions(RegionVisitor visitor, boolean readOnly, String operation, Set<DataType> dataTypes) throws IOException {
+        return visitRegions(visitor, readOnly, operation, dataTypes, null);
+    }
+
+    /**
+     * @param area The chunks in which the visitor is interested, or {@code null} for all of them. Regions which are
+     *             completely outside it are skipped.
+     */
+    private boolean visitRegions(RegionVisitor visitor, boolean readOnly, String operation, Set<DataType> dataTypes, Rectangle area) throws IOException {
         flush();
 
         final Pattern regionFilePattern = (platform == JAVA_MCREGION)
                 ? Pattern.compile("r\\.(-?\\d+)\\.(-?\\d+)\\.mcr")
                 : Pattern.compile("r\\.(-?\\d+)\\.(-?\\d+)\\.mca");
         final File[] files = requireNonNull(regionDir.listFiles((dir, name) -> {
-            if (! regionFilePattern.matcher(name).matches()) {
+            final Matcher matcher = regionFilePattern.matcher(name);
+            if (! matcher.matches()) {
+                return false;
+            } else if ((area != null) && (! area.intersects(Integer.parseInt(matcher.group(1)) << 5, Integer.parseInt(matcher.group(2)) << 5, 32, 32))) {
                 return false;
             } else if (new File(dir, name).length() == 0) {
                 // TODO should we be skipping empty files when readOnly is false?
@@ -168,12 +179,21 @@ public class JavaChunkStore implements ChunkStore {
 
     @Override
     public boolean visitChunks(ChunkVisitor visitor) {
-        return visitChunks(visitor, true, "visiting chunks", dataTypes);
+        return visitChunks(visitor, true, "visiting chunks", dataTypes, null);
+    }
+
+    /**
+     * Visit all chunks in an area. Other chunks are not read from disk.
+     *
+     * @param area The area to visit, in chunks.
+     */
+    public boolean visitChunks(ChunkVisitor visitor, Rectangle area) {
+        return visitChunks(visitor, true, "visiting chunks", dataTypes, area);
     }
 
     @Override
     public boolean visitChunksForEditing(ChunkVisitor visitor) {
-        return visitChunks(visitor, false, "modifying chunks", dataTypes);
+        return visitChunks(visitor, false, "modifying chunks", dataTypes, null);
     }
 
     @Override
@@ -249,6 +269,18 @@ public class JavaChunkStore implements ChunkStore {
      */
     @Override
     public Chunk getChunk(int x, int z) {
+        return getChunk(x, z, false);
+    }
+
+    /**
+     * Load a chunk. Returns {@code null} if the chunk does not exist in the map.
+     *
+     * @param x        The X coordinate in the Minecraft coordinate system of the chunk to load.
+     * @param z        The Z coordinate in the Minecraft coordinate system of the chunk to load.
+     * @param readOnly Whether the chunk will not be changed. This makes it possible to load more recent formats.
+     * @return The specified chunk, or {@code null} if the chunk does not exist in the map.
+     */
+    public Chunk getChunk(int x, int z, boolean readOnly) {
         try {
             final Map<DataType, Tag> tags = new HashMap<>();
             for (DataType type: dataTypes) {
@@ -266,7 +298,7 @@ public class JavaChunkStore implements ChunkStore {
             if (! tags.containsKey(REGION)) {
                 return null;
             }
-            return platformProvider.createChunk(platform, tags, minHeight, maxHeight, false);
+            return platformProvider.createChunk(platform, tags, minHeight, maxHeight, readOnly);
         } catch (IOException e) {
             throw new RuntimeException("I/O error loading chunk", e);
         }
@@ -402,11 +434,15 @@ public class JavaChunkStore implements ChunkStore {
         }
     }
 
-    private boolean visitChunks(ChunkVisitor visitor, boolean readOnly, String operation, Set<DataType> dataTypes) {
+    private boolean visitChunks(ChunkVisitor visitor, boolean readOnly, String operation, Set<DataType> dataTypes, Rectangle area) {
         try {
             return visitRegions(regions -> {
+                final int regionX = regions.get(REGION).getX(), regionZ = regions.get(REGION).getZ();
                 for (int x = 0; x < 32; x++) {
                     for (int z = 0; z < 32; z++) {
+                        if ((area != null) && (! area.contains((regionX << 5) | x, (regionZ << 5) | z))) {
+                            continue;
+                        }
                         boolean exceptionFromChunkVisitor = false;
                         try {
                             if (regions.get(REGION).containsChunk(x, z)) {
@@ -446,7 +482,7 @@ public class JavaChunkStore implements ChunkStore {
                     }
                 }
                 return true;
-            }, readOnly, operation, dataTypes);
+            }, readOnly, operation, dataTypes, area);
         } catch (IOException e) {
             throw new RuntimeException("I/O error while visiting regions of " + regionDir, e);
         }

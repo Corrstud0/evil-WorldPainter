@@ -108,6 +108,9 @@
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
 
+        <!-- The version of this modified WorldPainter. The updater compares this with the latest release on GitHub -->
+        <evil.release>1.0.0</evil.release>
+
         <!-- Core dependencies -->
         <pepsoft.utils.version>2.2.0</pepsoft.utils.version>
         <pepsoft.swingutils.version>2.0.0</pepsoft.swingutils.version>
@@ -125,6 +128,9 @@
         <!-- GUI dependencies -->
         <jpen.version>2-150301</jpen.version>
         <jide.version>3.8.1</jide.version>
+        <flatlaf.version>3.8</flatlaf.version>
+        <lwjgl.version>3.3.6</lwjgl.version>
+        <flatlaf-fonts-inter.version>4.1</flatlaf-fonts-inter.version>
         <laf-dark.version>201403101706</laf-dark.version>
         <logback.version>1.2.11</logback.version>
         <log4j-to-slf4j.version>2.17.2</log4j-to-slf4j.version>

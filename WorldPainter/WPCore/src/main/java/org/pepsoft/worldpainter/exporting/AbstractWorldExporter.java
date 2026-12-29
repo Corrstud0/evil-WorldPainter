@@ -234,7 +234,7 @@ public abstract class AbstractWorldExporter implements WorldExporter {
                 // Export each individual region
                 for (Point region: sortedRegions) {
                     final Point regionCoords = region;
-                    executor.execute(() -> {
+                    executor.execute(limitMemory(combined, ceiling, regionCoords, () -> {
                         if (abort.get()) {
                             return;
                         }
@@ -303,7 +303,7 @@ public abstract class AbstractWorldExporter implements WorldExporter {
                                 }
                             }
                         }
-                    });
+                    }));
                 }
             } finally {
                 executor.shutdown();
@@ -1020,7 +1020,9 @@ public abstract class AbstractWorldExporter implements WorldExporter {
     }
 
     protected final ExecutorService createExecutorService(String operation, int jobCount) {
-        return MDCThreadPoolExecutor.newFixedThreadPool(chooseThreadCountForExport(operation, jobCount), new ThreadFactory() {
+        final int threadCount = chooseThreadCountForExport(operation, jobCount);
+        memoryLimiter = new RegionMemoryLimiter();
+        return MDCThreadPoolExecutor.newFixedThreadPool(threadCount, new ThreadFactory() {
             @Override
             public synchronized Thread newThread(Runnable r) {
                 Thread thread = new Thread(threadGroup, r, operation.toLowerCase().replaceAll("\\s+", "-") + "-" + nextID++);
@@ -1031,6 +1033,16 @@ public abstract class AbstractWorldExporter implements WorldExporter {
             private final ThreadGroup threadGroup = new ThreadGroup(operation);
             private int nextID = 1;
         });
+    }
+
+    /**
+     * Wrap a task that generates a region, so that it waits if there isn't enough memory for it while other regions are
+     * being generated. Must be called after {@link #createExecutorService(String, int)}.
+     *
+     * @param ceiling The ceiling dimension that will be generated at the same time, if any.
+     */
+    protected final Runnable limitMemory(Dimension dimension, Dimension ceiling, Point regionCoords, Runnable task) {
+        return memoryLimiter.limit(dimension, ceiling, regionCoords, task);
     }
 
     protected final void applyWorldExportSettings(Collection<? extends Layer> layers) {
@@ -1272,6 +1284,7 @@ public abstract class AbstractWorldExporter implements WorldExporter {
     protected final World2 world;
     protected final BlockBasedPlatformProvider platformProvider;
     protected final Semaphore performingFixups = new Semaphore(1);
+    private RegionMemoryLimiter memoryLimiter;
     protected final Platform platform;
     protected final WorldExportSettings worldExportSettings;
     protected final boolean populateSupported;

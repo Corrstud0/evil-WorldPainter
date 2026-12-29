@@ -535,6 +535,15 @@ public class World2 extends InstanceKeeper implements Serializable, Cloneable {
     }
 
     /**
+     * Forget what was on the server from which this world was pulled, because the coordinates no longer match.
+     */
+    private void removeExistingMap() {
+        if ((attributes != null) && (attributes.remove(ATTRIBUTE_NAME_EXISTING_MAP) != null) && attributes.isEmpty()) {
+            attributes = null;
+        }
+    }
+
+    /**
      * Transforms all dimensions of this world horizontally. If an undo manager is installed, this operation will
      * destroy all undo info. This version also transforms the {@code upIs} property.
      * 
@@ -548,6 +557,7 @@ public class World2 extends InstanceKeeper implements Serializable, Cloneable {
             dimension.transform(transform, (progressReceiver != null) ? new SubProgressReceiver(progressReceiver, (float) dim / dimCount, 1.0f / dimCount) : null);
             dim++;
         }
+        removeExistingMap();
         Point oldSpawnPoint = spawnPoint;
         spawnPoint = transform.transform(spawnPoint);
         propertyChangeSupport.firePropertyChange("spawnPoint", oldSpawnPoint, spawnPoint);
@@ -570,6 +580,7 @@ public class World2 extends InstanceKeeper implements Serializable, Cloneable {
     public void transform(Anchor anchor, CoordinateTransform transform, ProgressReceiver progressReceiver) throws ProgressReceiver.OperationCancelled {
         dimensionsByAnchor.get(anchor).transform(transform, progressReceiver);
         if (anchor.equals(NORMAL_DETAIL)) {
+            removeExistingMap();
             Point oldSpawnPoint = spawnPoint;
             spawnPoint = transform.transform(spawnPoint);
             propertyChangeSupport.firePropertyChange("spawnPoint", oldSpawnPoint, spawnPoint);
@@ -952,6 +963,12 @@ public class World2 extends InstanceKeeper implements Serializable, Cloneable {
     private Platform platform;
     private GameType gameTypeObj = GameType.SURVIVAL;
     private Map<String, Object> attributes;
+
+    /** Whether chunks marked as read-only should be exported like any other. */
+    public static final AttributeKey<Boolean> ATTRIBUTE_EXPORT_READ_ONLY = new AttributeKey<>("org.pepsoft.worldpainter.exportReadOnly", false);
+
+    /** The attribute in which is stored what was on the server when this world was pulled from it. */
+    public static final String ATTRIBUTE_NAME_EXISTING_MAP = "org.pepsoft.worldpainter.sync.existingMap";
     @Deprecated
     private SuperflatPreset superflatPreset;
     private Map<Anchor, Dimension> dimensionsByAnchor = new HashMap<>();

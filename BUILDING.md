@@ -11,6 +11,16 @@ Once all dependencies are installed and the toolchains set up you can build Worl
 ## Run WorldPainter
 Once it is built, you can run WorldPainter by invoking the `exec:exec` goal on the `WPGUI` module, or by running the main class: `org.pepsoft.worldpainter.Main`.
 
+## Build the server plugin
+The `WorldPainterSync` directory is a separate Maven project, which needs a Java 25 JDK. Build it with the `package` goal.
+
+## Make a release
+WorldPainter looks at the latest release on GitHub to see whether there is an update, so:
+
+1. Increase `evil.release` in `WorldPainter/pom.xml`, and build WorldPainter.
+2. Create the package for Windows from that of the previous release: `python3 packaging/windows/package.py <previous WorldPainter-Windows.zip> <new WorldPainter-Windows.zip>`
+3. Create a release on GitHub with the tag `v` followed by the same version number (for instance `v1.0.1`), and add the package to it. It must be called `WorldPainter-Windows.zip`. The description of the release is shown to users as what is new.
+
 ## Develop WorldPainter
 For a few pointers, pitfalls and gotchas about developing WorldPainter, see [this page](https://www.worldpainter.net/trac/wiki/DevelopingWorldPainter).
 

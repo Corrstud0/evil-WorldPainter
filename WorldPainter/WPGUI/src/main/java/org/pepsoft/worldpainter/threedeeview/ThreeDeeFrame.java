@@ -12,10 +12,12 @@ import org.pepsoft.util.swing.ProgressDialog;
 import org.pepsoft.util.swing.ProgressTask;
 import org.pepsoft.worldpainter.App;
 import org.pepsoft.worldpainter.ColourScheme;
+import org.pepsoft.worldpainter.Configuration;
 import org.pepsoft.worldpainter.Dimension;
 import org.pepsoft.worldpainter.Tile;
 import org.pepsoft.worldpainter.biomeschemes.CustomBiomeManager;
 import org.pepsoft.worldpainter.layers.Layer;
+import org.pepsoft.worldpainter.sync.ExistingMap;
 import org.pepsoft.worldpainter.threedeeview.Tile3DRenderer.LayerVisibilityMode;
 import org.pepsoft.worldpainter.util.BetterAction;
 import org.pepsoft.worldpainter.util.ImageUtils;
@@ -24,14 +26,17 @@ import javax.imageio.ImageIO;
 import javax.swing.*;
 import java.awt.*;
 import java.awt.event.*;
+import java.awt.image.BufferedImage;
 import java.io.File;
 import java.io.IOException;
 import java.util.Set;
+import java.util.function.Consumer;
 
 import static org.pepsoft.util.GUIUtils.scaleToUI;
 import static org.pepsoft.util.swing.MessageUtils.beepAndShowError;
 import static org.pepsoft.worldpainter.App.INT_NUMBER_FORMAT;
 import static org.pepsoft.worldpainter.Constants.DIM_NORMAL;
+import static org.pepsoft.worldpainter.Constants.TILE_SIZE;
 import static org.pepsoft.worldpainter.Dimension.Anchor.NORMAL_DETAIL;
 import static org.pepsoft.worldpainter.threedeeview.Tile3DRenderer.LayerVisibilityMode.*;
 import static org.pepsoft.worldpainter.util.LayoutUtils.setDefaultSizeAndLocation;
@@ -94,7 +99,14 @@ public class ThreeDeeFrame extends JFrame implements WindowListener {
             }
         });
         
-        getContentPane().add(scrollPane, BorderLayout.CENTER);
+        // The perspective view or the isometric view, depending on the mode
+        getContentPane().add(viewContainer, BorderLayout.CENTER);
+
+        helpLabel.setBorder(BorderFactory.createEmptyBorder(2, 6, 2, 6));
+        getContentPane().add(helpLabel, BorderLayout.SOUTH);
+
+        isometricButton.setToolTipText("Switch between the perspective view and an isometric view of the whole map");
+        isometricButton.addActionListener(e -> setIsometric(isometricButton.isSelected()));
         
         alwaysOnTopButton.setToolTipText("Set the 3D view window to be always on top");
         alwaysOnTopButton.addActionListener(e -> {
@@ -108,6 +120,10 @@ public class ThreeDeeFrame extends JFrame implements WindowListener {
         JToolBar toolBar = new JToolBar();
         toolBar.setFloatable(false);
         toolBar.add(alwaysOnTopButton);
+        toolBar.add(isometricButton);
+        optionsButton.setToolTipText("Change the view distance, quality and appearance of the 3D view");
+        optionsButton.addActionListener(e -> createOptionsMenu().show(optionsButton, 0, optionsButton.getHeight()));
+        toolBar.add(optionsButton);
         toolBar.addSeparator();
         toolBar.add(ROTATE_LEFT_ACTION);
         toolBar.add(ROTATE_RIGHT_ACTION);
@@ -135,7 +151,6 @@ public class ThreeDeeFrame extends JFrame implements WindowListener {
 
         glassPane = new GlassPane();
         setGlassPane(glassPane);
-        getGlassPane().setVisible(true);
         
         ActionMap actionMap = rootPane.getActionMap();
         actionMap.put("rotateLeft", ROTATE_LEFT_ACTION);
@@ -167,12 +182,150 @@ public class ThreeDeeFrame extends JFrame implements WindowListener {
     public final void setDimension(Dimension dimension) {
         this.dimension = dimension;
         if (dimension != null) {
+            createView();
+            MOVE_TO_SPAWN_ACTION.setEnabled(dimension.getAnchor().equals((dimension.getWorld().getSpawnPointDimension() == null) ? NORMAL_DETAIL : dimension.getWorld().getSpawnPointDimension()));
+        }
+    }
+
+    private JPopupMenu createOptionsMenu() {
+        final Configuration config = Configuration.getInstance();
+        final JPopupMenu menu = new JPopupMenu();
+        final JCheckBoxMenuItem texturesItem = new JCheckBoxMenuItem("Block textures", config.isThreeDeeTextures() && BlockTextures.isAvailable());
+        texturesItem.setEnabled(BlockTextures.isAvailable());
+        texturesItem.setToolTipText(BlockTextures.isAvailable() ? "Show the textures from your Minecraft installation" : "Not available because no Minecraft installation was found");
+        texturesItem.addActionListener(e -> {
+            config.setThreeDeeTextures(texturesItem.isSelected());
+            perspectiveView.loadSettings();
+        });
+        menu.add(texturesItem);
+        final JCheckBoxMenuItem shadowsItem = new JCheckBoxMenuItem("Sun shadows", config.isThreeDeeShadows());
+        shadowsItem.addActionListener(e -> {
+            config.setThreeDeeShadows(shadowsItem.isSelected());
+            perspectiveView.loadSettings();
+        });
+        menu.add(shadowsItem);
+        final JCheckBoxMenuItem graphicsCardItem = new JCheckBoxMenuItem("Use the graphics card", config.isThreeDeeGraphicsCard());
+        final String problem = GpuRenderer.getProblem(), device = GpuRenderer.getDevice();
+        if (problem != null) {
+            graphicsCardItem.setText("Use the graphics card (not working)");
+            // Compilers can produce lots of messages
+            graphicsCardItem.setToolTipText(problem.lines().findFirst().orElse("") + ". Turn this off and on to try again.");
+        } else {
+            if (device != null) {
+                graphicsCardItem.setText("Use the graphics card (" + device + ")");
+            }
+            graphicsCardItem.setToolTipText("This is faster than using the processor. Turn it off if the 3D view doesn't look right.");
+        }
+        graphicsCardItem.addActionListener(e -> {
+            config.setThreeDeeGraphicsCard(graphicsCardItem.isSelected());
+            if (graphicsCardItem.isSelected()) {
+                GpuRenderer.retry();
+            }
+            perspectiveView.loadSettings();
+        });
+        menu.add(graphicsCardItem);
+        if ((dimension != null) && (ExistingMap.get(dimension.getWorld()) != null)) {
+            menu.addSeparator();
+            addExistingMapItem(menu, "Trees and plants on the server", "Show the trees and plants that were on the server when this world was pulled", config.isThreeDeeExistingPlants(), config::setThreeDeeExistingPlants);
+            addExistingMapItem(menu, "Buildings on the server", "Show the buildings that were on the server when this world was pulled", config.isThreeDeeExistingBuildings(), config::setThreeDeeExistingBuildings);
+            addExistingMapItem(menu, "Caves near the surface", "Colour the ground above caves that are near the surface on the server", config.isThreeDeeExistingCaves(), config::setThreeDeeExistingCaves);
+        }
+        menu.addSeparator();
+        final JMenu distanceMenu = new JMenu("View distance");
+        for (int distance: VIEW_DISTANCES) {
+            final JMenuItem item = new JRadioButtonMenuItem(INT_NUMBER_FORMAT.format(distance) + " blocks", distance == config.getThreeDeeViewDistance());
+            item.addActionListener(e -> {
+                config.setThreeDeeViewDistance(distance);
+                final PerspectiveView previousView = perspectiveView;
+                createView();
+                perspectiveView.copyCamera(previousView);
+            });
+            if (distance > PerspectiveView.getMaxViewDistance()) {
+                item.setEnabled(false);
+                item.setToolTipText("There is not enough memory available for this distance");
+            }
+            distanceMenu.add(item);
+        }
+        distanceMenu.addSeparator();
+        final JMenuItem objectsItem = new JMenuItem("Trees and other objects: up to " + INT_NUMBER_FORMAT.format(perspectiveView.getObjectDistance()) + " blocks");
+        objectsItem.setToolTipText("Further away only the ground and the outlines of the buildings on the server are shown, to save memory");
+        objectsItem.setEnabled(false);
+        distanceMenu.add(objectsItem);
+        menu.add(distanceMenu);
+        final JMenu qualityMenu = new JMenu("Quality");
+        for (int i = 0; i < QUALITIES.length; i++) {
+            final int quality = i;
+            final JMenuItem item = new JRadioButtonMenuItem(QUALITIES[i], i == config.getThreeDeeQuality());
+            item.addActionListener(e -> {
+                config.setThreeDeeQuality(quality);
+                perspectiveView.loadSettings();
+            });
+            qualityMenu.add(item);
+        }
+        menu.add(qualityMenu);
+        return menu;
+    }
+
+    private void addExistingMapItem(JPopupMenu menu, String name, String toolTip, boolean selected, Consumer<Boolean> setter) {
+        final JCheckBoxMenuItem item = new JCheckBoxMenuItem(name, selected);
+        item.setToolTipText(toolTip);
+        item.addActionListener(e -> {
+            setter.accept(item.isSelected());
+            perspectiveView.refresh();
+        });
+        menu.add(item);
+    }
+
+    /**
+     * Create the view for the current mode and dimension, replacing the existing one, if any.
+     */
+    private void createView() {
+        viewContainer.removeAll();
+        threeDeeView = null;
+        perspectiveView = null;
+        if (isometric) {
             threeDeeView = new ThreeDeeView(dimension, colourScheme, customBiomeManager, rotation, zoom);
             threeDeeView.setLayerVisibility(layerVisibility);
             threeDeeView.setHiddenLayers(hiddenLayers);
             scrollPane.setViewportView(threeDeeView);
-            MOVE_TO_SPAWN_ACTION.setEnabled(dimension.getAnchor().equals((dimension.getWorld().getSpawnPointDimension() == null) ? NORMAL_DETAIL : dimension.getWorld().getSpawnPointDimension()));
+            viewContainer.add(scrollPane, BorderLayout.CENTER);
             glassPane.setRotation(DIRECTIONS[rotation], dimension.getAnchor().invert);
+        } else {
+            scrollPane.setViewportView(null);
+            perspectiveView = new PerspectiveView(dimension, colourScheme, customBiomeManager, layerVisibility, hiddenLayers);
+            if (coords != null) {
+                perspectiveView.moveTo(coords.x, coords.y);
+            }
+            viewContainer.add(perspectiveView, BorderLayout.CENTER);
+        }
+        glassPane.setVisible(isometric);
+        optionsButton.setEnabled(! isometric);
+        helpLabel.setText(isometric ? "Drag - Move   |   Wheel - Zoom" : "LMB - Rotate   |   RMB - Move   |   Wheel - Zoom   |   WASD - Fly   |   Q/E - Down/Up   |   Shift - Faster");
+        ZOOM_IN_ACTION.setEnabled((! isometric) || (zoom < MAX_ZOOM));
+        ZOOM_OUT_ACTION.setEnabled((! isometric) || (zoom > MIN_ZOOM));
+        RESET_ZOOM_ACTION.setEnabled((! isometric) || (zoom != 1));
+        viewContainer.revalidate();
+        viewContainer.repaint();
+        if (perspectiveView != null) {
+            perspectiveView.requestFocusInWindow();
+        }
+    }
+
+    private void setIsometric(boolean isometric) {
+        if (isometric == this.isometric) {
+            return;
+        }
+        // Keep looking at the same location
+        if (perspectiveView != null) {
+            coords = perspectiveView.getFocusPoint();
+        } else if ((threeDeeView != null) && (threeDeeView.getCentreMostTile() != null)) {
+            final Tile tile = threeDeeView.getCentreMostTile();
+            coords = new Point(tile.getX() * TILE_SIZE + TILE_SIZE / 2, tile.getY() * TILE_SIZE + TILE_SIZE / 2);
+        }
+        this.isometric = isometric;
+        if (dimension != null) {
+            createView();
+            SwingUtilities.invokeLater(() -> moveTo(coords));
         }
     }
 
@@ -180,6 +333,9 @@ public class ThreeDeeFrame extends JFrame implements WindowListener {
         this.hiddenLayers = hiddenLayers;
         if (threeDeeView != null) {
             threeDeeView.setHiddenLayers(hiddenLayers);
+        }
+        if (perspectiveView != null) {
+            perspectiveView.setHiddenLayers(hiddenLayers);
         }
     }
 
@@ -192,12 +348,19 @@ public class ThreeDeeFrame extends JFrame implements WindowListener {
 
     public void moveTo(Point coords) {
         this.coords = coords;
-        threeDeeView.moveTo(coords.x, coords.y);
+        if (threeDeeView != null) {
+            threeDeeView.moveTo(coords.x, coords.y);
+        } else if (perspectiveView != null) {
+            perspectiveView.moveTo(coords.x, coords.y);
+        }
     }
 
     public void refresh(boolean clear) {
         if (threeDeeView != null) {
             threeDeeView.refresh(clear);
+        }
+        if (perspectiveView != null) {
+            perspectiveView.refresh();
         }
     }
 
@@ -210,6 +373,9 @@ public class ThreeDeeFrame extends JFrame implements WindowListener {
         this.layerVisibility = layerVisibility;
         if (threeDeeView != null) {
             threeDeeView.setLayerVisibility(layerVisibility);
+        }
+        if (perspectiveView != null) {
+            perspectiveView.setLayerVisibility(layerVisibility);
         }
     }
 
@@ -229,11 +395,15 @@ public class ThreeDeeFrame extends JFrame implements WindowListener {
     
     private final Action ROTATE_LEFT_ACTION = new BetterAction("rotate3DViewLeft", "Rotate left", ICON_ROTATE_LEFT) {
         {
-            setShortDescription("Rotate the view 90 degrees anticlockwise (l)");
+            setShortDescription("Rotate the view anticlockwise (l)");
         }
         
         @Override
         public void performAction(ActionEvent e) {
+            if (perspectiveView != null) {
+                perspectiveView.rotate(-Math.PI / 4);
+                return;
+            }
             rotation--;
             if (rotation < 0) {
                 rotation = 3;
@@ -255,11 +425,15 @@ public class ThreeDeeFrame extends JFrame implements WindowListener {
     
     private final Action ROTATE_RIGHT_ACTION = new BetterAction("rotate3DViewRight", "Rotate right", ICON_ROTATE_RIGHT) {
         {
-            setShortDescription("Rotate the view 90 degrees clockwise (r)");
+            setShortDescription("Rotate the view clockwise (r)");
         }
         
         @Override
         public void performAction(ActionEvent e) {
+            if (perspectiveView != null) {
+                perspectiveView.rotate(Math.PI / 4);
+                return;
+            }
             rotation++;
             if (rotation > 3) {
                 rotation = 0;
@@ -286,8 +460,8 @@ public class ThreeDeeFrame extends JFrame implements WindowListener {
         
         @Override
         public void performAction(ActionEvent e) {
-            final Rectangle imageBounds = threeDeeView.getImageBounds();
-            if (! imageFitsInJavaArray(imageBounds)) {
+            final Rectangle imageBounds = (threeDeeView != null) ? threeDeeView.getImageBounds() : null;
+            if ((imageBounds != null) && (! imageFitsInJavaArray(imageBounds))) {
                 beepAndShowError(ThreeDeeFrame.this, "The 3D image is too large to export to an image.\nThe area (width x height) may not be more than " + INT_NUMBER_FORMAT.format(Integer.MAX_VALUE), "3D Image Too Large");
                 return;
             }
@@ -317,7 +491,14 @@ public class ThreeDeeFrame extends JFrame implements WindowListener {
                         @Override
                         public Boolean execute(ProgressReceiver progressReceiver) throws OperationCancelled {
                             try {
-                                return ImageIO.write(threeDeeView.getImage(imageBounds, progressReceiver), type, file);
+                                final BufferedImage image;
+                                if (imageBounds != null) {
+                                    image = threeDeeView.getImage(imageBounds, progressReceiver);
+                                } else {
+                                    // Export what is currently in view, at double the resolution
+                                    image = perspectiveView.renderImage(perspectiveView.getWidth() * 2, perspectiveView.getHeight() * 2);
+                                }
+                                return ImageIO.write(image, type, file);
                             } catch (IOException e) {
                                 throw new RuntimeException("I/O error while exporting image", e);
                             }
@@ -341,7 +522,7 @@ public class ThreeDeeFrame extends JFrame implements WindowListener {
         public void performAction(ActionEvent e) {
             if (dimension.getAnchor().dim == DIM_NORMAL) {
                 Point spawn = dimension.getWorld().getSpawnPoint();
-                threeDeeView.moveTo(spawn.x, spawn.y);
+                moveTo(spawn);
             }
         }
         
@@ -355,7 +536,7 @@ public class ThreeDeeFrame extends JFrame implements WindowListener {
         
         @Override
         public void performAction(ActionEvent e) {
-            threeDeeView.moveTo(0, 0);
+            moveTo(new Point(0, 0));
         }
         
         private static final long serialVersionUID = 1L;
@@ -368,6 +549,10 @@ public class ThreeDeeFrame extends JFrame implements WindowListener {
         
         @Override
         public void performAction(ActionEvent e) {
+            if (perspectiveView != null) {
+                perspectiveView.zoom(2);
+                return;
+            }
             final Rectangle visibleRect = threeDeeView.getVisibleRect();
             zoom++;
             threeDeeView.setZoom(zoom);
@@ -393,12 +578,16 @@ public class ThreeDeeFrame extends JFrame implements WindowListener {
     
     private final Action RESET_ZOOM_ACTION = new BetterAction("reset3DViewZoom", "Reset zoom", ICON_RESET_ZOOM) {
         {
-            setShortDescription("Reset the zoom level to 1:1");
+            setShortDescription("Reset the zoom level and angle");
             setEnabled(false);
         }
         
         @Override
         public void performAction(ActionEvent e) {
+            if (perspectiveView != null) {
+                perspectiveView.reset();
+                return;
+            }
             final Rectangle visibleRect = threeDeeView.getVisibleRect();
             if (zoom < 1) {
                 while (zoom < 1) {
@@ -446,6 +635,10 @@ public class ThreeDeeFrame extends JFrame implements WindowListener {
         
         @Override
         public void performAction(ActionEvent e) {
+            if (perspectiveView != null) {
+                perspectiveView.zoom(-2);
+                return;
+            }
             final Rectangle visibleRect = threeDeeView.getVisibleRect();
             zoom--;
             threeDeeView.setZoom(zoom);
@@ -509,7 +702,15 @@ public class ThreeDeeFrame extends JFrame implements WindowListener {
     private final ButtonGroup layerVisibilityButtonGroup = new ButtonGroup();
     final JToggleButton alwaysOnTopButton = new JToggleButton(ICON_ALWAYS_ON_TOP);
     private Dimension dimension;
+    private final JToggleButton isometricButton = new JToggleButton("Isometric");
+    private final JButton optionsButton = new JButton("Options");
+    private final JPanel viewContainer = new JPanel(new BorderLayout());
+    private final JLabel helpLabel = new JLabel(" ");
+    /** The isometric view, or {@code null} if the perspective view is active. */
     private ThreeDeeView threeDeeView;
+    /** The perspective view, or {@code null} if the isometric view is active. */
+    private PerspectiveView perspectiveView;
+    private boolean isometric;
     private ColourScheme colourScheme;
     private int rotation = 3, zoom = 1;
     private Point coords;
@@ -528,6 +729,8 @@ public class ThreeDeeFrame extends JFrame implements WindowListener {
     private static final Icon ICON_RESET_ZOOM     = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/magnifier.png");
     private static final Icon ICON_ZOOM_OUT       = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/magnifier_zoom_out.png");
     
+    private static final int[] VIEW_DISTANCES = {500, 1000, 2000, 3000, 4000, 6000, 8000, 12000, 16000};
+    private static final String[] QUALITIES = {"Low (fastest)", "Normal", "High (slowest)"};
     private static final int MIN_ZOOM = -2;
     private static final int MAX_ZOOM = 4;
     

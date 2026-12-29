@@ -69,6 +69,7 @@ public class WorldPainterChunkFactory implements ChunkFactory {
                         && (dimension.getSubsurfaceLayerAnchor() == Dimension.LayerAnchor.TERRAIN);
         subSurfacePatternHeight = subSurfaceLayersRelativeToTerrain ? Terrain.getCustomMaterial(subsurfaceMaterial.getCustomTerrainIndex()).getPatternHeight() : -1;
         maxY = this.maxHeight - 1;
+        exportReadOnly = (dimension.getWorld() != null) && dimension.getWorld().getAttribute(World2.ATTRIBUTE_EXPORT_READ_ONLY).orElse(false);
         undergroundBiome = dimension.getUndergroundBiome();
         biomesSupported2D = platform.capabilities.contains(BIOMES);
         biomesSupported3D = platform.capabilities.contains(BIOMES_3D);
@@ -110,7 +111,7 @@ public class WorldPainterChunkFactory implements ChunkFactory {
     }
     
     public ChunkCreationResult createChunk(Tile tile, int chunkX, int chunkZ) {
-        if (tile.getBitLayerValue(ReadOnly.INSTANCE, (chunkX << 4) & TILE_SIZE_MASK, (chunkZ << 4) & TILE_SIZE_MASK)
+        if (((! exportReadOnly) && tile.getBitLayerValue(ReadOnly.INSTANCE, (chunkX << 4) & TILE_SIZE_MASK, (chunkZ << 4) & TILE_SIZE_MASK))
                 || tile.getBitLayerValue(NotPresent.INSTANCE, (chunkX << 4) & TILE_SIZE_MASK, (chunkZ << 4) & TILE_SIZE_MASK)) {
             // Chunk is marked as read-only or not present; don't export or
             // merge it
@@ -370,6 +371,7 @@ public class WorldPainterChunkFactory implements ChunkFactory {
     private final Platform platform;
     private final BlockBasedPlatformProvider platformProvider;
     private final int minHeight, maxHeight, subSurfacePatternHeight, maxY, defaultBiome;
+    private final boolean exportReadOnly;
     private final Dimension dimension;
     private final Set<Layer> minimumLayers;
     private final PerlinNoise sugarCaneNoise = new PerlinNoise(0);
