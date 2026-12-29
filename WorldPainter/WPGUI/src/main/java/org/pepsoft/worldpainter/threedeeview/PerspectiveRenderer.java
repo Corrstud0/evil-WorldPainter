@@ -176,7 +176,26 @@ final class PerspectiveRenderer {
                         if (Math.min(columnZ, exitZ) < tile.columnMax[index]) {
                             final int top = tile.tops[index], surface = top + 1;
                             double tHit = -1.0;
-                            if (columnZ < surface) {
+                            final int cave = ((columnZ < surface) && (tile.caveOffsets != null)) ? tile.findCave(index, (int) Math.floor(columnZ)) : -1;
+                            if (cave >= 0) {
+                                // Inside a cave or below an overhang
+                                final int floor = (short) tile.caves[cave], ceiling = (tile.caves[cave] >> 16) + 1;
+                                int material = 0;
+                                if ((dz < 0) && (floor > scene.minHeight) && (exitZ < floor)) {
+                                    tHit = Math.max((floor - oz) / dz, t);
+                                    hit.face = FACE_TOP;
+                                    material = tile.caves[cave + 1] & 0xffff;
+                                } else if ((dz > 0) && (exitZ >= ceiling)) {
+                                    tHit = Math.max((ceiling - oz) / dz, t);
+                                    hit.face = FACE_BOTTOM;
+                                    material = tile.caves[cave + 1] >>> 16;
+                                }
+                                if ((tHit >= 0) && (! hit.shadowRay)) {
+                                    colour = (material != 0) ? (palette.getBlock(material) & 0xffffff) : tile.stoneColour;
+                                    final int textureColour = applyTexture(material, hit.face, colour, ox + dx * tHit - x, oy + dy * tHit - y, 1.0, dx, dy, dz, tHit, hit);
+                                    colour = shade((textureColour != -1) ? textureColour : colour, getShade(hit.face));
+                                }
+                            } else if (columnZ < surface) {
                                 // Hit the side
                                 tHit = t;
                                 final int blockZ = Math.min((int) Math.floor(columnZ), top);
@@ -212,7 +231,7 @@ final class PerspectiveRenderer {
                                     colour = shade(colour, shade);
                                 }
                             }
-                            if (tile.water[index] > top) {
+                            if ((tile.water[index] > top) && (cave < 0)) {
                                 // Measure how much water the ray passes through
                                 final double waterSurface = tile.water[index] + WATER_SURFACE;
                                 double tIn = t, tOut = (tHit >= 0) ? tHit : tExit;

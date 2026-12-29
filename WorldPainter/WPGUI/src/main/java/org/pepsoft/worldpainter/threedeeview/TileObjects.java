@@ -36,7 +36,13 @@ import static org.pepsoft.worldpainter.threedeeview.Tile3DRenderer.DEFAULT_HIDDE
  */
 final class TileObjects {
     private TileObjects(long[][] parts) {
+        this(parts, null, null);
+    }
+
+    private TileObjects(long[][] parts, int[] caveOffsets, int[] caves) {
         this.parts = parts;
+        this.caveOffsets = caveOffsets;
+        this.caves = caves;
     }
 
     /**
@@ -100,10 +106,18 @@ final class TileObjects {
             }
         }
         // Includes the version in TerrainTile, in which there may be gaps between the blocks
-        return blockCount * 18 + TILE_SIZE * TILE_SIZE * 10;
+        return blockCount * 18 + TILE_SIZE * TILE_SIZE * 10 + ((caves != null) ? ((caveOffsets.length + caves.length) * 4L) : 0);
     }
 
     private final long[][] parts;
+    /** Offset in {@link #caves} per column of this tile, or -1. {@code null} if there are none. */
+    final int[] caveOffsets;
+    /**
+     * The open spaces below the surface. Per column the number of them, and then from top to bottom the lowest and
+     * highest level (16 bits each) and the numbers in the palette of the materials below and above it (16 bits each, zero
+     * if there is nothing).
+     */
+    final int[] caves;
 
     static final TileObjects EMPTY = new TileObjects(new long[9][]);
 
@@ -127,6 +141,7 @@ final class TileObjects {
             final Configuration config = Configuration.getInstance();
             showExistingPlants = (config == null) || config.isThreeDeeExistingPlants();
             showExistingBuildings = (config == null) || config.isThreeDeeExistingBuildings();
+            showExistingCaves = (config == null) || config.isThreeDeeExistingCaveShapes();
         }
 
         TileObjects build(Tile originalTile) {
@@ -136,7 +151,7 @@ final class TileObjects {
                 }
                 final World world = new World(originalTile);
                 placeExistingObjects(originalTile, world);
-                return world.getObjects();
+                return addCaves(originalTile, world.getObjects());
             }
             final Set<Layer> layers = new HashSet<>(originalTile.getLayers(dimension.getMinimumLayers()));
             final Tile tile = applyCombinedLayers(originalTile, layers);
@@ -161,10 +176,39 @@ final class TileObjects {
                         }
                     }
                 }
-                return world.getObjects();
+                return addCaves(tile, world.getObjects());
             } finally {
                 dimension.setTile(null);
             }
+        }
+
+        /**
+         * Add the caves and overhangs that were on the server from which the world was pulled.
+         */
+        private TileObjects addCaves(Tile tile, TileObjects objects) {
+            if ((existingMap == null) || (! showExistingCaves)) {
+                return objects;
+            }
+            final int[] offsets = new int[TILE_SIZE * TILE_SIZE];
+            Arrays.fill(offsets, -1);
+            final int[][] caves = {new int[1024]};
+            final int[] length = {0};
+            existingMap.visitCaves(dimension, tile.getX(), tile.getY(), (index, low, high, ceiling, floor) -> {
+                if (isMissing(tile, index & TILE_SIZE_MASK, index >> TILE_SIZE_BITS)) {
+                    return;
+                }
+                if (length[0] + 3 > caves[0].length) {
+                    caves[0] = Arrays.copyOf(caves[0], caves[0].length * 2);
+                }
+                if (offsets[index] == -1) {
+                    offsets[index] = length[0];
+                    caves[0][length[0]++] = 0;
+                }
+                caves[0][offsets[index]]++;
+                caves[0][length[0]++] = (low & 0xffff) | (high << 16);
+                caves[0][length[0]++] = ((floor != null) ? palette.getId(floor) : 0) | (((ceiling != null) ? palette.getId(ceiling) : 0) << 16);
+            });
+            return (length[0] > 0) ? new TileObjects(objects.parts, offsets, Arrays.copyOf(caves[0], length[0])) : objects;
         }
 
         /**
@@ -297,7 +341,7 @@ final class TileObjects {
         private final Platform platform;
         private final int minHeight, maxHeight;
         private final ExistingMap existingMap;
-        private final boolean showExistingPlants, showExistingBuildings;
+        private final boolean showExistingPlants, showExistingBuildings, showExistingCaves;
         private final BlockPalette palette;
         private Material lastMaterial;
         private int lastId, lastShape;

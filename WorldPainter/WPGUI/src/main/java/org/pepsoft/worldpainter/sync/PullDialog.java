@@ -48,6 +48,9 @@ public class PullDialog extends ServerDialog {
             if (result.value.missingObjectCount > 0) {
                 beepAndShowWarning(this, "There are too many trees and buildings on this map to fit in memory.\nThey are left out of the 3D view on " + result.value.missingObjectCount + " of the " + result.value.world.getDimension(NORMAL_DETAIL).getTileCount() + " tiles (128 by 128 blocks).\n\nNothing is lost on the server, and they are kept when you merge.\nTo see them, close other programs, or pull a smaller area.", getTitle());
             }
+            if (result.value.missingCaveCount > 0) {
+                beepAndShowWarning(this, "There are too many caves on this map to fit in memory.\nThey are left out of the 3D view on " + result.value.missingCaveCount + " of the " + result.value.world.getDimension(NORMAL_DETAIL).getTileCount() + " tiles (128 by 128 blocks).\n\nNothing is lost on the server, and they are kept when you merge.\nTo see them, pull a smaller area.", getTitle());
+            }
             world = result.value.world;
             ok();
         }

@@ -226,7 +226,7 @@ final class GpuRenderer {
                 table[index] = slot.offset;
                 table[index + 1] = (slot.tile.max & 0xffff) | (slot.lod << 16) | (hasOutlines(slot.tile) ? (1 << 24) : 0);
                 table[index + 2] = slot.tile.stoneColour;
-                table[index + 3] = slot.tile.stoneMaterial & 0xffff;
+                table[index + 3] = (slot.tile.stoneMaterial & 0xffff) | (slot.tile.deepMaterial << 16);
             }
             setBuffer(tableBuffer, table);
             tableChanged = false;
@@ -266,10 +266,10 @@ final class GpuRenderer {
      * <li>Per column the colour of the sides, if there are no details. Otherwise the offset from the start of the tile of
      * what is in the column (or zero if there is nothing) and the highest eight bits of the material of the surface.
      * <li>Only if there are no details, but there are outlines of buildings: per column the offset as described above.
-     * <li>For every column of which more is visible than the surface: the number of blocks below the surface and the number
-     * of blocks above it (16 bits each), the level of the lowest one above it, the colours of the ones below it from top to
+     * <li>For every column of which more is visible than the surface: the number of blocks below the surface (12 bits), the
+     * number of blocks above it (12 bits) and the number of caves (8 bits), the level of the lowest one above it, the colours of the ones below it from top to
      * bottom, the shapes and colours of the ones above it from bottom to top, and the materials of all of those, two per
-     * number.</ul>
+     * number. Then the caves, in the form described in {@link TileObjects}.</ul>
      *
      * @return The length.
      */
@@ -292,14 +292,15 @@ final class GpuRenderer {
                 final int objects = (lod == 0) ? ((tile.objectOffsets != null) ? tile.objectOffsets[source] : -1) : (hasOutlines ? getOutline(tile, source, step) : -1);
                 final int strip = (lod == 0) ? tile.stripOffsets[source] : -1;
                 final int objectCount = (objects >= 0) ? tile.objects[objects + 1] : 0, stripCount = (strip >= 0) ? tile.strips[strip] : 0;
+                final int cave = ((lod == 0) && (tile.caveOffsets != null)) ? tile.caveOffsets[source] : -1, caveCount = (cave >= 0) ? tile.caves[cave] : 0;
                 int start = 0;
-                if ((objectCount > 0) || (stripCount > 0)) {
+                if ((objectCount > 0) || (stripCount > 0) || (caveCount > 0)) {
                     start = length;
-                    final int total = stripCount + objectCount, newLength = length + 2 + total + (total + 1) / 2;
+                    final int total = stripCount + objectCount, newLength = length + 2 + total + (total + 1) / 2 + caveCount * 2;
                     if (packed.length < newLength) {
                         packed = Arrays.copyOf(packed, newLength * 2);
                     }
-                    packed[length++] = stripCount | (objectCount << 16);
+                    packed[length++] = stripCount | (objectCount << 12) | (caveCount << 24);
                     packed[length++] = (objectCount > 0) ? tile.objects[objects] : 0;
                     for (int i = 0; i < stripCount; i++) {
                         packed[length++] = tile.strips[strip + 1 + i] & 0xffffff;
@@ -309,6 +310,9 @@ final class GpuRenderer {
                     }
                     for (int i = 0; i < total; i += 2) {
                         packed[length++] = getMaterial(tile, i, strip, stripCount, objects) | ((i + 1 < total) ? (getMaterial(tile, i + 1, strip, stripCount, objects) << 16) : 0);
+                    }
+                    for (int i = 1; i <= caveCount * 2; i++) {
+                        packed[length++] = tile.caves[cave + i];
                     }
                     if (objectCount > 0) {
                         surface |= Math.max(1, Math.min(tile.objects[objects] + objectCount - 1 - top, 63)) << 26;
@@ -447,6 +451,7 @@ final class GpuRenderer {
         }
         final int[] materials = new int[(count + 1) * 8];
         for (int i = 1; i <= count; i++) {
+            materials[i * 8 + 6] = palette.getBlock(i) & 0xffffff;
             final BlockTextures blockTextures = palette.getTextures(i);
             if (blockTextures == null) {
                 continue;

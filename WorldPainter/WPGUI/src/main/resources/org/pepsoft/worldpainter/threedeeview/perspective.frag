@@ -6,10 +6,11 @@
 
 layout(std430, binding = 0) readonly buffer TileData { uint data[]; };
 // Per tile: offset in data (or -1), highest block (16 bits), level of detail (8 bits) and whether there are outlines of
-// buildings on a tile without details, colour of stone, material of stone
+// buildings on a tile without details, colour of stone, material of stone (16 bits) and what is there instead of that
+// below level zero (16 bits; zero if it is the same)
 layout(std430, binding = 1) readonly buffer Tiles { ivec4 tiles[]; };
 // Per material: for each of the five faces the number of the texture (-1 for none), plus 0x40000000 if it is turned; then
-// whether there are any textures; and two unused
+// whether there are any textures; the colour; and one unused
 layout(std430, binding = 2) readonly buffer Materials { int materials[]; };
 layout(std430, binding = 3) readonly buffer Textures { uint texels[]; };
 // Per shape the number of the first box and the number of boxes, followed by the boxes
@@ -196,7 +197,7 @@ bool traceBoxes(uint block, int material, ivec3 position, vec3 o, vec3 d, float 
 /** Find the first block above the surface of a column that a ray hits. */
 bool traceObjects(int start, ivec2 column, vec3 o, vec3 d, float t1, float t2, bool crossedX, bool shadowRay, inout ObjectHit hit) {
     const uint counts = data[start];
-    const int stripCount = int(counts & 0xffffu), count = int(counts >> 16), lowest = int(data[start + 1]), highest = lowest + count - 1;
+    const int stripCount = int(counts & 0xfffu), count = int((counts >> 12) & 0xfffu), lowest = int(data[start + 1]), highest = lowest + count - 1;
     const int blocks = start + 2 + stripCount, blockMaterials = blocks + count;
     const float z1 = o.z + d.z * t1, z2 = o.z + d.z * t2;
     const int from = max(int(floor(min(z1, z2))), lowest), to = min(int(floor(max(z1, z2))), highest), direction = (d.z < 0.0) ? -1 : 1;
@@ -242,6 +243,29 @@ bool traceObjects(int start, ivec2 column, vec3 o, vec3 d, float t1, float t2, b
         }
     }
     return false;
+}
+
+/**
+ * Find the open space below the surface that contains a block.
+ *
+ * @param start Where the details of the column are, or zero if there are none.
+ * @return Its location, or -1 if there is none.
+ */
+int findCave(int start, int z) {
+    if (start == 0) {
+        return -1;
+    }
+    const uint counts = data[start];
+    const int total = int(counts & 0xfffu) + int((counts >> 12) & 0xfffu), first = start + 2 + total + ((total + 1) >> 1);
+    for (int i = first; i < first + int(counts >> 24) * 2; i += 2) {
+        const int levels = int(data[i]);
+        if (z > (levels >> 16)) {
+            break;
+        } else if (z >= ((levels << 16) >> 16)) {
+            return i;
+        }
+    }
+    return -1;
 }
 
 /** Get the level of the highest solid block, or a very low number if it is not known. */
@@ -323,7 +347,35 @@ vec3 march(vec3 o, vec3 d, float maxDistance, bool shadowRay, out Hit hit) {
                     if (min(columnZ, exitZ) < float(getColumnMax(word))) {
                         const int top = getSurface(word), surface = top + 1;
                         float tHit = -1.0;
-                        if (columnZ < float(surface)) {
+                        int cave = -1;
+                        if ((columnZ < float(surface)) && (lod == 0)) {
+                            const int start = int(data[extras + index] & 0xffffffu);
+                            cave = findCave((start != 0) ? (info.x + start) : 0, int(floor(columnZ)));
+                        }
+                        if (cave >= 0) {
+                            // Inside a cave or below an overhang
+                            const int levels = int(data[cave]), caveFloor = (levels << 16) >> 16, ceiling = (levels >> 16) + 1;
+                            int material = 0;
+                            if ((d.z < 0.0) && (caveFloor > minHeight) && (exitZ < float(caveFloor))) {
+                                tHit = max((float(caveFloor) - o.z) / d.z, t);
+                                hit.face = TOP;
+                                material = int(data[cave + 1] & 0xffffu);
+                            } else if ((d.z > 0.0) && (exitZ >= float(ceiling))) {
+                                tHit = max((float(ceiling) - o.z) / d.z, t);
+                                hit.face = BOTTOM;
+                                material = int(data[cave + 1] >> 16);
+                            }
+                            if ((tHit >= 0.0) && (! shadowRay)) {
+                                colour = unpackColour((material != 0) ? uint(materials[material * 8 + 6]) : uint(info.z));
+                                if (showTextures) {
+                                    vec3 pixel = colour;
+                                    if (applyTexture(material, hit.face, pixel, vec3(o.xy + d.xy * tHit - vec2(position), 1.0), d, tHit)) {
+                                        colour = pixel;
+                                    }
+                                }
+                                colour *= SHADES[hit.face];
+                            }
+                        } else if (columnZ < float(surface)) {
                             // Hit the side
                             tHit = t;
                             hit.face = crossedX ? EAST_WEST : NORTH_SOUTH;
@@ -340,13 +392,15 @@ vec3 march(vec3 o, vec3 d, float maxDistance, bool shadowRay, out Hit hit) {
                                 } else {
                                     const int depth = top - 1 - blockZ, start = int(extra & 0xffffffu);
                                     const uint counts = (start != 0) ? data[info.x + start] : 0u;
-                                    const int stripCount = int(counts & 0xffffu);
+                                    const int stripCount = int(counts & 0xfffu);
                                     if (depth < stripCount) {
                                         blockColour = data[info.x + start + 2 + depth];
-                                        material = int((data[info.x + start + 2 + stripCount + int(counts >> 16) + (depth >> 1)] >> ((depth & 1) << 4)) & 0xffffu);
+                                        material = int((data[info.x + start + 2 + stripCount + int((counts >> 12) & 0xfffu) + (depth >> 1)] >> ((depth & 1) << 4)) & 0xffffu);
                                     } else {
-                                        blockColour = uint(info.z);
-                                        material = info.w;
+                                        const int deepMaterial = (info.w >> 16) & 0xffff;
+                                        const bool deep = (blockZ < 0) && (deepMaterial != 0);
+                                        material = deep ? deepMaterial : (info.w & 0xffff);
+                                        blockColour = deep ? uint(materials[deepMaterial * 8 + 6]) : uint(info.z);
                                     }
                                 }
                                 colour = unpackColour(blockColour);
@@ -390,7 +444,7 @@ vec3 march(vec3 o, vec3 d, float maxDistance, bool shadowRay, out Hit hit) {
                             }
                         }
                         const int water = getWater(word);
-                        if ((water > top) && (! shadowRay)) {
+                        if ((water > top) && (cave < 0) && (! shadowRay)) {
                             // Measure how much water the ray passes through
                             const float waterSurface = float(water) + WATER_SURFACE;
                             float tIn = t, tOut = (tHit >= 0.0) ? tHit : tExit;

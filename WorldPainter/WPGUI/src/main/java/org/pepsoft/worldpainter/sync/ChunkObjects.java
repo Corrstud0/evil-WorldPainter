@@ -23,8 +23,9 @@ final class ChunkObjects {
      * @param ground    The height of the ground per column (x changing fastest).
      * @param getId     Provides the numbers of the materials.
      * @param allDepths Whether to look for constructions all the way down.
+     * @param findCaves Whether to look for caves and overhangs; see {@link #gaps}.
      */
-    static ChunkObjects scan(Chunk chunk, int minHeight, int maxHeight, short[] ground, ToIntFunction<Material> getId, boolean allDepths) {
+    static ChunkObjects scan(Chunk chunk, int minHeight, int maxHeight, short[] ground, ToIntFunction<Material> getId, boolean allDepths, boolean findCaves) {
         final ChunkObjects result = new ChunkObjects(chunk.getxPos(), chunk.getzPos(), minHeight, ground);
         int highest = minHeight - 1, lowest = maxHeight;
         final int[] tops = new int[256];
@@ -35,6 +36,9 @@ final class ChunkObjects {
                 lowest = Math.min(lowest, ground[column] + 1);
             }
             result.scanUnderground(chunk, column, allDepths);
+        }
+        if (findCaves) {
+            result.findGaps(chunk, getId);
         }
         int[] positions = new int[256], materials = new int[256];
         byte[] kinds = new byte[256];
@@ -94,6 +98,43 @@ final class ChunkObjects {
         }
     }
 
+    /**
+     * Find all open spaces below the surface.
+     */
+    private void findGaps(Chunk chunk, ToIntFunction<Material> getId) {
+        gapCounts = new byte[256];
+        int[] found = new int[256];
+        int length = 0;
+        for (int column = 0; column < 256; column++) {
+            final int x = column & 0xf, z = column >> 4;
+            int high = NONE;
+            Material previous = null, ceiling = null;
+            boolean previousOpen = false;
+            for (int y = ground[column]; (y >= minHeight - 1) && (gapCounts[column] < MAX_GAPS); y--) {
+                // There is nothing below the bottom of the world
+                final Material material = (y >= minHeight) ? chunk.getMaterial(x, y, z) : null;
+                // The surface itself is never open
+                final boolean open = (material != null) && (y < ground[column]) && ((material == previous) ? previousOpen : BlockKind.isOpen(material));
+                if (open && (! previousOpen)) {
+                    high = y;
+                    ceiling = previous;
+                } else if ((! open) && previousOpen) {
+                    if (length + GAP_LENGTH > found.length) {
+                        found = Arrays.copyOf(found, found.length * 2);
+                    }
+                    found[length++] = high;
+                    found[length++] = y + 1;
+                    found[length++] = getId.applyAsInt(ceiling);
+                    found[length++] = (material != null) ? getId.applyAsInt(material) : -1;
+                    gapCounts[column]++;
+                }
+                previous = material;
+                previousOpen = open;
+            }
+        }
+        gaps = Arrays.copyOf(found, length);
+    }
+
     int size() {
         return positions.length;
     }
@@ -130,11 +171,19 @@ final class ChunkObjects {
     int[] groups;
     /** Whether something has been built in this chunk, on or just below the surface. */
     boolean built;
+    /** Per column the number of open spaces below the surface, or {@code null} if they have not been looked for. */
+    byte[] gapCounts;
+    /**
+     * The open spaces below the surface, by column and from top to bottom. Of each the highest and lowest level, and the
+     * materials of the ceiling and the floor (-1 if there is nothing below it).
+     */
+    int[] gaps;
     /** The number of the first block of this chunk among all blocks. For {@link ObjectGroups}. */
     int offset;
 
     static final short NONE = Short.MIN_VALUE;
-    static final int CAVE_DEPTH = 16;
+    static final int CAVE_DEPTH = 16, GAP_LENGTH = 4;
+    private static final int MAX_GAPS = 64;
     private static final int BUILT_DEPTH = 16;
     private static final BlockKind[] KINDS = BlockKind.values();
 }

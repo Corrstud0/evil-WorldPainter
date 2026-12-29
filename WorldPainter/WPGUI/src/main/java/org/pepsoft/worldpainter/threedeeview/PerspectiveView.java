@@ -395,17 +395,128 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
     // Camera
 
     private void setCamera(double x, double y, double z, double yaw, double pitch) {
-        // Stay above the ground and in the vicinity of the map
-        final int minHeight = dimension.getMinHeight();
+        // Stay out of the ground and in the vicinity of the map
         final double margin = tileRadius * TILE_SIZE / 2.0;
         x = clamp(x, dimension.getLowestX() * TILE_SIZE - margin, (dimension.getHighestX() + 1) * TILE_SIZE + margin);
         y = clamp(y, dimension.getLowestY() * TILE_SIZE - margin, (dimension.getHighestY() + 1) * TILE_SIZE + margin);
-        final int ground = dimension.getIntHeightAt((int) Math.floor(x), (int) Math.floor(y), minHeight);
-        z = clamp(z, Math.max(ground, minHeight) + 2.5, dimension.getMaxHeight() + margin);
+        final double lowest = getLowestAboveGround(x, y);
+        if (z >= lowest) {
+            z = Math.min(z, dimension.getMaxHeight() + margin);
+        } else {
+            final double[] location = moveBelowGround(x, y, z);
+            if (location != null) {
+                x = location[0];
+                y = location[1];
+                z = location[2];
+            } else {
+                z = lowest;
+            }
+        }
         camera = new Camera(x, y, z, yaw, clamp(pitch, -MAX_PITCH, MAX_PITCH));
         // This also updates the scene
         requestRender();
         repaint();
+    }
+
+    private double getLowestAboveGround(double x, double y) {
+        final int minHeight = dimension.getMinHeight();
+        return Math.max(dimension.getIntHeightAt((int) Math.floor(x), (int) Math.floor(y), minHeight), minHeight) + 2.5;
+    }
+
+    /**
+     * Move the camera into or through a cave.
+     *
+     * @return The new location, or {@code null} if the camera should stay above the ground.
+     */
+    private double[] moveBelowGround(double x, double y, double z) {
+        if (camera == null) {
+            return null;
+        }
+        final boolean inCave = (camera.z < getLowestAboveGround(camera.x, camera.y)) && isOpen(camera.x, camera.y, camera.z);
+        // If there is a wall in the way, slide along it
+        final double[][] locations = {{x, y}, {x, camera.y}, {camera.x, y}, {camera.x, camera.y}};
+        for (int i = 0; i < (inCave ? locations.length : 1); i++) {
+            final double newX = locations[i][0], newY = locations[i][1];
+            // Step over small differences in height, but not through the ground from outside
+            final double newZ = getOpenHeight(newX, newY, z, inCave ? 2.5 : 0.0);
+            if ((! Double.isNaN(newZ)) && isPathOpen(newX, newY, newZ)) {
+                final boolean outside = getOpenSpace(newX, newY, newZ)[1] == Double.POSITIVE_INFINITY;
+                if (outside && (! inCave)) {
+                    return null;
+                }
+                return new double[] {newX, newY, outside ? Math.max(newZ, getLowestAboveGround(newX, newY)) : newZ};
+            }
+        }
+        if (inCave) {
+            // Against the ceiling or the floor
+            final double newZ = getOpenHeight(camera.x, camera.y, clamp(z, camera.z - 2.5, camera.z + 2.5), Double.MAX_VALUE);
+            return new double[] {camera.x, camera.y, ((! Double.isNaN(newZ)) && isPathOpen(camera.x, camera.y, newZ)) ? newZ : camera.z};
+        }
+        return null;
+    }
+
+    /**
+     * Get the height closest to the requested one at which there is room for the camera.
+     *
+     * @param maxDifference How far that may be from the requested height.
+     * @return The height, or {@code NaN} if there is no such place.
+     */
+    private double getOpenHeight(double x, double y, double z, double maxDifference) {
+        double low = Double.NEGATIVE_INFINITY, high = Double.POSITIVE_INFINITY;
+        for (int corner = 0; corner < 4; corner++) {
+            final double[] space = getOpenSpace(x + (((corner & 1) == 0) ? -WALL_MARGIN : WALL_MARGIN), y + (((corner & 2) == 0) ? -WALL_MARGIN : WALL_MARGIN), z);
+            low = Math.max(low, space[0]);
+            high = Math.min(high, space[1]);
+        }
+        low += CAMERA_MARGIN;
+        high -= CAMERA_MARGIN;
+        final double result = clamp(z, low, high);
+        return ((low <= high) && (Math.abs(result - z) <= maxDifference)) ? result : Double.NaN;
+    }
+
+    /**
+     * Get the lowest and highest point of the cave in a column that is closest to a height, or of the space above the
+     * ground, in which case the highest point is infinite.
+     */
+    private double[] getOpenSpace(double x, double y, double z) {
+        final int blockX = (int) Math.floor(x), blockY = (int) Math.floor(y);
+        final Scene scene = this.scene;
+        final int tileX = (blockX >> TILE_SIZE_BITS) - scene.tileX, tileY = (blockY >> TILE_SIZE_BITS) - scene.tileY;
+        final TerrainTile tile = ((tileX >= 0) && (tileY >= 0) && (tileX < scene.size) && (tileY < scene.size)) ? scene.tiles[tileX + tileY * scene.size] : null;
+        final int offset = ((tile != null) && (tile.caveOffsets != null)) ? tile.caveOffsets[(blockX & TILE_SIZE_MASK) | ((blockY & TILE_SIZE_MASK) << TILE_SIZE_BITS)] : -1;
+        double[] result = {getLowestAboveGround(x, y) - 1.5, Double.POSITIVE_INFINITY};
+        if (offset >= 0) {
+            double distance = Math.max(result[0] - z, 0.0);
+            for (int i = 0; i < tile.caves[offset]; i++) {
+                final int levels = tile.caves[offset + 1 + i * 2], low = (short) levels, high = (levels >> 16) + 1;
+                final double newDistance = Math.max(Math.max(low - z, z - high), 0.0);
+                if (newDistance < distance) {
+                    distance = newDistance;
+                    result = new double[] {low, high};
+                }
+            }
+        }
+        return result;
+    }
+
+    private boolean isOpen(double x, double y, double z) {
+        final double[] space = getOpenSpace(x, y, z);
+        return (z >= space[0]) && (z <= space[1]);
+    }
+
+    /**
+     * Whether there is nothing between the camera and another location.
+     */
+    private boolean isPathOpen(double x, double y, double z) {
+        final double dx = x - camera.x, dy = y - camera.y, dz = z - camera.z;
+        final int steps = (int) Math.ceil(Math.sqrt(dx * dx + dy * dy + dz * dz) * 2);
+        // From close by it may be a small step up or down
+        for (int i = 3; i < steps; i++) {
+            if (! isOpen(camera.x + dx * i / steps, camera.y + dy * i / steps, camera.z + dz * i / steps)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private double[] getPivot(int x, int y) {
@@ -679,7 +790,7 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
 
             // Put the objects from this tile and the ones around it on the terrain
             final List<long[]> blocks = new ArrayList<>();
-            final boolean hidePatterns;
+            final TileObjects ownObjects;
             synchronized (lock) {
                 if (session != currentSession) {
                     return;
@@ -687,9 +798,8 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
                 if (! loadTerrain) {
                     terrainTile = loadedTiles.get(coords);
                 }
-                final TileObjects ownObjects = loadedObjects.get(coords);
-                hidePatterns = ownObjects != null;
-                if (hidePatterns && (ownObjects.getBlocks(0, 0) != null)) {
+                ownObjects = loadedObjects.get(coords);
+                if ((ownObjects != null) && (ownObjects.getBlocks(0, 0) != null)) {
                     blocks.add(ownObjects.getBlocks(0, 0));
                 }
                 for (int dy = -1; dy <= 1; dy++) {
@@ -702,9 +812,9 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
                 }
             }
             TerrainTile shownTile = terrainTile;
-            if ((terrainTile != null) && (terrainTile.lod == 0) && (hidePatterns || (! blocks.isEmpty()))) {
+            if ((terrainTile != null) && (terrainTile.lod == 0) && ((ownObjects != null) || (! blocks.isEmpty()))) {
                 try {
-                    shownTile = terrainTile.withObjects(palette, blocks, hidePatterns, dimension.getMinHeight());
+                    shownTile = terrainTile.withObjects(palette, blocks, ownObjects, dimension.getMinHeight());
                 } catch (RuntimeException e) {
                     logger.error("Could not show the objects on tile {},{} in the 3D view", coords.x, coords.y, e);
                 }
@@ -763,7 +873,14 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
         final Configuration config = Configuration.getInstance();
         final ExistingMap existingMap = dimension.getAnchor().equals(Dimension.Anchor.NORMAL_DETAIL) ? ExistingMap.get(dimension.getWorld()) : null;
         final boolean shown = (config == null) || config.isThreeDeeExistingPlants() || config.isThreeDeeExistingBuildings();
-        missingObjects = ((existingMap != null) && shown) ? existingMap.getMissingObjects() : Collections.emptySet();
+        final Set<Point> missing = new HashSet<>();
+        if ((existingMap != null) && shown) {
+            missing.addAll(existingMap.getMissingObjects());
+        }
+        if ((existingMap != null) && ((config == null) || config.isThreeDeeExistingCaveShapes())) {
+            missing.addAll(existingMap.getMissingCaves());
+        }
+        missingObjects = missing;
     }
 
     private void setObjectsLeftOut(boolean objectsLeftOut) {
@@ -1129,6 +1246,8 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
     private static final double DEFAULT_DISTANCE = 250;
     private static final int BYTES_PER_TILE = 400_000, BYTES_PER_MIDDLE_TILE = 16_000, BYTES_PER_FAR_TILE = 4_800;
     private static final int MAX_DETAIL_RADIUS = 24, MIN_OBJECT_RADIUS = 8, MAX_OBJECT_RADIUS = 16;
+    /** How far to stay away from the floor and ceiling, and from the walls, of a cave. */
+    private static final double CAMERA_MARGIN = 0.4, WALL_MARGIN = 0.3;
     /** In nanoseconds. */
     private static final long SCENE_UPDATE_INTERVAL = 100_000_000;
     private static final int REFINE_DELAY = 150;

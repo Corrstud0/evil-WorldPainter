@@ -291,7 +291,7 @@ final class MergePlanner {
      */
     void plan(Dimension current, JavaChunkStore currentStore, JavaChunkStore exportStore, Path file, ProgressReceiver progressReceiver) throws IOException, SyncClient.SyncException, OperationCancelled {
         this.current = current;
-        scan = ExistingMap.scan(currentStore, current, area, true, true, new SubProgressReceiver(progressReceiver, 0.0f, 0.3f));
+        scan = ExistingMap.scan(currentStore, current, area, Collections.emptySet(), true, true, new SubProgressReceiver(progressReceiver, 0.0f, 0.3f));
         if (! scan.complete) {
             throw new SyncClient.SyncException("There is not enough memory to merge this.");
         }

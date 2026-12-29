@@ -71,6 +71,8 @@ final class TerrainTile {
         stripMaterials = terrain.stripMaterials;
         stoneColour = terrain.stoneColour;
         stoneMaterial = terrain.stoneMaterial;
+        deepColour = terrain.deepColour;
+        deepMaterial = terrain.deepMaterial;
         topMaterials = hasObjects ? terrain.topMaterials.clone() : terrain.topMaterials;
     }
 
@@ -92,12 +94,18 @@ final class TerrainTile {
      *
      * @param palette      The palette with which the blocks were created.
      * @param blocks       The blocks from this and surrounding tiles, in order of precedence.
-     * @param hidePatterns Whether to hide the patterns with which the layers that contain the objects are painted on
-     *                     the terrain.
+     * @param ownObjects   The objects of this tile, for the caves, or {@code null} if they are not shown. In that case the
+     *                     patterns with which the layers that contain the objects are painted on the terrain are shown
+     *                     instead.
      */
-    TerrainTile withObjects(BlockPalette palette, List<long[]> blocks, boolean hidePatterns, int minHeight) {
+    TerrainTile withObjects(BlockPalette palette, List<long[]> blocks, TileObjects ownObjects, int minHeight) {
+        final boolean hidePatterns = ownObjects != null;
         final int[] baseColours = (hidePatterns && (coloursWithoutPatterns != null)) ? coloursWithoutPatterns : colours;
         final TerrainTile result = new TerrainTile(this, blocks.isEmpty() ? baseColours : baseColours.clone(), ! blocks.isEmpty());
+        if (ownObjects != null) {
+            result.caveOffsets = ownObjects.caveOffsets;
+            result.caves = ownObjects.caves;
+        }
         if (blocks.isEmpty()) {
             return result;
         }
@@ -222,19 +230,38 @@ final class TerrainTile {
         }
     }
 
+    /**
+     * Find the open space below the surface that contains a block.
+     *
+     * @return Its offset in {@link #caves}, or -1 if there is none.
+     */
+    int findCave(int index, int z) {
+        final int offset = (caveOffsets != null) ? caveOffsets[index] : -1;
+        if (offset >= 0) {
+            for (int i = offset + 1, end = i + caves[offset] * 2; i < end; i += 2) {
+                if (z > (caves[i] >> 16)) {
+                    break;
+                } else if (z >= (short) caves[i]) {
+                    return i;
+                }
+            }
+        }
+        return -1;
+    }
+
     /** Get the colour of a block below the surface of a column. */
     int getSideColour(int index, int z) {
         if (sideColours != null) {
             return sideColours[index];
         }
         final int offset = stripOffsets[index], depth = tops[index] - 1 - z;
-        return ((offset >= 0) && (depth < strips[offset])) ? strips[offset + 1 + depth] : stoneColour;
+        return ((offset >= 0) && (depth < strips[offset])) ? strips[offset + 1 + depth] : (((z < 0) && (deepMaterial != 0)) ? deepColour : stoneColour);
     }
 
     /** Get the number of the material of a block below the surface of a column. */
     int getSideMaterial(int index, int z) {
         final int offset = stripOffsets[index], depth = tops[index] - 1 - z;
-        return (((offset >= 0) && (depth < strips[offset])) ? stripMaterials[offset + 1 + depth] : stoneMaterial) & 0xffff;
+        return (((offset >= 0) && (depth < strips[offset])) ? stripMaterials[offset + 1 + depth] : (((z < 0) && (deepMaterial != 0)) ? deepMaterial : stoneMaterial)) & 0xffff;
     }
 
     /**
@@ -267,6 +294,11 @@ final class TerrainTile {
     short[] stripMaterials;
     int stoneColour;
     short stoneMaterial;
+    /** What there is instead of stone below level zero. The material is zero if that is the same. */
+    int deepColour;
+    short deepMaterial;
+    /** The caves, in the form described in {@link TileObjects}. {@code null} if there are none. */
+    int[] caveOffsets, caves;
     /** Offset in {@link #objects} of the blocks above the surface per column, or -1. {@code null} if there are none. */
     int[] objectOffsets;
     /**
@@ -310,6 +342,14 @@ final class TerrainTile {
                     stoneMaterial = getId(STONE);
                     break;
             }
+            // Only for worlds that were pulled from a server, because there are caves in those
+            if ((dimension.getAnchor().dim == DIM_NORMAL) && (ExistingMap.get(dimension.getWorld()) != null)) {
+                deepColour = colourScheme.getColour(DEEPSLATE_Y);
+                deepMaterial = getId(DEEPSLATE_Y);
+            } else {
+                deepColour = stoneColour;
+                deepMaterial = 0;
+            }
             waterColour = colourScheme.getColour(WATER);
             lavaColour = colourScheme.getColour(LAVA);
             iceColour = colourScheme.getColour(ICE);
@@ -317,7 +357,8 @@ final class TerrainTile {
             final Configuration config = Configuration.getInstance();
             // This only exists for the surface
             final ExistingMap surfaceMap = dimension.getAnchor().equals(Dimension.Anchor.NORMAL_DETAIL) ? ExistingMap.get(dimension.getWorld()) : null;
-            existingMap = ((config == null) || config.isThreeDeeExistingCaves()) ? surfaceMap : null;
+            existingMap = surfaceMap;
+            markCaves = (config == null) || config.isThreeDeeExistingCaves();
             existingBuildings = ((config == null) || config.isThreeDeeExistingBuildings()) ? surfaceMap : null;
         }
 
@@ -364,6 +405,8 @@ final class TerrainTile {
             final TerrainTile result = new TerrainTile();
             result.stoneColour = stoneColour;
             result.stoneMaterial = stoneMaterial;
+            result.deepColour = deepColour;
+            result.deepMaterial = deepMaterial;
             final int[] pixels = ((DataBufferInt) image.getRaster().getDataBuffer()).getData();
             tileRenderer.renderTile(tile, image, 0, 0);
             System.arraycopy(pixels, 0, result.colours, 0, result.colours.length);
@@ -421,7 +464,7 @@ final class TerrainTile {
                             result.coloursWithoutPatterns[index] = ColourUtils.multiply(result.coloursWithoutPatterns[index], sunlight);
                         }
                     }
-                    if (existingLandscape != null) {
+                    if ((existingLandscape != null) && markCaves) {
                         final int caveDepth = existingLandscape.getCaveDepth(index, terrainHeight);
                         if (caveDepth >= 0) {
                             // The thinner the ground above the cave, the stronger the colour
@@ -439,9 +482,13 @@ final class TerrainTile {
                     result.max = Math.max(result.max, highest);
 
                     // Store the colours of the blocks that are exposed on the sides
-                    final int lowestNeighbour = Math.max(Math.min(
+                    int lowestNeighbour = Math.min(
                             Math.min(tops[edgeIndex - 1], tops[edgeIndex + 1]),
-                            Math.min(tops[edgeIndex - EDGE_SIZE], tops[edgeIndex + EDGE_SIZE])), minHeight - 1);
+                            Math.min(tops[edgeIndex - EDGE_SIZE], tops[edgeIndex + EDGE_SIZE]));
+                    if ((existingLandscape != null) && isNextToCave(existingLandscape, x, y)) {
+                        lowestNeighbour = Math.min(lowestNeighbour, top - 1 - CAVE_WALL_DEPTH);
+                    }
+                    lowestNeighbour = Math.max(lowestNeighbour, minHeight - 1);
                     if (top - 1 > lowestNeighbour) {
                         result.stripOffsets[index] = stripsLength;
                         final int count = top - 1 - lowestNeighbour;
@@ -457,6 +504,19 @@ final class TerrainTile {
             result.strips = Arrays.copyOf(strips, stripsLength);
             result.stripMaterials = Arrays.copyOf(stripMaterials, stripsLength);
             return result;
+        }
+
+        /** Whether the upper part of a column may be visible from inside a cave next to it. */
+        private boolean isNextToCave(ExistingMap.Landscape landscape, int x, int y) {
+            for (int direction = 0; direction < 4; direction++) {
+                final int x2 = Math.max(0, Math.min(x + ((direction == 0) ? -1 : ((direction == 1) ? 1 : 0)), TILE_SIZE_MASK));
+                final int y2 = Math.max(0, Math.min(y + ((direction == 2) ? -1 : ((direction == 3) ? 1 : 0)), TILE_SIZE_MASK));
+                final int height = terrainHeights[edgeIndex(x2, y2)];
+                if ((height != Integer.MAX_VALUE) && (landscape.getCaveDepth(x2 | (y2 << TILE_SIZE_BITS), height) >= 0)) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         /**
@@ -674,8 +734,9 @@ final class TerrainTile {
                 if (z > terrainHeight) {
                     colour = tile.getBitLayerValue(FloodWithLava.INSTANCE, x, y) ? lavaColour : waterColour;
                 } else if (z <= stoneHeight) {
-                    colour = stoneColour;
-                    id = stoneMaterial;
+                    final boolean deep = (z < 0) && (deepMaterial != 0);
+                    colour = deep ? deepColour : stoneColour;
+                    id = deep ? deepMaterial : stoneMaterial;
                 } else if ((mixedMaterial != null) && (mixedMaterial.getColour() != null)) {
                     colour = mixedMaterial.getColour();
                 } else if (topLayerOffset != 0) {
@@ -727,20 +788,20 @@ final class TerrainTile {
         private final Set<Layer> hiddenLayers;
         private final Platform platform;
         private final ExistingMap existingMap, existingBuildings;
-        private final boolean hideFrost, hideFluids;
-        private final int minHeight, stoneColour, waterColour, lavaColour, iceColour;
+        private final boolean hideFrost, hideFluids, markCaves;
+        private final int minHeight, stoneColour, deepColour, waterColour, lavaColour, iceColour;
         private final BufferedImage image = new BufferedImage(TILE_SIZE, TILE_SIZE, BufferedImage.TYPE_INT_RGB);
         private final int[] tops = new int[EDGE_SIZE * EDGE_SIZE], terrainHeights = new int[EDGE_SIZE * EDGE_SIZE];
         private int[] strips = new int[TILE_SIZE * TILE_SIZE];
         private short[] stripMaterials = new short[TILE_SIZE * TILE_SIZE];
         private int stripsLength;
         private final BlockPalette palette;
-        private final short stoneMaterial;
+        private final short stoneMaterial, deepMaterial;
         private Material lastMaterial;
         private short lastId;
 
         /** The colour of the ground above caves near the surface. */
         private static final int CAVE_COLOUR = 0xff5000;
-        private static final int EDGE_SIZE = TILE_SIZE + 2, SLOPE_DISTANCE = 4;
+        private static final int EDGE_SIZE = TILE_SIZE + 2, SLOPE_DISTANCE = 4, CAVE_WALL_DEPTH = 8;
     }
 }

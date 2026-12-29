@@ -73,6 +73,7 @@ public final class ExistingMap {
         data.put("palette", new ArrayList<String>());
         data.put("landscape", new HashMap<Point, byte[]>());
         data.put("objects", new HashMap<Point, byte[]>());
+        data.put("caves", new HashMap<Point, byte[]>());
         return new ExistingMap(data);
     }
 
@@ -124,6 +125,11 @@ public final class ExistingMap {
         newData.put("landscape", new HashMap<>((Map<Point, byte[]>) data.get("landscape")));
         newData.put("objects", new HashMap<>((Map<Point, byte[]>) data.get("objects")));
         newData.put("missingObjects", new HashSet<>(getMissingObjects()));
+        if (hasCaves()) {
+            // Otherwise it was created by an older version, and the caves would only be known for part of the map
+            newData.put("caves", new HashMap<>((Map<Point, byte[]>) data.get("caves")));
+            newData.put("missingCaves", new HashSet<>(getMissingCaves()));
+        }
         final ExistingMap result = new ExistingMap(newData);
 
         // First all of the landscape, because things may stand on more than one tile
@@ -173,7 +179,7 @@ public final class ExistingMap {
                 }
             }
         }
-        final Scan scan = scan(currentStore, current, area, false, size > 1, progressReceiver);
+        final Scan scan = scan(currentStore, current, area, hasCaves() ? tiles : Collections.emptySet(), false, size > 1, progressReceiver);
         if ((! scan.complete) && (size > 1)) {
             // Try it with less at a time
             scan.chunks.clear();
@@ -224,6 +230,10 @@ public final class ExistingMap {
             }
         }
 
+        if (hasCaves()) {
+            updateCaves(tiles, scan, materialIds);
+        }
+
         final Map<Point, byte[]> objects = (Map<Point, byte[]>) data.get("objects");
         final Set<Point> missingObjects = (Set<Point>) data.get("missingObjects");
         if (! scan.complete) {
@@ -241,6 +251,43 @@ public final class ExistingMap {
         objects.keySet().removeAll(tiles);
         objects.putAll(newObjects);
         missingObjects.removeAll(tiles);
+    }
+
+    @SuppressWarnings("unchecked") // Guaranteed by the code
+    private void updateCaves(Set<Point> tiles, Scan scan, int[] materialIds) {
+        final Map<Point, byte[]> caves = (Map<Point, byte[]>) data.get("caves");
+        final Set<Point> missingCaves = (Set<Point>) data.get("missingCaves");
+        caves.keySet().removeAll(tiles);
+        missingCaves.removeAll(tiles);
+        final int maxHeight = (int) data.get("maxHeight");
+        final Map<Point, byte[]> newCaves = tiles.parallelStream().map(coords -> new AbstractMap.SimpleEntry<>(coords, createCaves(coords, scan, materialIds, maxHeight)))
+                .filter(entry -> entry.getValue() != null).collect(toConcurrentMap(Map.Entry::getKey, Map.Entry::getValue));
+        // Leave most of the memory for the rest of the program
+        final long limit = Runtime.getRuntime().maxMemory() / 16;
+        long size = caves.values().stream().mapToLong(bytes -> bytes.length).sum();
+        for (Map.Entry<Point, byte[]> entry: newCaves.entrySet()) {
+            if (size + entry.getValue().length <= limit) {
+                size += entry.getValue().length;
+                caves.put(entry.getKey(), entry.getValue());
+            } else {
+                missingCaves.add(entry.getKey());
+            }
+        }
+    }
+
+    /**
+     * Get the tiles of which the caves and overhangs are not known, because there were too many to fit in memory.
+     */
+    @SuppressWarnings("unchecked") // Guaranteed by the code
+    public Set<Point> getMissingCaves() {
+        return Collections.unmodifiableSet((Set<Point>) data.getOrDefault("missingCaves", Collections.emptySet()));
+    }
+
+    /**
+     * Whether the caves and overhangs have been looked for. They have not if the world was pulled by an older version.
+     */
+    public boolean hasCaves() {
+        return data.containsKey("caves");
     }
 
     /**
@@ -284,6 +331,9 @@ public final class ExistingMap {
             ((Map<Point, byte[]>) result.data.get("landscape")).put(coords, landscape.toBytes());
             // The objects are stored per tile, so what remains of the ones around the area will no longer be shown
             ((Map<Point, byte[]>) result.data.get("objects")).remove(coords);
+            if (result.hasCaves()) {
+                ((Map<Point, byte[]>) result.data.get("caves")).remove(coords);
+            }
         }
         return result;
     }
@@ -302,11 +352,12 @@ public final class ExistingMap {
      *
      * @param landscape        The landscape of that map.
      * @param area             The chunks to look at. May not be empty.
+     * @param caveTiles        The tiles on which to look for caves and overhangs.
      * @param allDepths        Whether to look for constructions all the way down.
      * @param stopWhenFull     Whether to stop looking when there is too much to fit in memory. Otherwise only what stands
      *                         on the ground will be missing from the rest of the chunks.
      */
-    static Scan scan(JavaChunkStore chunkStore, Dimension landscape, Set<Point> area, boolean allDepths, boolean stopWhenFull, ProgressReceiver progressReceiver) throws OperationCancelled {
+    static Scan scan(JavaChunkStore chunkStore, Dimension landscape, Set<Point> area, Set<Point> caveTiles, boolean allDepths, boolean stopWhenFull, ProgressReceiver progressReceiver) throws OperationCancelled {
         final Scan scan = new Scan();
         final Map<Material, Integer> ids = new ConcurrentHashMap<>();
         final ToIntFunction<Material> getId = material -> {
@@ -355,7 +406,7 @@ public final class ExistingMap {
                     final int x = ((chunkX & 7) << 4) | (column & 0xf), y = ((chunkZ & 7) << 4) | (column >> 4);
                     ground[column] = (short) (tile.getBitLayerValue(org.pepsoft.worldpainter.layers.Void.INSTANCE, x, y) ? (minHeight - 1) : tile.getIntHeight(x, y));
                 }
-                final ChunkObjects objects = ChunkObjects.scan(chunk, minHeight, maxHeight, ground, getId, allDepths);
+                final ChunkObjects objects = ChunkObjects.scan(chunk, minHeight, maxHeight, ground, getId, allDepths, caveTiles.contains(new Point(chunkX >> 3, chunkZ >> 3)));
                 if (count.addAndGet(objects.size()) > limit) {
                     scan.complete = false;
                     objects.positions = objects.materials = new int[0];
@@ -436,6 +487,95 @@ public final class ExistingMap {
                 }
             }
         });
+    }
+
+    private static byte[] createCaves(Point tileCoords, Scan scan, int[] materialIds, int maxHeight) {
+        final ChunkObjects[] chunks = new ChunkObjects[64];
+        boolean found = false;
+        for (int i = 0; i < 64; i++) {
+            chunks[i] = scan.chunks.get(ObjectGroups.getKey((tileCoords.x << 3) | (i & 7), (tileCoords.y << 3) | (i >> 3)));
+            found |= (chunks[i] != null) && (chunks[i].gaps != null) && (chunks[i].gaps.length > 0);
+        }
+        if (! found) {
+            return null;
+        }
+        return compress(out -> {
+            for (ChunkObjects chunk: chunks) {
+                out.write(((chunk != null) && (chunk.gapCounts != null)) ? chunk.gapCounts : new byte[256]);
+            }
+            // Per property, because that compresses better
+            for (int property = 0; property < ChunkObjects.GAP_LENGTH; property++) {
+                for (ChunkObjects chunk: chunks) {
+                    if ((chunk == null) || (chunk.gaps == null)) {
+                        continue;
+                    }
+                    int offset = 0;
+                    for (int column = 0; column < 256; column++) {
+                        int previous = maxHeight;
+                        for (int i = 0; i < chunk.gapCounts[column]; i++, offset += ChunkObjects.GAP_LENGTH) {
+                            final int high = chunk.gaps[offset], low = chunk.gaps[offset + 1], material = chunk.gaps[offset + Math.max(property, 2)];
+                            switch (property) {
+                                case 0:
+                                    writeNumber(out, previous - high);
+                                    previous = low;
+                                    break;
+                                case 1:
+                                    writeNumber(out, high - low);
+                                    break;
+                                default:
+                                    writeNumber(out, (material >= 0) ? (materialIds[material] + 1) : 0);
+                                    break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /**
+     * Get the open spaces below the surface on a tile: caves, and the space below overhangs.
+     *
+     * @param dimension The current landscape. The surface always stays closed, like when it is merged with the server.
+     * @param visitor   Will be invoked from top to bottom for each column.
+     */
+    @SuppressWarnings("unchecked") // Guaranteed by the code
+    public void visitCaves(Dimension dimension, int tileX, int tileY, CaveVisitor visitor) {
+        final byte[] bytes = ((Map<Point, byte[]>) data.getOrDefault("caves", Collections.emptyMap())).get(new Point(tileX, tileY));
+        final Tile tile = dimension.getTile(tileX, tileY);
+        if ((bytes == null) || (tile == null)) {
+            return;
+        }
+        final List<String> palette = (List<String>) data.get("palette");
+        final int maxHeight = (int) data.get("maxHeight");
+        try (DataInputStream in = decompress(bytes)) {
+            final byte[] counts = new byte[64 * 256];
+            in.readFully(counts);
+            int total = 0;
+            for (byte count: counts) {
+                total += count;
+            }
+            final int[][] values = new int[ChunkObjects.GAP_LENGTH][total];
+            for (int[] plane: values) {
+                for (int i = 0; i < total; i++) {
+                    plane[i] = readNumber(in);
+                }
+            }
+            for (int column = 0, i = 0; column < counts.length; column++) {
+                final int index = getIndex(column >> 8, column & 0xff), x = index & TILE_SIZE_MASK, y = index >> TILE_SIZE_BITS;
+                final int surface = tile.getBitLayerValue(org.pepsoft.worldpainter.layers.Void.INSTANCE, x, y) ? Integer.MIN_VALUE : tile.getIntHeight(x, y);
+                int previous = maxHeight;
+                for (int end = i + counts[column]; i < end; i++) {
+                    final int high = previous - values[0][i], low = high - values[1][i];
+                    previous = low;
+                    if (low < surface) {
+                        visitor.visit(index, low, Math.min(high, surface - 1), (values[2][i] > 0) ? parseMaterial(palette.get(values[2][i] - 1)) : null, (values[3][i] > 0) ? parseMaterial(palette.get(values[3][i] - 1)) : null);
+                    }
+                }
+            }
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
     }
 
     /**
@@ -750,6 +890,18 @@ public final class ExistingMap {
     @FunctionalInterface
     public interface ObjectVisitor {
         void visit(int x, int y, int height, Material material);
+    }
+
+    @FunctionalInterface
+    public interface CaveVisitor {
+        /**
+         * @param index   The index of the column in the tile.
+         * @param low     The level of the lowest open block.
+         * @param high    The level of the highest open block.
+         * @param ceiling The block above it.
+         * @param floor   The block below it, or {@code null} if that is the bottom of the world.
+         */
+        void visit(int index, int low, int high, Material ceiling, Material floor);
     }
 
     @FunctionalInterface

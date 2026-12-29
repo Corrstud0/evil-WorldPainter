@@ -228,7 +228,10 @@ public class ThreeDeeFrame extends JFrame implements WindowListener {
             menu.addSeparator();
             addExistingMapItem(menu, "Trees and plants on the server", "Show the trees and plants that were on the server when this world was pulled", config.isThreeDeeExistingPlants(), config::setThreeDeeExistingPlants);
             addExistingMapItem(menu, "Buildings on the server", "Show the buildings that were on the server when this world was pulled", config.isThreeDeeExistingBuildings(), config::setThreeDeeExistingBuildings);
-            addExistingMapItem(menu, "Caves near the surface", "Colour the ground above caves that are near the surface on the server", config.isThreeDeeExistingCaves(), config::setThreeDeeExistingCaves);
+            addExistingMapItem(menu, "Caves and overhangs on the server", ExistingMap.get(dimension.getWorld()).hasCaves()
+                    ? "Show the caves and overhangs that were on the server when this world was pulled. You can fly into them"
+                    : "This world was pulled by an older version of WorldPainter, without the caves. Pull it again to see them", config.isThreeDeeExistingCaveShapes(), config::setThreeDeeExistingCaveShapes);
+            addExistingMapItem(menu, "Mark caves near the surface", "Colour the ground above caves that are near the surface on the server", config.isThreeDeeExistingCaves(), config::setThreeDeeExistingCaves);
         }
         menu.addSeparator();
         final JMenu distanceMenu = new JMenu("View distance");

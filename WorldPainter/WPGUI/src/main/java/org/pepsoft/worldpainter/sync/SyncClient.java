@@ -551,6 +551,7 @@ final class SyncClient {
             }
             existingMap.store(world);
             pulledWorld.missingObjectCount = existingMap.getMissingObjects().size();
+            pulledWorld.missingCaveCount = existingMap.getMissingCaves().size();
             setOrigin(world, serverWorld, UUID.randomUUID().toString(), info.getProperty("time"), area);
             // Protect everything that was built. The user can remove this
             dimension.setEventsInhibited(true);
@@ -890,6 +891,8 @@ final class SyncClient {
         final String warnings;
         /** The number of tiles for which it is not known what stands on them. */
         int missingObjectCount;
+        /** The number of tiles of which the caves and overhangs are not known. */
+        int missingCaveCount;
     }
 
     /**

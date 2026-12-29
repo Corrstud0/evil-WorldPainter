@@ -34,6 +34,24 @@ enum BlockKind {
     }
 
     /**
+     * Whether you can look through a block well enough to consider it part of a cave, rather than of its walls.
+     */
+    static boolean isOpen(Material material) {
+        switch (of(material)) {
+            case AIR:
+            case PLANT:
+            case SNOW:
+                return true;
+            case GROUND:
+            case BUILDING:
+                // Blocks that are not in the database are most likely solid
+                return (! material.opaque) && (material.category != Material.CATEGORY_UNKNOWN) && (! material.simpleName.contains("glass"));
+            default:
+                return false;
+        }
+    }
+
+    /**
      * Get the current name of a block that has been renamed since the version for which WorldPainter exports.
      */
     static String getCurrentName(String name) {

@@ -802,6 +802,15 @@ public final class Configuration implements Serializable, EventLogger, Minecraft
         this.threeDeeExistingBuildings = threeDeeExistingBuildings;
     }
 
+    /** Whether to show caves and overhangs that were on the server, as opposed to only marking where there are caves. */
+    public synchronized boolean isThreeDeeExistingCaveShapes() {
+        return (threeDeeExistingCaveShapes == null) || threeDeeExistingCaveShapes;
+    }
+
+    public synchronized void setThreeDeeExistingCaveShapes(boolean threeDeeExistingCaveShapes) {
+        this.threeDeeExistingCaveShapes = threeDeeExistingCaveShapes;
+    }
+
     public synchronized boolean isThreeDeeExistingCaves() {
         return (threeDeeExistingCaves == null) || threeDeeExistingCaves;
     }
@@ -1434,7 +1443,7 @@ public final class Configuration implements Serializable, EventLogger, Minecraft
     private int viewDistance = 192; // 12 chunks (default of Minecraft 1.18.2)
     // Settings of the 3D view, or null for the defaults
     private Integer threeDeeViewDistance, threeDeeQuality;
-    private Boolean threeDeeTextures, threeDeeShadows, threeDeeGraphicsCard, threeDeeExistingPlants, threeDeeExistingBuildings, threeDeeExistingCaves;
+    private Boolean threeDeeTextures, threeDeeShadows, threeDeeGraphicsCard, threeDeeExistingPlants, threeDeeExistingBuildings, threeDeeExistingCaves, threeDeeExistingCaveShapes;
     private String syncServerAddress, syncServerKey, syncServerWorld;
 
     /**

@@ -12,7 +12,7 @@ By default the world is called "worldpainter", and is created by the first sync,
 world, change the list in plugins/WorldPainterSync/config.yml and type "wpsync reload".
 
 File > Pull from server opens the landscape of any normal world on the server as a new world in WorldPainter. The trees,
-buildings and shallow caves that were there are shown in the 3D view. Areas in which something was built are locked with
+buildings, caves and overhangs that were there are shown in the 3D view. Areas in which something was built are locked with
 the Read Only layer.
 
 If a world is missing from the list, press Connect first. Then type "wpsync status" on the console: it shows which worlds
