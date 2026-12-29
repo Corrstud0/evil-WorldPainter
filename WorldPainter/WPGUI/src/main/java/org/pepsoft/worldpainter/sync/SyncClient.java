@@ -1,6 +1,8 @@
 package org.pepsoft.worldpainter.sync;
 
+import org.pepsoft.minecraft.Chunk;
 import org.pepsoft.minecraft.JavaLevel;
+import org.pepsoft.minecraft.Material;
 import org.pepsoft.minecraft.SeededGenerator;
 import org.pepsoft.util.AttributeKey;
 import org.pepsoft.util.ExceptionUtils;
@@ -16,13 +18,16 @@ import org.pepsoft.worldpainter.Tile;
 import org.pepsoft.worldpainter.TileFactory;
 import org.pepsoft.worldpainter.TileFactoryFactory;
 import org.pepsoft.worldpainter.World2;
+import org.pepsoft.worldpainter.biomeschemes.CustomBiome;
 import org.pepsoft.worldpainter.exporting.JavaChunkStore;
 import org.pepsoft.worldpainter.exporting.WorldExportSettings;
 import org.pepsoft.worldpainter.exporting.WorldExporter;
 import org.pepsoft.worldpainter.importing.JavaMapImporter;
 import org.pepsoft.worldpainter.importing.MapImporter;
+import org.pepsoft.worldpainter.layers.Biome;
 import org.pepsoft.worldpainter.layers.NotPresent;
 import org.pepsoft.worldpainter.layers.ReadOnly;
+import org.pepsoft.worldpainter.platforms.JavaPlatformProvider;
 import org.pepsoft.worldpainter.plugins.PlatformManager;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -49,7 +54,7 @@ import java.util.zip.ZipOutputStream;
 
 import static java.util.Collections.singleton;
 import static org.pepsoft.minecraft.Constants.DEFAULT_WATER_LEVEL;
-import static org.pepsoft.worldpainter.Constants.DIM_NORMAL;
+import static org.pepsoft.worldpainter.Constants.*;
 import static org.pepsoft.worldpainter.DefaultPlugin.ATTRIBUTE_EXPORT_DATA_VERSION;
 import static org.pepsoft.worldpainter.DefaultPlugin.JAVA_ANVIL_26_1;
 import static org.pepsoft.worldpainter.Dimension.Anchor.NORMAL_DETAIL;
@@ -313,6 +318,129 @@ final class SyncClient {
     }
 
     /**
+     * Find out which parts of a world have changed on the server.
+     *
+     * @param origin The value of {@link #ATTRIBUTE_ORIGIN}.
+     * @param since  The time from which to look for changes, according to the clock of the server.
+     */
+    ChangedChunks getChangedChunks(Map<String, String> origin, String since) throws SyncException {
+        final Properties response = request("GET", "/wpsync/changes/" + encode(origin.get("world")) + "?since=" + since + "&client=" + origin.get("client")
+                + (origin.containsKey("area") ? ("&area=" + origin.get("area")) : "") + "&list=1", null, null, null);
+        if (response.getProperty("chunks") == null) {
+            throw new SyncException(OLD_PLUGIN_MESSAGE);
+        }
+        return new ChangedChunks(response);
+    }
+
+    /**
+     * Download some chunks as they are at this moment, without the server having to save the world.
+     *
+     * @param chunks   Which chunks, no more than {@link #MAX_CHUNKS}.
+     * @param contents The compressed contents of each chunk that exists will be added to this.
+     * @return Information about the world.
+     */
+    Properties downloadChunks(String serverWorld, Collection<Point> chunks, Map<Point, byte[]> contents, ProgressReceiver progressReceiver) throws SyncException, OperationCancelled {
+        final StringJoiner list = new StringJoiner("_");
+        chunks.forEach(coords -> list.add(coords.x + "." + coords.y));
+        return download("/wpsync/chunks/" + encode(serverWorld) + "?list=" + list, connection -> {}, (name, in) -> {
+            if (! CHUNK_NAME.matcher(name).matches()) {
+                throw new SyncException("The server sent an unexpected file.");
+            }
+            progressReceiver.checkForCancellation();
+            final int p = name.indexOf('.');
+            contents.put(new Point(Integer.parseInt(name.substring(6, p)), Integer.parseInt(name.substring(p + 1))), ExistingMap.compress(in::transferTo));
+        });
+    }
+
+    /**
+     * Compare what is known about a map with some chunks from the server.
+     *
+     * @param chunks The compressed contents of the chunks, including some around the tiles.
+     * @param tiles  The tiles to compare.
+     */
+    static ExistingMap.LiveChanges compare(World2 world, ExistingMap existingMap, String serverWorld, Properties info, Map<Point, byte[]> chunks, Set<Point> tiles, ProgressReceiver progressReceiver) throws IOException, OperationCancelled {
+        final Path folder = Files.createTempDirectory("worldpainter-live");
+        try {
+            createLevel(serverWorld, info, folder);
+            Files.createDirectories(folder.resolve(SURFACE_FOLDER).resolve("region"));
+            try (JavaChunkStore store = openStore(JAVA_ANVIL_26_1, folder)) {
+                for (Map.Entry<Point, byte[]> entry: chunks.entrySet()) {
+                    progressReceiver.checkForCancellation();
+                    store.saveChunk(createChunk(entry.getKey(), entry.getValue(), getInt(info, "minHeight"), getInt(info, "maxHeight")));
+                }
+                store.flush();
+            }
+            final Dimension current = importLandscape(serverWorld, info, folder, progressReceiver).world.getDimension(NORMAL_DETAIL);
+            convertBiomes(current, world.getDimension(NORMAL_DETAIL), existingMap);
+            try (JavaChunkStore store = openStore(JAVA_ANVIL_26_1, folder)) {
+                return existingMap.compare(world, current, store, tiles, progressReceiver);
+            }
+        } finally {
+            FileUtils.deleteDir(folder.toFile());
+        }
+    }
+
+    private static Chunk createChunk(Point coords, byte[] contents, int minHeight, int maxHeight) throws IOException {
+        final Chunk chunk = ((JavaPlatformProvider) PlatformManager.getInstance().getPlatformProvider(JAVA_ANVIL_26_1)).createChunk(JAVA_ANVIL_26_1, coords.x, coords.y, minHeight, maxHeight);
+        try (DataInputStream in = ExistingMap.decompress(contents)) {
+            final String[] names = new String[in.readInt()];
+            for (int i = 0; i < names.length; i++) {
+                names[i] = in.readUTF();
+            }
+            final Material[] materials = new Material[names.length];
+            for (int section = in.readInt(); section > 0; section--) {
+                final int level = in.readInt();
+                for (int i = 0; i < 4096; i++) {
+                    final int number = in.readUnsignedShort();
+                    if (materials[number] == null) {
+                        materials[number] = ExistingMap.toMaterial(names[number]);
+                    }
+                    if (materials[number] != Material.AIR) {
+                        chunk.setMaterial(i & 0xf, level + (i >> 8), (i >> 4) & 0xf, materials[number]);
+                    }
+                }
+                for (int i = 0; i < 64; i++) {
+                    chunk.setNamedBiome(i & 3, (level >> 2) + (i >> 4), (i >> 2) & 3, names[in.readUnsignedShort()]);
+                }
+            }
+        }
+        chunk.setTerrainPopulated(true);
+        return chunk;
+    }
+
+    /**
+     * The numbers of biomes that are not part of the game are different for each world. Use those of the existing world.
+     */
+    private static void convertBiomes(Dimension current, Dimension dimension, ExistingMap existingMap) {
+        if (current.getCustomBiomes() == null) {
+            return;
+        }
+        final Map<Integer, Integer> numbers = new HashMap<>();
+        for (CustomBiome biome: current.getCustomBiomes()) {
+            int number = -1;
+            if (dimension.getCustomBiomes() != null) {
+                for (CustomBiome existingBiome: dimension.getCustomBiomes()) {
+                    if (existingBiome.getName().equals(biome.getName())) {
+                        number = existingBiome.getId();
+                    }
+                }
+            }
+            numbers.put(biome.getId(), number);
+        }
+        for (Tile tile: current.getTiles()) {
+            final ExistingMap.Landscape landscape = existingMap.getLandscape(tile.getX(), tile.getY());
+            for (int index = 0; index < TILE_SIZE * TILE_SIZE; index++) {
+                final int x = index & TILE_SIZE_MASK, y = index >> TILE_SIZE_BITS;
+                final Integer number = numbers.get(tile.getLayerValue(Biome.INSTANCE, x, y));
+                if (number != null) {
+                    // Leave it as it is if the biome is not known here
+                    tile.setLayerValue(Biome.INSTANCE, x, y, (number != -1) ? number : (((landscape != null) && landscape.isPresent(index)) ? landscape.getBiome(index) : Biome.INSTANCE.getDefaultValue()));
+                }
+            }
+        }
+    }
+
+    /**
      * Export a world, making sure that an incomplete map is never used. The exporter only reports errors to the progress
      * receiver, and then returns as if nothing happened.
      */
@@ -571,16 +699,8 @@ final class SyncClient {
      * Import the landscape of a map that was downloaded.
      */
     private static PulledWorld importLandscape(String serverWorld, Properties info, Path mapFolder, ProgressReceiver progressReceiver) throws IOException, OperationCancelled {
-        // The server has no such file for separate worlds, but the importer needs one
+        createLevel(serverWorld, info, mapFolder);
         final int minHeight = getInt(info, "minHeight"), maxHeight = getInt(info, "maxHeight");
-        final JavaLevel level = JavaLevel.create(JAVA_ANVIL_26_1, minHeight, maxHeight);
-        final long seed = new Random().nextLong();
-        level.setName(serverWorld);
-        level.setSeed(seed);
-        level.setGenerator(DIM_NORMAL, new SeededGenerator(Generator.DEFAULT, seed));
-        level.setSpawn(DIM_NORMAL, getInt(info, "spawnX"), 64, getInt(info, "spawnZ"));
-        level.save(mapFolder.toFile());
-
         progressReceiver.setMessage("Importing the landscape");
         final TileFactory tileFactory = TileFactoryFactory.createNoiseTileFactory(0, Terrain.GRASS, minHeight, maxHeight, DEFAULT_WATER_LEVEL - 4, DEFAULT_WATER_LEVEL, false, true, 20, 1.0);
         // Things that have been built are recognised separately
@@ -592,12 +712,57 @@ final class SyncClient {
     }
 
     /**
+     * Create the file with the properties of a world. The server has no such file for separate worlds, but the importer needs
+     * one.
+     */
+    private static void createLevel(String serverWorld, Properties info, Path mapFolder) throws IOException {
+        final JavaLevel level = JavaLevel.create(JAVA_ANVIL_26_1, getInt(info, "minHeight"), getInt(info, "maxHeight"));
+        final long seed = new Random().nextLong();
+        level.setName(serverWorld);
+        level.setSeed(seed);
+        level.setGenerator(DIM_NORMAL, new SeededGenerator(Generator.DEFAULT, seed));
+        level.setSpawn(DIM_NORMAL, getInt(info, "spawnX"), 64, getInt(info, "spawnZ"));
+        level.save(mapFolder.toFile());
+    }
+
+    /**
      * Download the map of a world.
      *
      * @param query Which part to download, or an empty string for all of it.
      */
     private Properties download(String serverWorld, String query, Path folder, ProgressReceiver progressReceiver) throws SyncException, OperationCancelled {
-        final String path = "/wpsync/download/" + encode(serverWorld) + (query.isEmpty() ? "" : ("?" + query));
+        final long[] sizes = new long[2];
+        return download("/wpsync/download/" + encode(serverWorld) + (query.isEmpty() ? "" : ("?" + query)), connection -> {
+            sizes[0] = Math.max(Long.parseLong(connection.getHeaderField("X-Sync-Size")), 1);
+            if (Files.getFileStore(Files.createDirectories(folder.resolve("region"))).getUsableSpace() < sizes[0] + (1L << 28)) {
+                throw new SyncException("There is not enough free disk space to receive the world.");
+            }
+            progressReceiver.setMessage("Receiving " + Math.max(sizes[0] >> 20, 1) + " MB from the server");
+        }, (name, in) -> {
+            if (! REGION_FILE_NAME.matcher(name).matches()) {
+                throw new SyncException("The server sent an unexpected file.");
+            }
+            final byte[] buffer = new byte[BUFFER_SIZE];
+            try (OutputStream out = Files.newOutputStream(folder.resolve(name))) {
+                int read;
+                while ((read = in.read(buffer)) != -1) {
+                    out.write(buffer, 0, read);
+                    sizes[1] += read;
+                    // The files may have grown since the server measured them
+                    progressReceiver.setProgress(Math.min((float) sizes[1] / sizes[0], 1.0f));
+                }
+            }
+        });
+    }
+
+    /**
+     * Download a number of files, making sure that they come from the server and are complete.
+     *
+     * @param starter  Will be invoked before the first file.
+     * @param receiver Will be invoked for each file, and has to read all of it.
+     * @return Information about the world.
+     */
+    private Properties download(String path, DownloadStarter starter, FileReceiver receiver) throws SyncException, OperationCancelled {
         try {
             final String challenge = send("GET", "/wpsync/challenge", null, null, null, null).getProperty("challenge", "");
             final HttpURLConnection connection = connect("GET", path);
@@ -610,16 +775,10 @@ final class SyncClient {
                     readResponse(connection);
                     throw new SyncException("The server did not send a world.");
                 }
-                final long total = Math.max(Long.parseLong(connection.getHeaderField("X-Sync-Size")), 1);
-                if (Files.getFileStore(Files.createDirectories(folder.resolve("region"))).getUsableSpace() < total + (1L << 28)) {
-                    throw new SyncException("There is not enough free disk space to receive the world.");
-                }
-                progressReceiver.setMessage("Receiving " + Math.max(total >> 20, 1) + " MB from the server");
+                starter.start(connection);
                 final Mac mac = createMac();
                 mac.update(("world\n" + challenge + "\n").getBytes(StandardCharsets.UTF_8));
                 final Properties info = new Properties();
-                final byte[] buffer = new byte[BUFFER_SIZE];
-                long done = 0;
                 try (ZipInputStream in = new ZipInputStream(new BufferedInputStream(connection.getInputStream(), BUFFER_SIZE))) {
                     ZipEntry entry;
                     while ((entry = in.getNextEntry()) != null) {
@@ -630,30 +789,31 @@ final class SyncClient {
                             }
                             return info;
                         }
-                        final boolean isInfo = name.equals("sync.properties");
-                        if ((! isInfo) && (! REGION_FILE_NAME.matcher(name).matches())) {
-                            throw new SyncException("The server sent an unexpected file.");
-                        }
                         mac.update((name + "\n").getBytes(StandardCharsets.UTF_8));
-                        long size = 0;
-                        final ByteArrayOutputStream infoBytes = new ByteArrayOutputStream();
-                        try (OutputStream out = isInfo ? infoBytes : Files.newOutputStream(folder.resolve(name))) {
-                            int read;
-                            while ((read = in.read(buffer)) != -1) {
-                                mac.update(buffer, 0, read);
-                                out.write(buffer, 0, read);
-                                size += read;
-                                if (! isInfo) {
-                                    done += read;
-                                    // The files may have grown since the server measured them
-                                    progressReceiver.setProgress(Math.min((float) done / total, 1.0f));
-                                }
+                        final long[] size = {0};
+                        final InputStream contents = new InputStream() {
+                            @Override
+                            public int read() throws IOException {
+                                final byte[] buffer = new byte[1];
+                                return (read(buffer, 0, 1) != -1) ? (buffer[0] & 0xff) : -1;
                             }
+
+                            @Override
+                            public int read(byte[] buffer, int offset, int length) throws IOException {
+                                final int read = in.read(buffer, offset, length);
+                                if (read > 0) {
+                                    mac.update(buffer, offset, read);
+                                    size[0] += read;
+                                }
+                                return read;
+                            }
+                        };
+                        if (name.equals("sync.properties")) {
+                            info.load(new ByteArrayInputStream(contents.readAllBytes()));
+                        } else {
+                            receiver.receive(name, contents);
                         }
-                        mac.update(("\n" + size + "\n").getBytes(StandardCharsets.UTF_8));
-                        if (isInfo) {
-                            info.load(new ByteArrayInputStream(infoBytes.toByteArray()));
-                        }
+                        mac.update(("\n" + size[0] + "\n").getBytes(StandardCharsets.UTF_8));
                     }
                 }
                 throw new SyncException("The server did not send the whole world. See the server log.");
@@ -853,7 +1013,7 @@ final class SyncClient {
         return HexFormat.of().formatHex(bytes);
     }
 
-    private static int getInt(Properties properties, String name) {
+    static int getInt(Properties properties, String name) {
         return Integer.parseInt(properties.getProperty(name, "0"));
     }
 
@@ -879,6 +1039,9 @@ final class SyncClient {
     /** Minecraft 1.18, from which maps have had their current height. */
     private static final int LOWEST_DATA_VERSION = 2860;
     private static final Pattern REGION_FILE_NAME = Pattern.compile("region/[rc]\\.-?\\d{1,7}\\.-?\\d{1,7}\\.mc[ac]");
+    private static final Pattern CHUNK_NAME = Pattern.compile("chunk/-?\\d{1,7}\\.-?\\d{1,7}");
+    /** How many chunks can be downloaded in one request. */
+    static final int MAX_CHUNKS = 256;
     private static final String[] MAP_FOLDERS = {"region", "entities", "poi"};
 
     static final class PulledWorld {
@@ -911,6 +1074,50 @@ final class SyncClient {
         final boolean replaced;
         /** The number of chunks of which the surface has changed, and the number of columns in those. */
         final int chunkCount, columnCount;
+    }
+
+    /**
+     * Where something has changed on the server.
+     */
+    static final class ChangedChunks {
+        ChangedChunks(Properties response) {
+            replaced = "true".equals(response.getProperty("replaced"));
+            tracked = "true".equals(response.getProperty("tracked"));
+            more = "true".equals(response.getProperty("more"));
+            time = response.getProperty("time");
+            chunks = parse(response.getProperty("chunks"));
+            tiles = parse(response.getProperty("tiles", ""));
+        }
+
+        private static List<Point> parse(String list) {
+            final List<Point> result = new ArrayList<>();
+            for (String coords: list.split("_")) {
+                final int p = coords.indexOf('.');
+                if (p != -1) {
+                    result.add(new Point(Integer.parseInt(coords.substring(0, p)), Integer.parseInt(coords.substring(p + 1))));
+                }
+            }
+            return result;
+        }
+
+        /** Whether (part of) the world has been replaced from WorldPainter, and whether the server keeps track of it. */
+        final boolean replaced, tracked;
+        /** Whether there are more changes than are listed here. */
+        final boolean more;
+        /** The time from which to ask for the next changes. */
+        final String time;
+        /** The chunks that have changed, and the tiles on which other copies of WorldPainter have changed something. */
+        final List<Point> chunks, tiles;
+    }
+
+    @FunctionalInterface
+    private interface DownloadStarter {
+        void start(HttpURLConnection connection) throws IOException, SyncException, OperationCancelled;
+    }
+
+    @FunctionalInterface
+    private interface FileReceiver {
+        void receive(String name, InputStream in) throws IOException, SyncException, OperationCancelled;
     }
 
     /**

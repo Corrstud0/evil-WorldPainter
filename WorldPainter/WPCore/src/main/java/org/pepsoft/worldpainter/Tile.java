@@ -17,8 +17,11 @@ import org.pepsoft.worldpainter.layers.Layer.DataSize;
 
 import java.awt.*;
 import java.io.*;
+import java.lang.reflect.Field;
 import java.util.*;
 import java.util.List;
+import java.util.function.Consumer;
+import java.util.stream.Stream;
 
 import static java.util.stream.Collectors.toSet;
 import static org.pepsoft.util.CollectionUtils.unsignedMax;
@@ -1125,6 +1128,91 @@ public class Tile extends InstanceKeeper implements Serializable, UndoListener, 
             undoManager.removeListener(this);
             unregisterUndoBuffers();
             undoManager = null;
+        }
+    }
+
+    /**
+     * Change this tile, and all of the versions of it to which the user can go back or forward with undo and redo, as if it
+     * had always been like that. This does not create something that can be undone, and nothing that can be redone is lost.
+     *
+     * @param change Makes the change. It is invoked for a number of tiles which together contain all versions of all of the
+     *               data. The first one is the current version. The data in the others may not belong together, so what
+     *               happens to one kind of data may not depend on another kind.
+     */
+    public void changeAllVersions(Consumer<Tile> change) {
+        final Tile current;
+        synchronized (this) {
+            ensureAllReadable();
+            final List<Map<BufferKey<?>, Object>> history = getHistory(undoManager);
+            final List<int[]> tallHeightMaps = getVersions(history, TALL_HEIGHTMAP_BUFFER_KEY, tallHeightMap);
+            final List<short[]> heightMaps = getVersions(history, HEIGHTMAP_BUFFER_KEY, heightMap), tallWaterLevels = getVersions(history, TALL_WATERLEVEL_BUFFER_KEY, tallWaterLevel);
+            final List<byte[]> terrains = getVersions(history, TERRAIN_BUFFER_KEY, terrain), waterLevels = getVersions(history, WATERLEVEL_BUFFER_KEY, waterLevel);
+            final List<Map<Layer, byte[]>> layerDatas = getVersions(history, LAYER_DATA_BUFFER_KEY, layerData);
+            final List<Map<Layer, BitSet>> bitLayerDatas = getVersions(history, BIT_LAYER_DATA_BUFFER_KEY, bitLayerData);
+            final int count = Stream.of(tallHeightMaps, heightMaps, tallWaterLevels, terrains, waterLevels, layerDatas, bitLayerDatas).mapToInt(List::size).max().orElse(0);
+            Tile first = null;
+            for (int i = 0; i < count; i++) {
+                final Tile version = new Tile(x, y, minHeight, maxHeight);
+                version.tallHeightMap = (i < tallHeightMaps.size()) ? tallHeightMaps.get(i) : version.tallHeightMap;
+                version.heightMap = (i < heightMaps.size()) ? heightMaps.get(i) : version.heightMap;
+                version.tallWaterLevel = (i < tallWaterLevels.size()) ? tallWaterLevels.get(i) : version.tallWaterLevel;
+                version.waterLevel = (i < waterLevels.size()) ? waterLevels.get(i) : version.waterLevel;
+                version.terrain = (i < terrains.size()) ? terrains.get(i) : version.terrain;
+                version.layerData = (i < layerDatas.size()) ? layerDatas.get(i) : version.layerData;
+                version.bitLayerData = (i < bitLayerDatas.size()) ? bitLayerDatas.get(i) : version.bitLayerData;
+                version.inhibitEvents();
+                change.accept(version);
+                if (first == null) {
+                    first = version;
+                }
+            }
+            cachedLayers = null;
+            current = first;
+        }
+        if (current.heightMapDirty) {
+            heightMapChanged();
+        }
+        if (current.waterLevelDirty) {
+            waterLevelChanged();
+        }
+        if (current.terrainDirty) {
+            terrainChanged();
+        }
+        current.dirtyLayers.forEach(this::layerDataChanged);
+    }
+
+    /** Get the versions of some data, without duplicates, starting with the current one. */
+    @SuppressWarnings("unchecked") // Guaranteed by the code
+    private static <T> List<T> getVersions(List<Map<BufferKey<?>, Object>> history, BufferKey<T> key, T current) {
+        final Set<T> versions = Collections.newSetFromMap(new IdentityHashMap<>());
+        final List<T> result = new ArrayList<>();
+        if (current != null) {
+            versions.add(current);
+            result.add(current);
+        }
+        for (Map<BufferKey<?>, Object> frame: history) {
+            final T version = (T) frame.get(key);
+            if ((version != null) && versions.add(version)) {
+                result.add(version);
+            }
+        }
+        return result;
+    }
+
+    /**
+     * Get everything that is remembered by an undo manager, which has no method for that.
+     */
+    @SuppressWarnings("unchecked") // Guaranteed by the undo manager
+    private static List<Map<BufferKey<?>, Object>> getHistory(UndoManager undoManager) {
+        if (undoManager == null) {
+            return Collections.emptyList();
+        }
+        try {
+            final Field field = UndoManager.class.getDeclaredField("history");
+            field.setAccessible(true);
+            return (List<Map<BufferKey<?>, Object>>) field.get(undoManager);
+        } catch (ReflectiveOperationException e) {
+            throw new RuntimeException(e);
         }
     }
 

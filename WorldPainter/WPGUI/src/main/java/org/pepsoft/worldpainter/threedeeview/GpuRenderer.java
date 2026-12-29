@@ -126,6 +126,7 @@ final class GpuRenderer {
         slots.clear();
         free.clear();
         staleTiles.clear();
+        changedEntries.clear();
         scene = null;
         materialCount = -1;
         detailedCount = 0;
@@ -154,12 +155,16 @@ final class GpuRenderer {
         final int radius = scene.size / 2;
         if (scene != this.scene) {
             this.scene = scene;
+            // There may be tens of thousands of tiles, and this happens many times per second while moving
+            final Slot[] grid = new Slot[scene.size * scene.size];
             for (Iterator<Slot> i = slots.values().iterator(); i.hasNext(); ) {
                 final Slot slot = i.next();
                 final int x = slot.x - scene.tileX, y = slot.y - scene.tileY;
                 if ((x < 0) || (y < 0) || (x >= scene.size) || (y >= scene.size) || (scene.tiles[x + y * scene.size] == null)) {
                     release(slot);
                     i.remove();
+                } else {
+                    grid[x + y * scene.size] = slot;
                 }
             }
             // If there is not enough memory for all of the details, leave them out in the distance. First reserve room for
@@ -183,7 +188,7 @@ final class GpuRenderer {
                     if (tile == null) {
                         continue;
                     }
-                    final Slot slot = slots.get(getKey(x + scene.tileX, y + scene.tileY));
+                    final Slot slot = grid[x + y * scene.size];
                     final int distance = Math.max(Math.abs(x - radius), Math.abs(y - radius));
                     // Keep the current state a bit longer, to avoid copying tiles again and again when going back and forth
                     final boolean detailed = (tile.lod == 0) && (distance <= (((slot != null) && (slot.lod == 0)) ? (detailRadius + 1) : detailRadius));
@@ -197,6 +202,10 @@ final class GpuRenderer {
             }
             stale.sort(Comparator.comparingInt(entry -> entry[3]));
             staleTiles = new ArrayDeque<>(stale);
+            table = new int[scene.size * scene.size * 4];
+            for (int i = 0; i < grid.length; i++) {
+                setTableEntry(i, grid[i]);
+            }
             tableChanged = true;
         }
         final long end = System.nanoTime() + MAX_COPY_TIME;
@@ -205,8 +214,9 @@ final class GpuRenderer {
                 break;
             }
             final int[] entry = staleTiles.poll();
-            copyTile(entry[0], entry[1], scene.tiles[(entry[0] - scene.tileX) + (entry[1] - scene.tileY) * scene.size], entry[2]);
-            tableChanged = true;
+            final int index = (entry[0] - scene.tileX) + (entry[1] - scene.tileY) * scene.size;
+            setTableEntry(index, copyTile(entry[0], entry[1], scene.tiles[index], entry[2]));
+            changedEntries.add(index);
         }
         if (tilesMissing && (detailRadius > MIN_DETAIL_RADIUS)) {
             // The tiles are larger than expected. Show fewer details instead of leaving out the ground in the distance
@@ -216,25 +226,38 @@ final class GpuRenderer {
                 return updateTiles(scene, true, cancelled);
             }
         }
-        if (tableChanged) {
-            final int[] table = new int[scene.size * scene.size * 4];
-            for (int i = 0; i < table.length; i += 4) {
-                table[i] = -1;
-            }
-            for (Slot slot: slots.values()) {
-                final int index = (slot.x - scene.tileX + (slot.y - scene.tileY) * scene.size) * 4;
-                table[index] = slot.offset;
-                table[index + 1] = (slot.tile.max & 0xffff) | (slot.lod << 16) | (hasOutlines(slot.tile) ? (1 << 24) : 0);
-                table[index + 2] = slot.tile.stoneColour;
-                table[index + 3] = (slot.tile.stoneMaterial & 0xffff) | (slot.tile.deepMaterial << 16);
-            }
+        if (tableChanged || (changedEntries.size() > MAX_TABLE_CHANGES)) {
             setBuffer(tableBuffer, table);
-            tableChanged = false;
+        } else if (! changedEntries.isEmpty()) {
+            glBindBuffer(GL_SHADER_STORAGE_BUFFER, tableBuffer);
+            for (int index: changedEntries) {
+                System.arraycopy(table, index * 4, tableEntry, 0, 4);
+                glBufferSubData(GL_SHADER_STORAGE_BUFFER, index * 16L, tableEntry);
+            }
         }
+        tableChanged = false;
+        changedEntries.clear();
         return ! (complete && cancelled.getAsBoolean());
     }
 
-    private void copyTile(int x, int y, TerrainTile tile, int lod) {
+    /** Record where a tile is. */
+    private void setTableEntry(int index, Slot slot) {
+        if (slot == null) {
+            table[index * 4] = -1;
+            return;
+        }
+        table[index * 4] = slot.offset;
+        table[index * 4 + 1] = (slot.tile.max & 0xffff) | (slot.lod << 16) | (hasOutlines(slot.tile) ? (1 << 24) : 0);
+        table[index * 4 + 2] = slot.tile.stoneColour;
+        table[index * 4 + 3] = (slot.tile.stoneMaterial & 0xffff) | (slot.tile.deepMaterial << 16);
+    }
+
+    /**
+     * Copy a tile to the graphics card, replacing the current version, if any.
+     *
+     * @return Where it is, or {@code null} if there is no room.
+     */
+    private Slot copyTile(int x, int y, TerrainTile tile, int lod) {
         final int length = pack(tile, lod);
         final Slot previous = slots.remove(getKey(x, y));
         if (previous != null) {
@@ -243,7 +266,7 @@ final class GpuRenderer {
         final int offset = allocate(length);
         if (offset < 0) {
             tilesMissing = true;
-            return;
+            return null;
         }
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, tileBuffer);
         glBufferSubData(GL_SHADER_STORAGE_BUFFER, offset * 4L, getStagingBuffer(packed, length));
@@ -253,6 +276,7 @@ final class GpuRenderer {
             detailedLength += length;
         }
         slots.put(getKey(x, y), slot);
+        return slot;
     }
 
     /**
@@ -816,7 +840,13 @@ final class GpuRenderer {
     private int maxDetailRadius = Integer.MAX_VALUE;
     private int generation = -1;
     private volatile boolean tilesMissing;
-    private boolean tableChanged, disposed;
+    /** What is in the buffer for the table, or will be soon: four numbers per tile of the scene. */
+    private int[] table;
+    private final int[] tableEntry = new int[4];
+    /** Whether all of the table has to be copied, and otherwise the tiles of which the entry has to be. */
+    private boolean tableChanged;
+    private final Set<Integer> changedEntries = new HashSet<>();
+    private boolean disposed;
 
     /** Guarded by the class. */
     private static ScheduledThreadPoolExecutor thread;
@@ -842,7 +872,9 @@ final class GpuRenderer {
     private static final int CELL_WORDS = CELLS * CELLS / 2, MIN_DETAIL_RADIUS = 2, MIN_LEVEL = -4096, INITIAL_CAPACITY = 16 << 20;
     private static final long MAX_MEMORY = 1L << 30, MIN_MEMORY = 512L << 20;
     /** In nanoseconds. */
-    private static final long MAX_COPY_TIME = 8_000_000, MAX_DRAW_TIME = 100_000_000;
+    /** From how many changes it is faster to replace the whole table. */
+    private static final int MAX_TABLE_CHANGES = 64;
+    private static final long MAX_COPY_TIME = 3_000_000, MAX_DRAW_TIME = 100_000_000;
     private static final String[] SOFTWARE_RENDERERS = {"llvmpipe", "softpipe", "swiftshader", "gdi generic", "basic render"};
     private static final Preferences PREFERENCES = Preferences.userNodeForPackage(GpuRenderer.class);
     private static final String KEY_STARTING = "startingGraphicsCard";

@@ -11,6 +11,10 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import javax.swing.*;
+import javax.swing.event.HyperlinkEvent;
+import javax.swing.text.html.HTMLDocument;
+import javax.swing.text.html.HTMLEditorKit;
+import javax.swing.text.html.StyleSheet;
 import java.awt.*;
 import java.io.IOException;
 import java.io.InputStream;
@@ -102,12 +106,9 @@ public final class Updater {
                         ? ("WorldPainter will close, install it and open again. You can save your world first.<br>The download is " + Math.max(release.size / 1000000, 1) + " MB.")
                         : "It can't be installed automatically here, but you can download it.") + "</html>"), BorderLayout.NORTH);
         if (! release.notes.isEmpty()) {
-            final JTextArea notes = new JTextArea(release.notes, 10, 50);
-            notes.setEditable(false);
-            notes.setLineWrap(true);
-            notes.setWrapStyleWord(true);
-            notes.setCaretPosition(0);
-            panel.add(new JScrollPane(notes), BorderLayout.CENTER);
+            final JScrollPane scrollPane = new JScrollPane(createNotesPane(release.notes));
+            scrollPane.setPreferredSize(new JScrollPane(new JTextArea(12, 50)).getPreferredSize());
+            panel.add(scrollPane, BorderLayout.CENTER);
         }
         final Object[] options = {installable ? "Update Now" : "Open Download Page", "Later", "Skip This Version"};
         switch (JOptionPane.showOptionDialog(parent, panel, TITLE, JOptionPane.DEFAULT_OPTION, JOptionPane.INFORMATION_MESSAGE, null, options, options[0])) {
@@ -125,6 +126,38 @@ public final class Updater {
                 // Ask again next time
                 break;
         }
+    }
+
+    private static JEditorPane createNotesPane(String notes) {
+        final JTextArea example = new JTextArea(); // The colours and font of the theme
+        example.setEditable(false);
+        final JEditorPane notesPane = new JEditorPane();
+        final HTMLEditorKit editorKit = new HTMLEditorKit();
+        // By default the style sheet is shared by the whole program
+        final StyleSheet styleSheet = new StyleSheet();
+        styleSheet.addStyleSheet(editorKit.getStyleSheet());
+        styleSheet.addRule("p { margin-top: 0; margin-bottom: 8 }");
+        styleSheet.addRule("ul, ol { margin-top: 0; margin-bottom: 8; margin-left: 20 }");
+        styleSheet.addRule("li { margin-bottom: 4 }");
+        styleSheet.addRule("code { font-family: monospaced; font-size: 100% }");
+        styleSheet.addRule("a { color: #6cb4ff }");
+        final HTMLDocument document = new HTMLDocument(styleSheet);
+        notesPane.setEditorKit(editorKit);
+        notesPane.setDocument(document);
+        notesPane.putClientProperty(JEditorPane.HONOR_DISPLAY_PROPERTIES, true);
+        notesPane.setFont(example.getFont());
+        notesPane.setForeground(example.getForeground());
+        notesPane.setBackground(example.getBackground());
+        notesPane.setMargin(example.getMargin());
+        notesPane.setEditable(false);
+        notesPane.setText(ReleaseNotes.toHtml(notes));
+        notesPane.setCaretPosition(0);
+        notesPane.addHyperlinkListener(event -> {
+            if ((event.getEventType() == HyperlinkEvent.EventType.ACTIVATED) && (event.getURL() != null)) {
+                DesktopUtils.open(event.getURL());
+            }
+        });
+        return notesPane;
     }
 
     private static void update(Window parent, BooleanSupplier prepareExit, Release release, Path installDir) {

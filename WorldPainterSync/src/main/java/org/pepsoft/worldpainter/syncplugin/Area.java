@@ -28,6 +28,10 @@ record Area(int x1, int z1, int x2, int z2) {
         return contains(x << 5, z << 5) && contains((x << 5) | 31, (z << 5) | 31);
     }
 
+    boolean intersects(int x1, int z1, int x2, int z2) {
+        return (x1 <= this.x2) && (x2 >= this.x1) && (z1 <= this.z2) && (z2 >= this.z1);
+    }
+
     boolean intersectsRegion(int x, int z) {
         return (x >= (x1 >> 5)) && (x <= (x2 >> 5)) && (z >= (z1 >> 5)) && (z <= (z2 >> 5));
     }

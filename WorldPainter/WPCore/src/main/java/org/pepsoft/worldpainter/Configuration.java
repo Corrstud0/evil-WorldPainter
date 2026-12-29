@@ -750,6 +750,15 @@ public final class Configuration implements Serializable, EventLogger, Minecraft
         this.syncServerKey = syncServerKey;
     }
 
+    /** Whether to show what changes on the server while a world that was pulled from it is open. */
+    public synchronized boolean isSyncLive() {
+        return (syncLive != null) && syncLive;
+    }
+
+    public synchronized void setSyncLive(boolean syncLive) {
+        this.syncLive = syncLive;
+    }
+
     public synchronized String getSyncServerWorld() {
         return syncServerWorld;
     }
@@ -803,6 +812,15 @@ public final class Configuration implements Serializable, EventLogger, Minecraft
     }
 
     /** Whether to show caves and overhangs that were on the server, as opposed to only marking where there are caves. */
+    /** Whether dragging with the left mouse button turns the camera around what it is looking at, instead of the camera itself. */
+    public synchronized boolean isThreeDeeOrbiting() {
+        return (threeDeeOrbiting != null) && threeDeeOrbiting;
+    }
+
+    public synchronized void setThreeDeeOrbiting(boolean threeDeeOrbiting) {
+        this.threeDeeOrbiting = threeDeeOrbiting;
+    }
+
     public synchronized boolean isThreeDeeExistingCaveShapes() {
         return (threeDeeExistingCaveShapes == null) || threeDeeExistingCaveShapes;
     }
@@ -1443,7 +1461,7 @@ public final class Configuration implements Serializable, EventLogger, Minecraft
     private int viewDistance = 192; // 12 chunks (default of Minecraft 1.18.2)
     // Settings of the 3D view, or null for the defaults
     private Integer threeDeeViewDistance, threeDeeQuality;
-    private Boolean threeDeeTextures, threeDeeShadows, threeDeeGraphicsCard, threeDeeExistingPlants, threeDeeExistingBuildings, threeDeeExistingCaves, threeDeeExistingCaveShapes;
+    private Boolean threeDeeTextures, threeDeeShadows, threeDeeGraphicsCard, threeDeeExistingPlants, threeDeeExistingBuildings, threeDeeExistingCaves, threeDeeExistingCaveShapes, threeDeeOrbiting, syncLive;
     private String syncServerAddress, syncServerKey, syncServerWorld;
 
     /**

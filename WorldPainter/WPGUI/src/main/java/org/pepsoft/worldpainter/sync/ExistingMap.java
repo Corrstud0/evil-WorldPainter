@@ -100,6 +100,11 @@ public final class ExistingMap {
         }
     }
 
+    /** Whether this is still what is stored in a world. */
+    boolean isCurrent(World2 world) {
+        return world.getAttribute(ATTRIBUTE_EXISTING_MAP).orElse(null) == data;
+    }
+
     void store(World2 world) {
         world.setAttribute(ATTRIBUTE_EXISTING_MAP, data);
     }
@@ -159,7 +164,7 @@ public final class ExistingMap {
         }
         int done = 0;
         for (Set<Point> tiles: parts.values()) {
-            result.updateObjects(dimension, current, currentStore, tiles, SCAN_SIZE, builtChunks, new SubProgressReceiver(progressReceiver, (float) done++ / parts.size(), 1.0f / parts.size()));
+            result.updateObjects(dimension, current, currentStore, tiles, Collections.emptySet(), SCAN_SIZE, builtChunks, new SubProgressReceiver(progressReceiver, (float) done++ / parts.size(), 1.0f / parts.size()));
         }
         return result;
     }
@@ -167,10 +172,11 @@ public final class ExistingMap {
     /**
      * Replace what stands on the ground on some tiles by what is on the server now.
      *
-     * @param size The size in tiles of the square in which the tiles are.
+     * @param incompleteTiles The tiles of which part could not be read, so that what is known about them should be kept.
+     * @param size            The size in tiles of the square in which the tiles are.
      */
     @SuppressWarnings("unchecked") // Guaranteed by the code
-    private void updateObjects(Dimension dimension, Dimension current, JavaChunkStore currentStore, Set<Point> tiles, int size, Set<Point> builtChunks, ProgressReceiver progressReceiver) throws OperationCancelled {
+    private void updateObjects(Dimension dimension, Dimension current, JavaChunkStore currentStore, Set<Point> tiles, Set<Point> incompleteTiles, int size, Set<Point> builtChunks, ProgressReceiver progressReceiver) throws OperationCancelled {
         final Set<Point> area = new HashSet<>();
         for (Point coords: tiles) {
             for (int x = (coords.x << 3) - SCAN_MARGIN; x < (coords.x << 3) + 8 + SCAN_MARGIN; x++) {
@@ -187,7 +193,7 @@ public final class ExistingMap {
             final Map<Point, Set<Point>> parts = tiles.stream().collect(groupingBy(coords -> new Point(Math.floorDiv(coords.x, half), Math.floorDiv(coords.y, half)), toSet()));
             int done = 0;
             for (Set<Point> part: parts.values()) {
-                updateObjects(dimension, current, currentStore, part, half, builtChunks, new SubProgressReceiver(progressReceiver, (float) done++ / parts.size(), 1.0f / parts.size()));
+                updateObjects(dimension, current, currentStore, part, incompleteTiles, half, builtChunks, new SubProgressReceiver(progressReceiver, (float) done++ / parts.size(), 1.0f / parts.size()));
             }
             return;
         }
@@ -230,27 +236,29 @@ public final class ExistingMap {
             }
         }
 
+        final Set<Point> completeTiles = new HashSet<>(tiles);
+        completeTiles.removeAll(incompleteTiles);
         if (hasCaves()) {
-            updateCaves(tiles, scan, materialIds);
+            updateCaves(completeTiles, scan, materialIds);
         }
 
         final Map<Point, byte[]> objects = (Map<Point, byte[]>) data.get("objects");
         final Set<Point> missingObjects = (Set<Point>) data.get("missingObjects");
         if (! scan.complete) {
             // Better nothing than something that is no longer right
-            objects.keySet().removeAll(tiles);
-            missingObjects.addAll(tiles);
+            objects.keySet().removeAll(completeTiles);
+            missingObjects.addAll(completeTiles);
             return;
         }
         final Map<Point, Optional<Landscape>> cache = new ConcurrentHashMap<>();
-        final Map<Point, byte[]> newObjects = tiles.parallelStream().map(coords -> new AbstractMap.SimpleEntry<>(coords, createObjects(coords, scan, materialIds, (x, z) -> {
+        final Map<Point, byte[]> newObjects = completeTiles.parallelStream().map(coords -> new AbstractMap.SimpleEntry<>(coords, createObjects(coords, scan, materialIds, (x, z) -> {
             final Landscape landscape = cache.computeIfAbsent(new Point(x >> TILE_SIZE_BITS, z >> TILE_SIZE_BITS), key -> Optional.ofNullable(getLandscape(key.x, key.y))).orElse(null);
             final int index = (x & TILE_SIZE_MASK) | ((z & TILE_SIZE_MASK) << TILE_SIZE_BITS);
             return ((landscape != null) && landscape.isPresent(index)) ? landscape.heights[index] : current.getIntHeightAt(x, z);
         }))).filter(entry -> entry.getValue() != null).collect(toConcurrentMap(Map.Entry::getKey, Map.Entry::getValue));
-        objects.keySet().removeAll(tiles);
+        objects.keySet().removeAll(completeTiles);
         objects.putAll(newObjects);
-        missingObjects.removeAll(tiles);
+        missingObjects.removeAll(completeTiles);
     }
 
     @SuppressWarnings("unchecked") // Guaranteed by the code
@@ -273,6 +281,60 @@ public final class ExistingMap {
                 missingCaves.add(entry.getKey());
             }
         }
+    }
+
+    /**
+     * Compare part of this map with what is on the server now.
+     *
+     * @param world        The world to which this belongs.
+     * @param current      The landscape that is on the server now.
+     * @param currentStore The map that is on the server now.
+     * @param tiles        The tiles to compare. They may only be missing from the world if they were not on the server
+     *                     before.
+     */
+    @SuppressWarnings("unchecked") // Guaranteed by the code
+    LiveChanges compare(World2 world, Dimension current, JavaChunkStore currentStore, Set<Point> tiles, ProgressReceiver progressReceiver) throws OperationCancelled {
+        final HashMap<String, Object> newData = new HashMap<>(data);
+        for (String key: new String[] {"landscape", "objects", "caves"}) {
+            if (data.containsKey(key)) {
+                newData.put(key, new HashMap<>((Map<Point, byte[]>) data.get(key)));
+            }
+        }
+        newData.put("palette", new ArrayList<>((List<String>) data.get("palette")));
+        newData.put("missingObjects", new HashSet<>(getMissingObjects()));
+        newData.put("missingCaves", new HashSet<>(getMissingCaves()));
+        final ExistingMap result = new ExistingMap(newData);
+        final Set<Point> presentTiles = tiles.stream().filter(coords -> current.isTilePresent(coords.x, coords.y)).collect(toSet());
+        final Map<Point, byte[]> landscapes = (Map<Point, byte[]>) newData.get("landscape");
+        final Map<Point, TileChanges> tileChanges = new HashMap<>();
+        final Set<Point> incompleteTiles = new HashSet<>();
+        for (Point coords: presentTiles) {
+            final Tile tile = current.getTile(coords);
+            final TileChanges changes = new TileChanges(tile, getLandscape(coords.x, coords.y));
+            tileChanges.put(coords, changes);
+            final Landscape landscape = result.getLandscapeOrEmpty(coords);
+            for (int i = 0; i < 64; i++) {
+                if (! tile.getBitLayerValue(NotPresent.INSTANCE, (i & 7) << 4, (i >> 3) << 4)) {
+                    landscape.read(tile, i, new BitSet());
+                } else if (landscape.present[i]) {
+                    // The server does not send chunks at the edge of the map that it has not finished generating
+                    incompleteTiles.add(coords);
+                }
+            }
+            landscapes.put(coords, landscape.toBytes());
+        }
+        final Set<Point> builtChunks = new HashSet<>();
+        if (! presentTiles.isEmpty()) {
+            result.updateObjects(world.getDimension(Dimension.Anchor.NORMAL_DETAIL), current, currentStore, presentTiles, incompleteTiles, SCAN_SIZE, builtChunks, progressReceiver);
+        }
+        for (Point coords: builtChunks) {
+            final TileChanges changes = tileChanges.get(new Point(coords.x >> 3, coords.y >> 3));
+            final int chunk = (coords.x & 7) | ((coords.y & 7) << 3);
+            if ((changes.previous == null) || (! changes.previous.built[chunk])) {
+                changes.newlyBuilt.set(chunk);
+            }
+        }
+        return new LiveChanges(result, tileChanges.values());
     }
 
     /**
@@ -679,21 +741,23 @@ public final class ExistingMap {
     }
 
     private Material parseMaterial(String string) {
-        return materials.computeIfAbsent(string, key -> {
-            final int p = key.indexOf('[');
-            if (p == -1) {
-                return Material.get(key, (Map<String, String>) null);
-            }
-            final Map<String, String> properties = new HashMap<>();
-            for (String property: key.substring(p + 1, key.length() - 1).split(",")) {
-                final int equals = property.indexOf('=');
-                properties.put(property.substring(0, equals), property.substring(equals + 1));
-            }
-            return Material.get(key.substring(0, p), properties);
-        });
+        return materials.computeIfAbsent(string, ExistingMap::toMaterial);
     }
 
-    private static byte[] compress(Writer writer) {
+    static Material toMaterial(String string) {
+        final int p = string.indexOf('[');
+        if (p == -1) {
+            return Material.get(string, (Map<String, String>) null);
+        }
+        final Map<String, String> properties = new HashMap<>();
+        for (String property: string.substring(p + 1, string.length() - 1).split(",")) {
+            final int equals = property.indexOf('=');
+            properties.put(property.substring(0, equals), property.substring(equals + 1));
+        }
+        return Material.get(string.substring(0, p), properties);
+    }
+
+    static byte[] compress(Writer writer) {
         final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         final Deflater deflater = new Deflater();
         try (DataOutputStream out = new DataOutputStream(new BufferedOutputStream(new DeflaterOutputStream(bytes, deflater, 8192), 8192))) {
@@ -706,7 +770,7 @@ public final class ExistingMap {
         return bytes.toByteArray();
     }
 
-    private static DataInputStream decompress(byte[] bytes) {
+    static DataInputStream decompress(byte[] bytes) {
         return new DataInputStream(new BufferedInputStream(new InflaterInputStream(new ByteArrayInputStream(bytes)), 8192));
     }
 
@@ -737,7 +801,7 @@ public final class ExistingMap {
     /** The number of tiles in each direction for which to look what stands on the ground at the same time. */
     private static final int SCAN_SIZE = 16;
     /** How many chunks to look around that, to recognise what is partly outside it. */
-    private static final int SCAN_MARGIN = 3;
+    static final int SCAN_MARGIN = 3;
 
     /**
      * The landscape of one tile.
@@ -832,10 +896,24 @@ public final class ExistingMap {
             return edits;
         }
 
+        /**
+         * Whether anything at all is different in a column. Other than with {@link #getEdits}, that includes what is hidden
+         * because there is a hole.
+         */
+        private boolean isDifferent(Tile tile, int index) {
+            final int x = index & TILE_SIZE_MASK, y = index >> TILE_SIZE_BITS;
+            return (tile.getIntHeight(x, y) != heights[index]) || (tile.getWaterLevel(x, y) != waterLevels[index])
+                    || ((short) (tile.getTerrain(x, y).ordinal() | getFlags(tile, x, y)) != terrains[index]) || (tile.getLayerValue(Biome.INSTANCE, x, y) != biomes[index]);
+        }
+
         private static int getFlags(Tile tile, int x, int y) {
             return (tile.getBitLayerValue(Frost.INSTANCE, x, y) ? FLAG_FROST : 0)
                     | (tile.getBitLayerValue(FloodWithLava.INSTANCE, x, y) ? FLAG_LAVA : 0)
                     | (tile.getBitLayerValue(org.pepsoft.worldpainter.layers.Void.INSTANCE, x, y) ? FLAG_VOID : 0);
+        }
+
+        int getBiome(int index) {
+            return biomes[index];
         }
 
         boolean isPresent(int index) {
@@ -864,6 +942,133 @@ public final class ExistingMap {
         private final short[] waterLevels = new short[TILE_SIZE * TILE_SIZE], terrains = new short[TILE_SIZE * TILE_SIZE], biomes = new short[TILE_SIZE * TILE_SIZE], caves = new short[TILE_SIZE * TILE_SIZE];
 
         private static final int FLAG_FROST = 0x1000, FLAG_LAVA = 0x2000, FLAG_VOID = 0x4000, FLAGS = 0x7000;
+    }
+
+    /**
+     * What has changed on the server, and has not been changed here yet.
+     */
+    static final class LiveChanges {
+        LiveChanges(ExistingMap existingMap, Collection<TileChanges> tiles) {
+            this.existingMap = existingMap;
+            this.tiles = tiles;
+        }
+
+        /**
+         * Change everything that the user has not edited. Has to be invoked on the event dispatch thread, and the existing map
+         * of the world must not have been changed in the meantime.
+         */
+        void apply(World2 world) {
+            final Dimension dimension = world.getDimension(Dimension.Anchor.NORMAL_DETAIL);
+            for (TileChanges changes: tiles) {
+                final Point coords = new Point(changes.current.getX(), changes.current.getY());
+                final Tile tile = dimension.getTile(coords);
+                if (tile != null) {
+                    changes.apply(tile);
+                } else if (changes.previous == null) {
+                    // The map has grown on the server
+                    final Tile newTile = new Tile(coords.x, coords.y, dimension.getMinHeight(), dimension.getMaxHeight());
+                    newTile.setBitLayerValue(NotPresent.INSTANCE);
+                    changes.apply(newTile);
+                    dimension.addTile(newTile);
+                }
+            }
+            existingMap.store(world);
+        }
+
+        final ExistingMap existingMap;
+        final Collection<TileChanges> tiles;
+    }
+
+    /**
+     * What has changed on the server on one tile.
+     */
+    static final class TileChanges {
+        TileChanges(Tile current, Landscape previous) {
+            this.current = current;
+            this.previous = previous;
+            for (int i = 0; i < 64; i++) {
+                if (current.getBitLayerValue(NotPresent.INSTANCE, (i & 7) << 4, (i >> 3) << 4)) {
+                    continue;
+                } else if ((previous == null) || (! previous.present[i])) {
+                    newChunks.set(i);
+                    continue;
+                }
+                for (int column = 0; column < 256; column++) {
+                    final int index = getIndex(i, column);
+                    if (previous.isDifferent(current, index)) {
+                        columns.set(index);
+                    }
+                }
+            }
+        }
+
+        void apply(Tile tile) {
+            final BitSet addedChunks = new BitSet();
+            for (int i = newChunks.nextSetBit(0); i >= 0; i = newChunks.nextSetBit(i + 1)) {
+                if (tile.getBitLayerValue(NotPresent.INSTANCE, (i & 7) << 4, (i >> 3) << 4)) {
+                    addedChunks.set(i);
+                }
+            }
+            if (columns.isEmpty() && addedChunks.isEmpty() && newlyBuilt.isEmpty()) {
+                return;
+            }
+            tile.changeAllVersions(version -> {
+                for (int index = columns.nextSetBit(0); index >= 0; index = columns.nextSetBit(index + 1)) {
+                    change(version, index, false);
+                }
+                for (int i = addedChunks.nextSetBit(0); i >= 0; i = addedChunks.nextSetBit(i + 1)) {
+                    for (int column = 0; column < 256; column++) {
+                        change(version, getIndex(i, column), true);
+                    }
+                    version.setBitLayerValue(NotPresent.INSTANCE, (i & 7) << 4, (i >> 3) << 4, false);
+                }
+                // Protect what has been built, like when the world is pulled
+                for (int i = newlyBuilt.nextSetBit(0); i >= 0; i = newlyBuilt.nextSetBit(i + 1)) {
+                    version.setBitLayerValue(ReadOnly.INSTANCE, (i & 7) << 4, (i >> 3) << 4, true);
+                }
+            });
+        }
+
+        /**
+         * Change a column of a tile, except what the user has edited. This may not be all of the same version of the tile, so
+         * everything is considered separately.
+         */
+        private void change(Tile tile, int index, boolean all) {
+            final int x = index & TILE_SIZE_MASK, y = index >> TILE_SIZE_BITS;
+            // Not if only the fraction is different, because that can't be seen on the server
+            if (all || ((tile.getIntHeight(x, y) == previous.heights[index]) && (current.getIntHeight(x, y) != previous.heights[index]))) {
+                tile.setHeight(x, y, current.getHeight(x, y));
+            }
+            if (all || ((tile.getWaterLevel(x, y) == previous.waterLevels[index]) && (current.getWaterLevel(x, y) != previous.waterLevels[index]))) {
+                tile.setWaterLevel(x, y, current.getWaterLevel(x, y));
+            }
+            final int terrain = all ? -1 : (previous.terrains[index] & ~Landscape.FLAGS);
+            if (all || ((tile.getTerrain(x, y).ordinal() == terrain) && (current.getTerrain(x, y).ordinal() != terrain))) {
+                tile.setTerrain(x, y, current.getTerrain(x, y));
+            }
+            if (all || ((tile.getLayerValue(Biome.INSTANCE, x, y) == previous.biomes[index]) && (current.getLayerValue(Biome.INSTANCE, x, y) != previous.biomes[index]))) {
+                tile.setLayerValue(Biome.INSTANCE, x, y, current.getLayerValue(Biome.INSTANCE, x, y));
+            }
+            final int flags = Landscape.getFlags(tile, x, y), previousFlags = all ? flags : (previous.terrains[index] & Landscape.FLAGS), currentFlags = Landscape.getFlags(current, x, y);
+            final int changes = (previousFlags ^ currentFlags) & ~(previousFlags ^ flags);
+            if ((changes & Landscape.FLAG_FROST) != 0) {
+                tile.setBitLayerValue(Frost.INSTANCE, x, y, (currentFlags & Landscape.FLAG_FROST) != 0);
+            }
+            if ((changes & Landscape.FLAG_LAVA) != 0) {
+                tile.setBitLayerValue(FloodWithLava.INSTANCE, x, y, (currentFlags & Landscape.FLAG_LAVA) != 0);
+            }
+            if ((changes & Landscape.FLAG_VOID) != 0) {
+                tile.setBitLayerValue(org.pepsoft.worldpainter.layers.Void.INSTANCE, x, y, (currentFlags & Landscape.FLAG_VOID) != 0);
+            }
+        }
+
+        final Tile current;
+        /** What was there before, or {@code null} if there was nothing. */
+        final Landscape previous;
+        /** The columns that have changed, in chunks that were there before. */
+        final BitSet columns = new BitSet();
+        /** The chunks that were not there before, and those in which something has been built since. */
+        final BitSet newChunks = new BitSet(), newlyBuilt = new BitSet();
     }
 
     /** The aspects of a column that can be edited. */
@@ -905,7 +1110,7 @@ public final class ExistingMap {
     }
 
     @FunctionalInterface
-    private interface Writer {
+    interface Writer {
         void write(DataOutputStream out) throws IOException;
     }
 }

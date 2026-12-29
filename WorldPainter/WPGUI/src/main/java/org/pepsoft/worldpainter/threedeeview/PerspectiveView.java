@@ -88,10 +88,11 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
                 if (MOVEMENT_KEYS.contains(e.getKeyCode()) && (! e.isControlDown()) && (! e.isAltDown())) {
                     if (pressedKeys.isEmpty()) {
                         lastMove = System.nanoTime();
-                        moveTimer.start();
                     }
                     pressedKeys.add(e.getKeyCode());
                     e.consume();
+                    // The renderer moves the camera for every frame, until the keys are released
+                    requestRender();
                 }
                 fast = e.isShiftDown();
             }
@@ -149,6 +150,7 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
     void loadSettings() {
         final Configuration config = Configuration.getInstance();
         if (config != null) {
+            orbiting = config.isThreeDeeOrbiting();
             renderer.setTextures(config.isThreeDeeTextures());
             renderer.setShadows(config.isThreeDeeShadows());
             quality = config.getThreeDeeQuality();
@@ -161,18 +163,22 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
      * Look at the same thing as another view.
      */
     void copyCamera(PerspectiveView view) {
-        final Camera camera = view.camera;
-        setCamera(camera.x, camera.y, camera.z, camera.yaw, camera.pitch);
+        synchronized (cameraLock) {
+            final Camera camera = view.camera;
+            setCamera(camera.x, camera.y, camera.z, camera.yaw, camera.pitch);
+        }
     }
 
     /**
      * Look at a location, from the current direction, but always from above.
      */
     void moveTo(int x, int y) {
-        final double distance = DEFAULT_DISTANCE;
-        final int z = dimension.getIntHeightAt(x, y, dimension.getMinHeight());
-        final Camera direction = new Camera(0, 0, 0, camera.yaw, Math.min(camera.pitch, Math.toRadians(-25)));
-        setCamera(x + 0.5 - direction.forwardX * distance, y + 0.5 - direction.forwardY * distance, z + 1 - direction.forwardZ * distance, direction.yaw, direction.pitch);
+        synchronized (cameraLock) {
+            final double distance = DEFAULT_DISTANCE;
+            final int z = dimension.getIntHeightAt(x, y, dimension.getMinHeight());
+            final Camera direction = new Camera(0, 0, 0, camera.yaw, Math.min(camera.pitch, Math.toRadians(-25)));
+            setCamera(x + 0.5 - direction.forwardX * distance, y + 0.5 - direction.forwardY * distance, z + 1 - direction.forwardZ * distance, direction.yaw, direction.pitch);
+        }
     }
 
     /**
@@ -187,23 +193,29 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
      * Turn the camera around the location that it is looking at.
      */
     void rotate(double yaw) {
-        orbit(getPivot(getWidth() / 2, getHeight() / 2), yaw, 0.0);
+        synchronized (cameraLock) {
+            orbit(getPivot(getWidth() / 2, getHeight() / 2), yaw, 0.0);
+        }
     }
 
     /**
      * Move towards (or away from) the centre of the view.
      */
     void zoom(double steps) {
-        zoom(getWidth() / 2, getHeight() / 2, steps);
+        synchronized (cameraLock) {
+            zoom(getWidth() / 2, getHeight() / 2, steps);
+        }
     }
 
     /**
      * Restore the default angle and distance, keeping the same location in view.
      */
     void reset() {
-        final Point focusPoint = getFocusPoint();
-        camera = new Camera(camera.x, camera.y, camera.z, DEFAULT_YAW, DEFAULT_PITCH);
-        moveTo(focusPoint.x, focusPoint.y);
+        synchronized (cameraLock) {
+            final Point focusPoint = getFocusPoint();
+            camera = new Camera(camera.x, camera.y, camera.z, DEFAULT_YAW, DEFAULT_PITCH);
+            moveTo(focusPoint.x, focusPoint.y);
+        }
     }
 
     void setLayerVisibility(LayerVisibilityMode layerVisibility) {
@@ -229,7 +241,6 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
     void refresh() {
         findMissingObjects();
         synchronized (lock) {
-            tilesChanged = true;
             settingsVersion++;
             buildingTiles.clear();
             editedTiles.clear();
@@ -237,8 +248,35 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
             nextTiles.clear();
             staleObjects.addAll(loadedObjects.keySet());
             staleObjects.addAll(loadingObjects);
+            tilesChanged = true;
             lock.notifyAll();
         }
+        requestSceneUpdate();
+    }
+
+    /**
+     * Show what has changed on some tiles, which may include what is known about the server.
+     */
+    void refresh(Set<Point> tiles) {
+        findMissingObjects();
+        synchronized (lock) {
+            // What is around it stays valid
+            settingsVersion++;
+            for (Point coords: tiles) {
+                buildingTiles.remove(coords);
+                if (loadedTiles.containsKey(coords) || loadingTiles.contains(coords)) {
+                    editedTiles.remove(coords);
+                    staleTiles.add(coords);
+                }
+                if (loadedObjects.containsKey(coords) || loadingObjects.contains(coords)) {
+                    staleObjects.add(coords);
+                }
+            }
+            nextTiles.clear();
+            tilesChanged = true;
+            lock.notifyAll();
+        }
+        requestSceneUpdate();
     }
 
     /**
@@ -270,6 +308,7 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
         synchronized (lock) {
             final int session = ++currentSession;
             startThread("3D View Renderer", () -> renderFrames(session));
+            startThread("3D View Scene", () -> updateScenes(session));
             for (int i = 0; i < LOADER_THREADS; i++) {
                 startThread("3D View Loader " + (i + 1), () -> loadTiles(session));
             }
@@ -280,7 +319,7 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
 
     @Override
     public void removeNotify() {
-        moveTimer.stop();
+        pressedKeys.clear();
         synchronized (lock) {
             // Makes the threads exit
             currentSession++;
@@ -296,6 +335,8 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
             unmergedTiles.clear();
             lock.notifyAll();
         }
+        requestRender();
+        requestSceneUpdate();
         dimension.getTiles().forEach(tile -> tile.removeListener(this));
         dimension.removeDimensionListener(this);
         super.removeNotify();
@@ -304,13 +345,20 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
     @Override
     protected void paintComponent(Graphics g) {
         final Graphics2D g2 = (Graphics2D) g;
-        final BufferedImage image = frame;
+        final BufferedImage image;
+        synchronized (images) {
+            image = frame;
+            paintedImage = image;
+        }
         if (image != null) {
             g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
             if (upsideDown) {
                 g2.drawImage(image, 0, getHeight(), getWidth(), -getHeight(), null);
             } else {
                 g2.drawImage(image, 0, 0, getWidth(), getHeight(), null);
+            }
+            synchronized (images) {
+                paintedImage = null;
             }
         } else {
             g2.setColor(getBackground());
@@ -394,6 +442,7 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
 
     // Camera
 
+    /** The camera can be moved by the event thread and by the renderer. */
     private void setCamera(double x, double y, double z, double yaw, double pitch) {
         // Stay out of the ground and in the vicinity of the map
         final double margin = tileRadius * TILE_SIZE / 2.0;
@@ -413,9 +462,8 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
             }
         }
         camera = new Camera(x, y, z, yaw, clamp(pitch, -MAX_PITCH, MAX_PITCH));
-        // This also updates the scene
+        // This also updates the scene, and repaints everything when it is done
         requestRender();
-        repaint();
     }
 
     private double getLowestAboveGround(double x, double y) {
@@ -558,22 +606,24 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
         setCamera(camera.x + direction[0] * amount, camera.y + direction[1] * amount, camera.z + direction[2] * amount, camera.yaw, camera.pitch);
     }
 
+    /**
+     * Move the camera according to how much time has passed. Invoked by the renderer for every frame, so that the movement
+     * is as even as the frames are.
+     */
     private void moveByKeys() {
-        final long now = System.nanoTime();
-        final double seconds = Math.min((now - lastMove) / 1e9, 0.1);
-        lastMove = now;
-        if (pressedKeys.isEmpty()) {
-            moveTimer.stop();
-            return;
+        synchronized (cameraLock) {
+            final long now = System.nanoTime();
+            final double seconds = Math.min((now - lastMove) / 1e9, 0.1);
+            lastMove = now;
+            final int forward = getAxis(VK_W, VK_UP) - getAxis(VK_S, VK_DOWN), right = getAxis(VK_D, VK_RIGHT) - getAxis(VK_A, VK_LEFT);
+            final int up = (getAxis(VK_E, VK_SPACE) - getAxis(VK_Q, VK_Q)) * (upsideDown ? -1 : 1);
+            // Move faster when higher up
+            final int ground = dimension.getIntHeightAt((int) Math.floor(camera.x), (int) Math.floor(camera.y), dimension.getMinHeight());
+            final double speed = clamp((camera.z - ground) * 1.2, 20.0, 400.0) * (fast ? 3.0 : 1.0) * seconds;
+            setCamera(camera.x + (Math.sin(camera.yaw) * forward + camera.rightX * right) * speed,
+                    camera.y + (-Math.cos(camera.yaw) * forward + camera.rightY * right) * speed,
+                    camera.z + up * speed * 0.7, camera.yaw, camera.pitch);
         }
-        final int forward = getAxis(VK_W, VK_UP) - getAxis(VK_S, VK_DOWN), right = getAxis(VK_D, VK_RIGHT) - getAxis(VK_A, VK_LEFT);
-        final int up = (getAxis(VK_E, VK_SPACE) - getAxis(VK_Q, VK_Q)) * (upsideDown ? -1 : 1);
-        // Move faster when higher up
-        final int ground = dimension.getIntHeightAt((int) Math.floor(camera.x), (int) Math.floor(camera.y), dimension.getMinHeight());
-        final double speed = clamp((camera.z - ground) * 1.2, 20.0, 400.0) * (fast ? 3.0 : 1.0) * seconds;
-        setCamera(camera.x + (Math.sin(camera.yaw) * forward + camera.rightX * right) * speed,
-                camera.y + (-Math.cos(camera.yaw) * forward + camera.rightY * right) * speed,
-                camera.z + up * speed * 0.7, camera.yaw, camera.pitch);
     }
 
     private int getAxis(int key1, int key2) {
@@ -588,6 +638,12 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
      * @param force Whether to do so even if it was done very recently.
      */
     private void updateScene(boolean force) {
+        synchronized (sceneLock) {
+            doUpdateScene(force);
+        }
+    }
+
+    private void doUpdateScene(boolean force) {
         final Camera camera = this.camera;
         final int size = tileRadius * 2 + 1;
         final int firstX = ((int) Math.floor(camera.x) >> TILE_SIZE_BITS) - tileRadius, firstY = ((int) Math.floor(camera.y) >> TILE_SIZE_BITS) - tileRadius;
@@ -660,6 +716,62 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
             scene = new Scene(firstX, firstY, size, tiles, dimension.getMinHeight(), tileRadius * TILE_SIZE);
             lock.notifyAll();
         }
+    }
+
+    /**
+     * Keep the scene up to date until the session ends. With a large view distance that takes much longer than a frame, so
+     * the renderer doesn't wait for it.
+     */
+    private void updateScenes(int session) {
+        while (true) {
+            synchronized (sceneMonitor) {
+                try {
+                    while ((session == currentSession) && (! sceneUpdateRequested)) {
+                        sceneMonitor.wait();
+                    }
+                } catch (InterruptedException e) {
+                    return;
+                }
+                sceneUpdateRequested = false;
+            }
+            if (session != currentSession) {
+                return;
+            }
+            try {
+                final Scene previousScene = scene;
+                updateScene(false);
+                if (scene != previousScene) {
+                    requestRender();
+                }
+                final boolean busy;
+                synchronized (lock) {
+                    busy = tilesChanged;
+                }
+                if (busy) {
+                    // Collect some more of them first
+                    Thread.sleep(SCENE_UPDATE_INTERVAL / 4_000_000 + 1);
+                    requestSceneUpdate();
+                }
+            } catch (InterruptedException e) {
+                return;
+            } catch (RuntimeException e) {
+                logger.error("Could not update the 3D view", e);
+            }
+        }
+    }
+
+    private void requestSceneUpdate() {
+        synchronized (sceneMonitor) {
+            sceneUpdateRequested = true;
+            sceneMonitor.notifyAll();
+        }
+    }
+
+    /** Whether the camera is on the tile in the middle of the scene. */
+    private boolean isSceneCentred() {
+        final Scene scene = this.scene;
+        final Camera camera = this.camera;
+        return (scene.size == tileRadius * 2 + 1) && (scene.tileX == ((int) Math.floor(camera.x) >> TILE_SIZE_BITS) - tileRadius) && (scene.tileY == ((int) Math.floor(camera.y) >> TILE_SIZE_BITS) - tileRadius);
     }
 
     /**
@@ -832,7 +944,7 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
                 // This tile may have been marked again in the meantime
                 lock.notifyAll();
             }
-            requestRender();
+            requestSceneUpdate();
         }
     }
 
@@ -1012,10 +1124,39 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
 
     // Rendering
 
+    /** This has its own lock, because the event thread should never have to wait until the scene has been updated. */
     private void requestRender() {
-        synchronized (lock) {
+        synchronized (frameLock) {
             frameVersion++;
-            lock.notifyAll();
+            frameLock.notifyAll();
+        }
+    }
+
+    /** Get the shortest time between two frames in nanoseconds. More of them than the screen can show would be a waste. */
+    private long getFrameInterval() {
+        final GraphicsConfiguration graphicsConfiguration = getGraphicsConfiguration();
+        final int rate = (graphicsConfiguration != null) ? graphicsConfiguration.getDevice().getDisplayMode().getRefreshRate() : DisplayMode.REFRESH_RATE_UNKNOWN;
+        return 1_000_000_000L / ((rate >= 30) ? Math.min(rate, 144) : 60);
+    }
+
+    /**
+     * Get an image that is not on the screen, or on its way there. Creating a new one for every frame would keep the garbage
+     * collector busy.
+     */
+    private BufferedImage getFreeImage(int width, int height) {
+        synchronized (images) {
+            for (Iterator<BufferedImage> i = images.iterator(); i.hasNext(); ) {
+                final BufferedImage image = i.next();
+                if ((image == frame) || (image == paintedImage)) {
+                    continue;
+                } else if ((image.getWidth() == width) && (image.getHeight() == height)) {
+                    return image;
+                }
+                i.remove();
+            }
+            final BufferedImage image = new BufferedImage(width, height, BufferedImage.TYPE_INT_RGB);
+            images.add(image);
+            return image;
         }
     }
 
@@ -1024,21 +1165,32 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
      * computer; afterwards the frame is rendered again at full resolution with anti-aliasing.
      */
     private void renderFrames(int session) {
-        long renderedVersion = -1;
+        long renderedVersion = -1, lastFrame = 0;
         boolean refined = false;
-        double scale = 2.0;
+        double scale = 2.0, wantedScale = scale;
         final GpuRenderer gpuRenderer = new GpuRenderer(palette, waterColour, skyColour, horizonColour);
         try {
             while (true) {
                 final long version;
                 final boolean refine;
-                synchronized (lock) {
+                try {
+                    final long delay = (lastFrame + getFrameInterval() - System.nanoTime()) / 1_000_000;
+                    if (delay > 0) {
+                        Thread.sleep(delay);
+                    }
+                } catch (InterruptedException e) {
+                    return;
+                }
+                if (! pressedKeys.isEmpty()) {
+                    moveByKeys();
+                }
+                synchronized (frameLock) {
                     try {
                         if ((frameVersion == renderedVersion) && (! refined)) {
-                            lock.wait(REFINE_DELAY);
+                            frameLock.wait(REFINE_DELAY);
                         }
                         while ((session == currentSession) && (frameVersion == renderedVersion) && refined) {
-                            lock.wait();
+                            frameLock.wait();
                         }
                     } catch (InterruptedException e) {
                         return;
@@ -1056,21 +1208,32 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
                     continue;
                 }
                 try {
-                    // Make sure that nothing is missing from the last frame
-                    updateScene(refine);
+                    if (refine) {
+                        // Make sure that nothing is missing from the last frame
+                        updateScene(true);
+                    } else if (! isSceneCentred()) {
+                        requestSceneUpdate();
+                    }
+                    lastFrame = System.nanoTime();
                     final double divisor = refine ? 1.0 : scale;
                     final int imageWidth = Math.max((int) (width / divisor), 1), imageHeight = Math.max((int) (height / divisor), 1);
-                    final BufferedImage image = new BufferedImage(imageWidth, imageHeight, BufferedImage.TYPE_INT_RGB);
+                    final BufferedImage image = getFreeImage(imageWidth, imageHeight);
                     final long start = System.nanoTime();
                     final boolean completed = render(gpuRenderer, ((DataBufferInt) image.getRaster().getDataBuffer()).getData(), imageWidth, imageHeight,
                             refine, () -> (refine && (frameVersion != version)) || (session != currentSession));
                     if (completed) {
-                        frame = image;
+                        synchronized (images) {
+                            frame = image;
+                        }
                         repaint();
                         if (! refine) {
-                            // The rendering time is proportional to the number of pixels
+                            // The rendering time is proportional to the number of pixels. One slow frame should not make the
+                            // next ones less sharp, and neither should the resolution change all the time
                             final double duration = (System.nanoTime() - start) / 1e6;
-                            scale = clamp(scale * Math.sqrt(clamp(duration / TARGET_FRAME_TIMES[quality], 0.5, 2.0)), 1.0, 5.0);
+                            wantedScale = clamp(wantedScale * 0.7 + 0.3 * scale * Math.sqrt(clamp(duration / TARGET_FRAME_TIMES[quality], 0.25, 4.0)), 1.0, 5.0);
+                            if ((Math.abs(wantedScale - scale) > scale * 0.12) || ((wantedScale < 1.05) && (scale > 1.0))) {
+                                scale = (wantedScale < 1.05) ? 1.0 : wantedScale;
+                            }
                         }
                     }
                     refined = refine && completed;
@@ -1143,7 +1306,7 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
             });
             tilesChanged = true;
         }
-        requestRender();
+        requestSceneUpdate();
     }
 
     @Override public void overlayAdded(Dimension dimension, int index, Overlay overlay) {}
@@ -1211,10 +1374,21 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
     private final Set<Point> buildingTiles = ConcurrentHashMap.newKeySet();
     private volatile boolean objectsLeftOut, objectsMissing;
     private final long maxObjectMemory;
-    private final Set<Integer> pressedKeys = new HashSet<>();
-    private final Timer moveTimer = new Timer(15, e -> moveByKeys());
-    private long lastMove;
-    private boolean fast;
+    private final Set<Integer> pressedKeys = ConcurrentHashMap.newKeySet();
+    private volatile long lastMove;
+    private volatile boolean fast, orbiting;
+    /** Held while the camera is moved relative to where it is. */
+    private final Object cameraLock = new Object();
+    /** Held while the scene is updated. */
+    private final Object sceneLock = new Object();
+    /** Guards {@link #sceneUpdateRequested}. */
+    private final Object sceneMonitor = new Object();
+    private boolean sceneUpdateRequested;
+    /** Guards {@link #frameVersion}. */
+    private final Object frameLock = new Object();
+    /** The images in which frames are rendered. Also guards which one is being painted. */
+    private final List<BufferedImage> images = new ArrayList<>();
+    private BufferedImage paintedImage;
 
     /** Guards the fields below, and is notified when any of them change. */
     private final Object lock = new Object();
@@ -1252,7 +1426,7 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
     private static final long SCENE_UPDATE_INTERVAL = 100_000_000;
     private static final int REFINE_DELAY = 150;
     /** The number of milliseconds per frame to aim for while moving, and the anti-aliasing afterwards, per quality. */
-    private static final int[] TARGET_FRAME_TIMES = {16, 25, 45}, REFINE_SAMPLES = {1, 2, 3};
+    private static final int[] TARGET_FRAME_TIMES = {12, 16, 25}, REFINE_SAMPLES = {1, 2, 3};
     /** How long to wait for a pause while painting, and how often to show the terrain in the meantime, in milliseconds. */
     private static final int EDIT_PAUSE = 250, EDIT_UPDATE_INTERVAL = 1000;
     private static final int LOADER_THREADS = Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors() / 2));
@@ -1276,6 +1450,7 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
             previousX = e.getX();
             previousY = e.getY();
             pivot = SwingUtilities.isLeftMouseButton(e) ? getPivot(getWidth() / 2, getHeight() / 2) : getPivot(e.getX(), flip(e.getY()));
+            orbit = orbiting;
         }
 
         @Override
@@ -1286,8 +1461,17 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
             if (pivot == null) {
                 return;
             }
-            if (SwingUtilities.isLeftMouseButton(e)) {
+            synchronized (cameraLock) {
+                drag(SwingUtilities.isLeftMouseButton(e), dx, dy);
+            }
+        }
+
+        private void drag(boolean rotate, int dx, int dy) {
+            if (rotate && orbit) {
                 orbit(pivot, dx * ROTATE_SPEED, -dy * ROTATE_SPEED);
+            } else if (rotate) {
+                // Look around, like in the game
+                setCamera(camera.x, camera.y, camera.z, camera.yaw + dx * LOOK_SPEED, camera.pitch - dy * LOOK_SPEED);
             } else {
                 // Move horizontally, such that the terrain follows the mouse
                 final double blocksPerPixel = pivot[3] * 2.0 * Math.tan(PerspectiveRenderer.FIELD_OF_VIEW / 2) / Math.max(getHeight(), 1);
@@ -1300,7 +1484,9 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
 
         @Override
         public void mouseWheelMoved(MouseWheelEvent e) {
-            zoom(e.getX(), flip(e.getY()), -e.getPreciseWheelRotation());
+            synchronized (cameraLock) {
+                zoom(e.getX(), flip(e.getY()), -e.getPreciseWheelRotation());
+            }
         }
 
         private int flip(int y) {
@@ -1309,7 +1495,9 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
 
         private int previousX, previousY;
         private double[] pivot;
+        private boolean orbit;
 
-        private static final double ROTATE_SPEED = 0.006;
+        /** In radians per pixel. */
+        private static final double ROTATE_SPEED = 0.006, LOOK_SPEED = 0.003;
     }
 }

@@ -224,6 +224,14 @@ public class ThreeDeeFrame extends JFrame implements WindowListener {
             perspectiveView.loadSettings();
         });
         menu.add(graphicsCardItem);
+        final JCheckBoxMenuItem orbitItem = new JCheckBoxMenuItem("Left mouse button orbits", config.isThreeDeeOrbiting());
+        orbitItem.setToolTipText("On: dragging turns the camera around the point in the middle of the view. Off: dragging turns the camera itself, to look around");
+        orbitItem.addActionListener(e -> {
+            config.setThreeDeeOrbiting(orbitItem.isSelected());
+            perspectiveView.loadSettings();
+            updateHelp();
+        });
+        menu.add(orbitItem);
         if ((dimension != null) && (ExistingMap.get(dimension.getWorld()) != null)) {
             menu.addSeparator();
             addExistingMapItem(menu, "Trees and plants on the server", "Show the trees and plants that were on the server when this world was pulled", config.isThreeDeeExistingPlants(), config::setThreeDeeExistingPlants);
@@ -231,7 +239,7 @@ public class ThreeDeeFrame extends JFrame implements WindowListener {
             addExistingMapItem(menu, "Caves and overhangs on the server", ExistingMap.get(dimension.getWorld()).hasCaves()
                     ? "Show the caves and overhangs that were on the server when this world was pulled. You can fly into them"
                     : "This world was pulled by an older version of WorldPainter, without the caves. Pull it again to see them", config.isThreeDeeExistingCaveShapes(), config::setThreeDeeExistingCaveShapes);
-            addExistingMapItem(menu, "Mark caves near the surface", "Colour the ground above caves that are near the surface on the server", config.isThreeDeeExistingCaves(), config::setThreeDeeExistingCaves);
+            addExistingMapItem(menu, "Orange markers above caves", "Colour the ground orange where there is a cave or another open space close below it on the server", config.isThreeDeeExistingCaves(), config::setThreeDeeExistingCaves);
         }
         menu.addSeparator();
         final JMenu distanceMenu = new JMenu("View distance");
@@ -303,7 +311,7 @@ public class ThreeDeeFrame extends JFrame implements WindowListener {
         }
         glassPane.setVisible(isometric);
         optionsButton.setEnabled(! isometric);
-        helpLabel.setText(isometric ? "Drag - Move   |   Wheel - Zoom" : "LMB - Rotate   |   RMB - Move   |   Wheel - Zoom   |   WASD - Fly   |   Q/E - Down/Up   |   Shift - Faster");
+        updateHelp();
         ZOOM_IN_ACTION.setEnabled((! isometric) || (zoom < MAX_ZOOM));
         ZOOM_OUT_ACTION.setEnabled((! isometric) || (zoom > MIN_ZOOM));
         RESET_ZOOM_ACTION.setEnabled((! isometric) || (zoom != 1));
@@ -312,6 +320,10 @@ public class ThreeDeeFrame extends JFrame implements WindowListener {
         if (perspectiveView != null) {
             perspectiveView.requestFocusInWindow();
         }
+    }
+
+    private void updateHelp() {
+        helpLabel.setText(isometric ? "Drag - Move   |   Wheel - Zoom" : ((Configuration.getInstance().isThreeDeeOrbiting() ? "LMB - Orbit" : "LMB - Look") + "   |   RMB - Move   |   Wheel - Zoom   |   WASD - Fly   |   Q/E - Down/Up   |   Shift - Faster"));
     }
 
     private void setIsometric(boolean isometric) {
@@ -364,6 +376,18 @@ public class ThreeDeeFrame extends JFrame implements WindowListener {
         }
         if (perspectiveView != null) {
             perspectiveView.refresh();
+        }
+    }
+
+    /**
+     * Show what has changed on some tiles.
+     */
+    public void refresh(Set<Point> tiles) {
+        if (threeDeeView != null) {
+            threeDeeView.refresh(false);
+        }
+        if (perspectiveView != null) {
+            perspectiveView.refresh(tiles);
         }
     }
 

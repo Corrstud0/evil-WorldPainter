@@ -862,7 +862,18 @@ public final class MC118AnvilChunk extends MCNamedBlocksChunk implements Section
                         final LongArrayTag biomeDataTag = (LongArrayTag) biomesTag.getTag(TAG_DATA_);
                         if (biomeDataTag != null) {
                             final long[] biomeData = biomeDataTag.getValue();
-                            biomes = new PackedArrayCube<>(4, biomeData, palette, 1, false, String.class);
+                            final int wordSize = Math.max(32 - Integer.numberOfLeadingZeros(palette.length - 1), 1), valuesPerLong = 64 / wordSize;
+                            if (biomeData.length > (64 + valuesPerLong - 1) / valuesPerLong) {
+                                // Later versions of Minecraft than 26.1 store the biome of every block. We accept a reduction
+                                // in resolution here
+                                final PackedArrayCube<String> blockBiomes = new PackedArrayCube<>(16, biomeData, palette, 1, false, String.class);
+                                biomes = new PackedArrayCube<>(4, 1, false, String.class);
+                                for (int i = 0; i < 64; i++) {
+                                    biomes.setValue(i & 3, (i >> 2) & 3, i >> 4, blockBiomes.getValue((i & 3) << 2, ((i >> 2) & 3) << 2, (i >> 4) << 2));
+                                }
+                            } else {
+                                biomes = new PackedArrayCube<>(4, biomeData, palette, 1, false, String.class);
+                            }
                         } else if (palette.length == 1) {
                             // Entire section filled with one biome
                             singleBiome = palette[0];

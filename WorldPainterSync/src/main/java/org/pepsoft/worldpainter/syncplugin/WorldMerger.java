@@ -413,7 +413,7 @@ final class WorldMerger {
                 for (int cell = 0; cell < 16; cell++) {
                     if (changes.biomes[cell] >= 0) {
                         for (int y = minHeight; y < maxHeight; y += 4) {
-                            world.setBiome((changes.x << 4) | ((cell & 3) << 2), y, (changes.z << 4) | ((cell >> 2) << 2), biomes[changes.biomes[cell]]);
+                            setBiome((changes.x << 4) | ((cell & 3) << 2), y, (changes.z << 4) | ((cell >> 2) << 2), biomes[changes.biomes[cell]]);
                         }
                     }
                 }
@@ -421,6 +421,27 @@ final class WorldMerger {
             }
             if (changes.shifts != null) {
                 moveEntities(chunk, changes);
+            }
+        }
+
+        /**
+         * Set the biome of 4x4x4 blocks. In Minecraft 26.1 that is the smallest unit, but later versions have a biome for every
+         * block.
+         */
+        private void setBiome(int x, int y, int z, Biome biome) {
+            if (biomePerBlock == null) {
+                final Biome previous = world.getBiome(x + 1, y, z);
+                if ((! previous.equals(biome)) && (! world.getBiome(x, y, z).equals(biome))) {
+                    world.setBiome(x, y, z, biome);
+                    biomePerBlock = world.getBiome(x + 1, y, z).equals(previous);
+                }
+            }
+            if ((biomePerBlock != null) && (! biomePerBlock)) {
+                world.setBiome(x, y, z, biome);
+                return;
+            }
+            for (int i = 0; i < 64; i++) {
+                world.setBiome(x + (i & 3), y + (i >> 4), z + ((i >> 2) & 3), biome);
             }
         }
 
@@ -468,6 +489,8 @@ final class WorldMerger {
         private String[] blockNames, biomeNames;
         private BlockData[] blocks;
         private Biome[] biomes;
+        /** Whether every block has its own biome on this server, or {@code null} if that is not known yet. */
+        private Boolean biomePerBlock;
         private World world;
         private DataInputStream in;
         private BukkitTask task;

@@ -109,7 +109,7 @@
         <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
 
         <!-- The version of this modified WorldPainter. The updater compares this with the latest release on GitHub -->
-        <evil.release>1.0.2</evil.release>
+        <evil.release>1.1.0</evil.release>
 
         <!-- Core dependencies -->
         <pepsoft.utils.version>2.2.0</pepsoft.utils.version>

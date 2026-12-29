@@ -46,6 +46,7 @@ final class SyncServer {
         this.plugin = plugin;
         this.swapper = swapper;
         merger = new WorldMerger(plugin, swapper);
+        chunkReader = new ChunkReader(plugin);
         this.key = new SecretKeySpec(key.getBytes(StandardCharsets.UTF_8), "HmacSHA256");
         maxUploadSize = plugin.getConfig().getLong("max-upload-mb") * 1024 * 1024;
         if (System.getProperty("sun.net.httpserver.maxReqTime") == null) {
@@ -69,6 +70,7 @@ final class SyncServer {
         server.createContext("/wpsync/cancel", exchange -> handle(exchange, "POST", true, this::cancel));
         server.createContext("/wpsync/world", exchange -> handle(exchange, "POST", true, this::receiveWorld));
         server.createContext("/wpsync/merge", exchange -> handle(exchange, "POST", true, this::receiveChanges));
+        server.createContext(CHUNKS_PATH, exchange -> handle(exchange, "GET", true, this::sendChunks));
         server.createContext(DOWNLOAD_PATH, exchange -> handle(exchange, "GET", true, this::sendWorld));
         server.start();
     }
@@ -181,13 +183,13 @@ final class SyncServer {
     }
 
     /**
-     * Report how much has changed since WorldPainter got its copy of a world.
+     * Report how much has changed since WorldPainter got its copy of a world, and if it asks for that, where.
      */
     private void changes(HttpExchange exchange, Properties response) throws SyncException {
         final Map<String, String> query = getQuery(exchange);
         final String area = query.get("area");
         try {
-            plugin.getTracker().describe(getName(exchange, CHANGES_PATH), Long.parseLong(query.getOrDefault("since", "")), query.getOrDefault("client", ""), (area != null) ? Area.parse(area) : null, response);
+            plugin.getTracker().describe(getName(exchange, CHANGES_PATH), Long.parseLong(query.getOrDefault("since", "")), query.getOrDefault("client", ""), (area != null) ? Area.parse(area) : null, query.containsKey("list"), response);
         } catch (NumberFormatException e) {
             throw new SyncException("Invalid time");
         }
@@ -275,15 +277,11 @@ final class SyncServer {
             exchange.getResponseHeaders().set("Content-Type", "application/zip");
             exchange.getResponseHeaders().set("X-Sync-Size", Long.toString(total));
             exchange.sendResponseHeaders(200, 0);
-            final Mac mac = Mac.getInstance("HmacSHA256");
-            mac.init(key);
-            mac.update(("world\n" + exchange.getRequestHeaders().getFirst("X-Sync-Challenge") + "\n").getBytes(StandardCharsets.UTF_8));
+            final Mac mac = startSignature(exchange);
             try (ZipOutputStream out = new ZipOutputStream(exchange.getResponseBody())) {
                 // Most of the data is already compressed
                 out.setLevel(Deflater.BEST_SPEED);
-                final ByteArrayOutputStream infoBytes = new ByteArrayOutputStream();
-                info.store(infoBytes, null);
-                sendEntry(out, "sync.properties", new ByteArrayInputStream(infoBytes.toByteArray()), mac);
+                sendProperties(out, info, mac);
                 for (Path file: files) {
                     if (! copyUnchanged(file, copy)) {
                         continue;
@@ -299,9 +297,7 @@ final class SyncServer {
                         sendEntry(out, "region/" + file.getFileName(), in, mac);
                     }
                 }
-                out.putNextEntry(new ZipEntry("signature"));
-                out.write(HexFormat.of().formatHex(mac.doFinal()).getBytes(StandardCharsets.US_ASCII));
-                out.closeEntry();
+                sendSignature(out, mac);
             }
         } catch (GeneralSecurityException | ExecutionException | TimeoutException e) {
             throw new IOException("Error while sending " + name, e);
@@ -312,6 +308,80 @@ final class SyncServer {
             Files.deleteIfExists(copy);
             Files.deleteIfExists(selection);
         }
+    }
+
+    /**
+     * Send some chunks, as they are at this moment, followed by a signature of all of them. This is much less work for the
+     * server than {@link #sendWorld}, for which it has to save the world first.
+     */
+    private void sendChunks(HttpExchange exchange, Properties response) throws IOException, SyncException {
+        final String name = getName(exchange, CHUNKS_PATH);
+        final List<int[]> chunks = new ArrayList<>();
+        try {
+            for (String coords: getQuery(exchange).getOrDefault("list", "").split("_")) {
+                final int p = coords.indexOf('.');
+                final int x = Integer.parseInt(coords.substring(0, p)), z = Integer.parseInt(coords.substring(p + 1));
+                if (Math.max(Math.abs((long) x), Math.abs((long) z)) > 1875000) {
+                    throw new SyncException("Invalid chunk");
+                }
+                chunks.add(new int[] {x, z});
+            }
+        } catch (IndexOutOfBoundsException | NumberFormatException e) {
+            throw new SyncException("Invalid chunk");
+        }
+        if (chunks.size() > MAX_CHUNKS) {
+            throw new SyncException("Too many chunks");
+        }
+        final World world = Bukkit.getWorld(name);
+        if (world == null) {
+            throw new SyncException("There is no world named " + name + " loaded on the server.");
+        }
+        swapper.beginReading();
+        try {
+            final Location spawn = world.getSpawnLocation();
+            final Properties info = new Properties();
+            info.setProperty("minHeight", Integer.toString(world.getMinHeight()));
+            info.setProperty("maxHeight", Integer.toString(world.getMaxHeight()));
+            info.setProperty("spawnX", Integer.toString(spawn.getBlockX()));
+            info.setProperty("spawnZ", Integer.toString(spawn.getBlockZ()));
+            exchange.getResponseHeaders().set("Content-Type", "application/zip");
+            exchange.sendResponseHeaders(200, 0);
+            final Mac mac = startSignature(exchange);
+            try (ZipOutputStream out = new ZipOutputStream(exchange.getResponseBody())) {
+                out.setLevel(Deflater.BEST_SPEED);
+                sendProperties(out, info, mac);
+                chunkReader.read(world, chunks, (x, z, contents) -> sendEntry(out, "chunk/" + x + "." + z, new ByteArrayInputStream(contents), mac));
+                sendSignature(out, mac);
+            }
+        } catch (GeneralSecurityException | TimeoutException e) {
+            throw new IOException("Error while sending part of " + name, e);
+        } catch (InterruptedException e) {
+            throw new InterruptedIOException("The plugin is being disabled");
+        } finally {
+            swapper.endReading();
+        }
+    }
+
+    /**
+     * Start the signature of a file that is sent, which is only valid for the current request.
+     */
+    private Mac startSignature(HttpExchange exchange) throws GeneralSecurityException {
+        final Mac mac = Mac.getInstance("HmacSHA256");
+        mac.init(key);
+        mac.update(("world\n" + exchange.getRequestHeaders().getFirst("X-Sync-Challenge") + "\n").getBytes(StandardCharsets.UTF_8));
+        return mac;
+    }
+
+    private static void sendProperties(ZipOutputStream out, Properties info, Mac mac) throws IOException {
+        final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        info.store(bytes, null);
+        sendEntry(out, "sync.properties", new ByteArrayInputStream(bytes.toByteArray()), mac);
+    }
+
+    private static void sendSignature(ZipOutputStream out, Mac mac) throws IOException {
+        out.putNextEntry(new ZipEntry("signature"));
+        out.write(HexFormat.of().formatHex(mac.doFinal()).getBytes(StandardCharsets.US_ASCII));
+        out.closeEntry();
     }
 
     private static boolean isInArea(Path file, Area area) {
@@ -453,6 +523,7 @@ final class SyncServer {
     private final SyncPlugin plugin;
     private final WorldSwapper swapper;
     private final WorldMerger merger;
+    private final ChunkReader chunkReader;
     private final SecretKeySpec key;
     private final long maxUploadSize;
     private final HttpServer server;
@@ -461,8 +532,8 @@ final class SyncServer {
     private final Map<String, Long> challenges = new ConcurrentHashMap<>();
     private final SecureRandom random = new SecureRandom();
 
-    private static final String WORLD_PATH = "/wpsync/world/", MERGE_PATH = "/wpsync/merge/", DOWNLOAD_PATH = "/wpsync/download/", CHANGES_PATH = "/wpsync/changes/";
-    private static final int MAX_CHALLENGES = 1000;
+    private static final String WORLD_PATH = "/wpsync/world/", MERGE_PATH = "/wpsync/merge/", DOWNLOAD_PATH = "/wpsync/download/", CHANGES_PATH = "/wpsync/changes/", CHUNKS_PATH = "/wpsync/chunks/";
+    private static final int MAX_CHALLENGES = 1000, MAX_CHUNKS = 512;
 
     @FunctionalInterface
     private interface Starter {

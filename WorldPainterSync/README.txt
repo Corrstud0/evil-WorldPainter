@@ -39,6 +39,16 @@ slower but easier on the server, lower max-ms-per-tick in config.yml.
 Out of date: while a world that was synced or pulled is open, WorldPainter asks the server every minute whether much has
 been changed there since. If so, it says so at the bottom of the window.
 
+Live updates: tick File > Live updates from server to have WorldPainter show what changes on the server, within about 15
+seconds, while a world that was pulled is open. Only the parts that have changed are sent, a few at a time, and the server
+does not have to save the world for it. What you have edited in WorldPainter stays as it is. Nothing is sent to the server;
+use File > Sync to server for that. Good to know:
+- Chunks in which something is built are locked, like when the world is pulled.
+- What players do by hand is always noticed. What other plugins, mods and commands do is noticed if it changes the surface,
+  the leaves or the ground under water, but not if it is only in a cave or below a roof.
+- Only chunks that are loaded are watched, so something that is changed in another way is noticed when a player gets there.
+- It does not work if the world was replaced from WorldPainter since it was pulled. Pull it again first.
+
 Backups: the last three replaced maps, merges and replaced areas are kept in plugins/WorldPainterSync/backups. Stop the
 server before you put one back. The folder of the world is world/dimensions/minecraft/<name of the world>.
 - To undo replacing a world, replace its region, entities and poi folders with the ones from the backup.

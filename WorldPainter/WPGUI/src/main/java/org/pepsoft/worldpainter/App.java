@@ -3039,11 +3039,33 @@ public final class App extends JFrame implements BrushControl,
             }
         });
         statusBar.add(serverLabel);
-        syncMonitor = new SyncMonitor(() -> world, message -> {
-            serverChanges = message;
-            serverLabel.setToolTipText((message != null) ? ("<html>" + message.replace("\n", "<br>") + "<br>Click for more information.</html>") : null);
-            serverLabel.setVisible(message != null);
+        final JLabel liveLabel = new JLabel();
+        liveLabel.setBorder(createStatusBarBorder());
+        liveLabel.setVisible(false);
+        statusBar.add(liveLabel);
+        syncMonitor = new SyncMonitor(() -> world, new SyncMonitor.Listener() {
+            @Override
+            public void serverChanged(String message) {
+                serverChanges = message;
+                serverLabel.setToolTipText((message != null) ? ("<html>" + message.replace("\n", "<br>") + "<br>Click for more information.</html>") : null);
+                serverLabel.setVisible(message != null);
+            }
+
+            @Override
+            public void liveStatusChanged(String status, String explanation) {
+                liveLabel.setText(status);
+                liveLabel.setToolTipText((explanation != null) ? ("<html>" + explanation.replace("\n", "<br>") + "</html>") : null);
+                liveLabel.setVisible(status != null);
+            }
+
+            @Override
+            public void tilesUpdated(Set<Point> tiles) {
+                if (threeDeeFrame != null) {
+                    threeDeeFrame.refresh(tiles);
+                }
+            }
         });
+        syncMonitor.setLive(Configuration.getInstance().isSyncLive());
         syncMonitor.start();
         locationLabel = new JLabel(MessageFormat.format(strings.getString("location.0.1"), "-99,999", "-99,999"));
         locationLabel.setBorder(createStatusBarBorder());
@@ -3107,10 +3129,19 @@ public final class App extends JFrame implements BrushControl,
         if (serverChanges == null) {
             return;
         }
-        final boolean canMerge = (world != null) && (ExistingMap.get(world) != null);
-        showMessageDialog(this, serverChanges + "\n\nYour copy is out of date. To get the changes:\n" + (canMerge
-                ? "1. Merge what you edited, with Sync to server.\n2. Pull the world again, with Pull from server."
-                : "Pull the world, with Pull from server. If you replace the world on the server instead, they will be lost there."), "Server", INFORMATION_MESSAGE);
+        if ((world != null) && (ExistingMap.get(world) != null)) {
+            if (showConfirmDialog(this, serverChanges + "\n\nYour copy is out of date. With live updates, WorldPainter gets only what has changed, and\nkeeps doing that. What you have edited stays as it is, and nothing is sent to the server.\n\nDo you want to turn on live updates? You can turn them off in the File menu.", "Server", YES_NO_OPTION, QUESTION_MESSAGE) == YES_OPTION) {
+                setSyncLive(true);
+            }
+        } else {
+            showMessageDialog(this, serverChanges + "\n\nYour copy is out of date. To get the changes:\nPull the world, with Pull from server. If you replace the world on the server instead, they will be lost there.", "Server", INFORMATION_MESSAGE);
+        }
+    }
+
+    private void setSyncLive(boolean live) {
+        Configuration.getInstance().setSyncLive(live);
+        syncLiveMenuItem.setSelected(live);
+        syncMonitor.setLive(live);
     }
 
     private static Border createStatusBarBorder() {
@@ -3930,6 +3961,11 @@ public final class App extends JFrame implements BrushControl,
         menuItem = new JMenuItem(ACTION_PULL_WORLD);
         menuItem.setMnemonic('l');
         menu.add(menuItem);
+
+        syncLiveMenuItem = new JCheckBoxMenuItem("Live updates from server", config.isSyncLive());
+        syncLiveMenuItem.setToolTipText("Show what changes on the server while a world that was pulled is open, without pulling it again");
+        syncLiveMenuItem.addActionListener(e -> setSyncLive(syncLiveMenuItem.isSelected()));
+        menu.add(syncLiveMenuItem);
 
         menuItem = new JMenuItem(ACTION_EXPORT_WORLD);
         menuItem.setMnemonic('m');
@@ -6772,6 +6808,7 @@ public final class App extends JFrame implements BrushControl,
     private Operation activeOperation;
     private File lastSelectedFile;
     private SyncMonitor syncMonitor;
+    private JCheckBoxMenuItem syncLiveMenuItem;
     /** A description of what has changed on the server, or {@code null} if that isn't much. */
     private String serverChanges;
     private JLabel heightLabel, slopeLabel, locationLabel, waterLabel, materialLabel, radiusLabel, zoomLabel, biomeLabel, levelLabel, brushRotationLabel;
