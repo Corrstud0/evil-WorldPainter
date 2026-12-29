@@ -36,9 +36,11 @@ public final class SyncPlugin extends JavaPlugin {
         saveDefaultConfig();
         selections = new Selections(this);
         tracker = new ChangeTracker(this);
+        cameras = new Cameras(this);
         getServer().getPluginManager().registerEvents(selections, this);
         getServer().getPluginManager().registerEvents(tracker, this);
         getServer().getScheduler().runTaskTimer(this, tracker::tick, 1, 1);
+        getServer().getScheduler().runTaskTimer(this, cameras::tick, 2, 2);
         getServer().getScheduler().runTaskTimerAsynchronously(this, tracker::save, 6000, 6000);
         start();
     }
@@ -46,6 +48,9 @@ public final class SyncPlugin extends JavaPlugin {
     @Override
     public void onDisable() {
         stop();
+        if (cameras != null) {
+            cameras.clear();
+        }
         if (tracker != null) {
             tracker.save();
         }
@@ -58,7 +63,8 @@ public final class SyncPlugin extends JavaPlugin {
 
     @Override
     public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
-        final String action = (args.length > 0) ? args[0] : "status";
+        // This has a command of its own because it has its own permission
+        final String action = command.getName().equals("wpcamera") ? "camera" : ((args.length > 0) ? args[0] : "status");
         switch (action) {
             case "status":
                 sender.sendMessage((syncServer != null) ? ("Listening for WorldPainter on port " + getConfig().getInt("port")) : "Not listening for WorldPainter; see the server log");
@@ -86,6 +92,13 @@ public final class SyncPlugin extends JavaPlugin {
                 reloadConfig();
                 start();
                 sender.sendMessage("Reloaded");
+                return true;
+            case "camera":
+                if (sender instanceof Player player) {
+                    cameras.teleport(player);
+                } else {
+                    sender.sendMessage("Only players can be teleported to the camera");
+                }
                 return true;
             case "wand":
                 if (sender instanceof Player player) {
@@ -144,11 +157,15 @@ public final class SyncPlugin extends JavaPlugin {
 
     @Override
     public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
-        return (args.length == 1) ? ACTIONS.stream().filter(action -> action.startsWith(args[0])).toList() : List.of();
+        return ((args.length == 1) && command.getName().equals("wpsync")) ? ACTIONS.stream().filter(action -> action.startsWith(args[0])).toList() : List.of();
     }
 
     Selections getSelections() {
         return selections;
+    }
+
+    Cameras getCameras() {
+        return cameras;
     }
 
     ChangeTracker getTracker() {
@@ -190,9 +207,10 @@ public final class SyncPlugin extends JavaPlugin {
     private WorldSwapper swapper;
     private Selections selections;
     private ChangeTracker tracker;
+    private Cameras cameras;
     private SyncServer syncServer;
 
-    private static final List<String> ACTIONS = List.of("status", "wand", "pos1", "pos2", "area", "clear", "key", "reload");
+    private static final List<String> ACTIONS = List.of("status", "wand", "pos1", "pos2", "area", "clear", "camera", "key", "reload");
 
     /**
      * Generates nothing, so that the map is surrounded by void.

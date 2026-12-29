@@ -49,6 +49,14 @@ use File > Sync to server for that. Good to know:
 - Only chunks that are loaded are watched, so something that is changed in another way is noticed when a player gets there.
 - It does not work if the world was replaced from WorldPainter since it was pulled. Pull it again first.
 
+Camera: tick Options > Show my camera on the server in the 3D view of WorldPainter, and players see a camera where you are,
+looking the same way. It works for worlds that were pulled from the server or sent to it. The camera is never saved in the
+world, and disappears when you turn it off or close the 3D view.
+- /wpcamera takes a player to it. Who can fly arrives right behind the camera, and everyone else on the ground below it.
+- Only operators can use /wpcamera. To allow others, give them the permission worldpaintersync.camera, for example with
+  LuckPerms: /lp group default permission set worldpaintersync.camera true
+- Everyone who is near enough sees the camera. If there are several, /wpcamera goes to the one that moved last.
+
 Backups: the last three replaced maps, merges and replaced areas are kept in plugins/WorldPainterSync/backups. Stop the
 server before you put one back. The folder of the world is world/dimensions/minecraft/<name of the world>.
 - To undo replacing a world, replace its region, entities and poi folders with the ones from the backup.

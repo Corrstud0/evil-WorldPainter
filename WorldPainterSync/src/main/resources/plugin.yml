@@ -1,5 +1,5 @@
 name: WorldPainterSync
-version: 1.4.0
+version: 1.5.0
 main: org.pepsoft.worldpainter.syncplugin.SyncPlugin
 api-version: '26.1'
 description: Exchanges maps with WorldPainter without restarting the server
@@ -14,9 +14,19 @@ commands:
       /wpsync pos1, /wpsync pos2 [x z] - select an area, from where you are or from these coordinates
       /wpsync area - show the selected area
       /wpsync clear - select nothing, so that the whole map can be synced again
+      /wpsync camera - go to the camera of the 3D view of WorldPainter
       wpsync key - show the key to enter in WorldPainter (on the console)
       /wpsync reload - read config.yml again
     permission: worldpaintersync.admin
+  wpcamera:
+    description: Go to the camera of the 3D view of WorldPainter
+    usage: /wpcamera - go to the camera of the 3D view of WorldPainter
+    permission: worldpaintersync.camera
 permissions:
   worldpaintersync.admin:
+    default: op
+    children:
+      worldpaintersync.camera: true
+  worldpaintersync.camera:
+    description: Allows players to teleport to the camera with /wpcamera
     default: op

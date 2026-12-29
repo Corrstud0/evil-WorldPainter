@@ -70,6 +70,7 @@ final class SyncServer {
         server.createContext("/wpsync/cancel", exchange -> handle(exchange, "POST", true, this::cancel));
         server.createContext("/wpsync/world", exchange -> handle(exchange, "POST", true, this::receiveWorld));
         server.createContext("/wpsync/merge", exchange -> handle(exchange, "POST", true, this::receiveChanges));
+        server.createContext(CAMERA_PATH, exchange -> handle(exchange, "POST", true, this::camera));
         server.createContext(CHUNKS_PATH, exchange -> handle(exchange, "GET", true, this::sendChunks));
         server.createContext(DOWNLOAD_PATH, exchange -> handle(exchange, "GET", true, this::sendWorld));
         server.start();
@@ -192,6 +193,26 @@ final class SyncServer {
             plugin.getTracker().describe(getName(exchange, CHANGES_PATH), Long.parseLong(query.getOrDefault("since", "")), query.getOrDefault("client", ""), (area != null) ? Area.parse(area) : null, query.containsKey("list"), response);
         } catch (NumberFormatException e) {
             throw new SyncException("Invalid time");
+        }
+    }
+
+    /**
+     * Show or hide the camera of a 3D view.
+     */
+    private void camera(HttpExchange exchange, Properties response) throws SyncException {
+        final Map<String, String> query = getQuery(exchange);
+        final String client = getClient(query);
+        if (query.containsKey("hide")) {
+            plugin.getCameras().hide(client);
+        } else {
+            try {
+                plugin.getCameras().show(client, getName(exchange, CAMERA_PATH), Double.parseDouble(query.getOrDefault("x", "")), Double.parseDouble(query.getOrDefault("y", "")), Double.parseDouble(query.getOrDefault("z", "")),
+                        Float.parseFloat(query.getOrDefault("yaw", "")), Float.parseFloat(query.getOrDefault("pitch", "")));
+            } catch (NumberFormatException e) {
+                throw new SyncException("Invalid location");
+            }
+            // For the next request, which will follow soon, so that it doesn't have to ask for one first
+            challenge(exchange, response);
         }
     }
 
@@ -532,7 +553,7 @@ final class SyncServer {
     private final Map<String, Long> challenges = new ConcurrentHashMap<>();
     private final SecureRandom random = new SecureRandom();
 
-    private static final String WORLD_PATH = "/wpsync/world/", MERGE_PATH = "/wpsync/merge/", DOWNLOAD_PATH = "/wpsync/download/", CHANGES_PATH = "/wpsync/changes/", CHUNKS_PATH = "/wpsync/chunks/";
+    private static final String WORLD_PATH = "/wpsync/world/", MERGE_PATH = "/wpsync/merge/", DOWNLOAD_PATH = "/wpsync/download/", CHANGES_PATH = "/wpsync/changes/", CHUNKS_PATH = "/wpsync/chunks/", CAMERA_PATH = "/wpsync/camera/";
     private static final int MAX_CHALLENGES = 1000, MAX_CHUNKS = 512;
 
     @FunctionalInterface

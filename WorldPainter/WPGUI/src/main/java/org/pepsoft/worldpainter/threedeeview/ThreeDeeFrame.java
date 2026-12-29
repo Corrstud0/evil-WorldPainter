@@ -17,6 +17,7 @@ import org.pepsoft.worldpainter.Dimension;
 import org.pepsoft.worldpainter.Tile;
 import org.pepsoft.worldpainter.biomeschemes.CustomBiomeManager;
 import org.pepsoft.worldpainter.layers.Layer;
+import org.pepsoft.worldpainter.sync.CameraSender;
 import org.pepsoft.worldpainter.sync.ExistingMap;
 import org.pepsoft.worldpainter.threedeeview.Tile3DRenderer.LayerVisibilityMode;
 import org.pepsoft.worldpainter.util.BetterAction;
@@ -173,6 +174,13 @@ public class ThreeDeeFrame extends JFrame implements WindowListener {
         setDimension(dimension);
         
         addWindowListener(this);
+        cameraSender.setEnabled(Configuration.getInstance().isThreeDeeCameraShared());
+    }
+
+    @Override
+    public void dispose() {
+        cameraSender.setEnabled(false);
+        super.dispose();
     }
 
     public final Dimension getDimension() {
@@ -232,6 +240,19 @@ public class ThreeDeeFrame extends JFrame implements WindowListener {
             updateHelp();
         });
         menu.add(orbitItem);
+        final boolean cameraSupported = (dimension != null) && dimension.getAnchor().equals(NORMAL_DETAIL) && CameraSender.isSupported(dimension.getWorld());
+        final JCheckBoxMenuItem cameraItem = new JCheckBoxMenuItem("Show my camera on the server" + ((config.isThreeDeeCameraShared() && cameraSupported && (cameraProblem != null)) ? " (not working)" : ""), config.isThreeDeeCameraShared());
+        // It can always be turned off
+        cameraItem.setEnabled(cameraSupported || config.isThreeDeeCameraShared());
+        cameraItem.setToolTipText(! cameraSupported ? "Only for the surface of a world that was pulled from the server, or sent to it"
+                : ((config.isThreeDeeCameraShared() && (cameraProblem != null)) ? cameraProblem.replace('\n', ' ') : "Players on the server see a camera where you are in the 3D view, and can go to it with /wpcamera"));
+        cameraItem.addActionListener(e -> {
+            config.setThreeDeeCameraShared(cameraItem.isSelected());
+            cameraProblem = null;
+            cameraTurnedOn = cameraItem.isSelected();
+            cameraSender.setEnabled(cameraItem.isSelected());
+        });
+        menu.add(cameraItem);
         if ((dimension != null) && (ExistingMap.get(dimension.getWorld()) != null)) {
             menu.addSeparator();
             addExistingMapItem(menu, "Trees and plants on the server", "Show the trees and plants that were on the server when this world was pulled", config.isThreeDeeExistingPlants(), config::setThreeDeeExistingPlants);
@@ -319,6 +340,16 @@ public class ThreeDeeFrame extends JFrame implements WindowListener {
         viewContainer.repaint();
         if (perspectiveView != null) {
             perspectiveView.requestFocusInWindow();
+        }
+    }
+
+    private void cameraStatusChanged(String problem) {
+        cameraProblem = problem;
+        if (cameraTurnedOn) {
+            cameraTurnedOn = false;
+            if (problem != null) {
+                beepAndShowError(this, "Your camera could not be shown on the server.\n\n" + problem + "\n\nWorldPainter will keep trying while the option is on.", "Camera");
+            }
         }
     }
 
@@ -736,7 +767,15 @@ public class ThreeDeeFrame extends JFrame implements WindowListener {
     /** The isometric view, or {@code null} if the perspective view is active. */
     private ThreeDeeView threeDeeView;
     /** The perspective view, or {@code null} if the isometric view is active. */
-    private PerspectiveView perspectiveView;
+    private volatile PerspectiveView perspectiveView;
+    private final CameraSender cameraSender = new CameraSender(() -> {
+        final PerspectiveView view = perspectiveView;
+        return (view != null) ? view.getServerCamera() : null;
+    }, this::cameraStatusChanged);
+    /** Why the camera is not shown on the server, if it should be. */
+    private String cameraProblem;
+    /** Whether the user has just turned it on, and should be told whether that worked. */
+    private boolean cameraTurnedOn;
     private boolean isometric;
     private ColourScheme colourScheme;
     private int rotation = 3, zoom = 1;

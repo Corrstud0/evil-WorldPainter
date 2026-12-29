@@ -7,6 +7,7 @@ import org.pepsoft.worldpainter.Overlay;
 import org.pepsoft.worldpainter.Tile;
 import org.pepsoft.worldpainter.biomeschemes.CustomBiomeManager;
 import org.pepsoft.worldpainter.layers.Layer;
+import org.pepsoft.worldpainter.sync.CameraSender;
 import org.pepsoft.worldpainter.sync.ExistingMap;
 import org.pepsoft.worldpainter.threedeeview.PerspectiveRenderer.Camera;
 import org.pepsoft.worldpainter.threedeeview.PerspectiveRenderer.Scene;
@@ -78,7 +79,6 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
 
         setOpaque(true);
         setFocusable(true);
-        final MouseHandler mouseHandler = new MouseHandler();
         addMouseListener(mouseHandler);
         addMouseMotionListener(mouseHandler);
         addMouseWheelListener(mouseHandler);
@@ -107,6 +107,7 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
             @Override
             public void focusLost(FocusEvent e) {
                 pressedKeys.clear();
+                mouseHandler.stop();
             }
         });
         addComponentListener(new ComponentAdapter() {
@@ -162,6 +163,19 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
     /**
      * Look at the same thing as another view.
      */
+    /**
+     * Get the location and direction of the camera for showing it on a server. May be invoked on any thread.
+     *
+     * @return The camera, or {@code null} if this is not the surface of the world.
+     */
+    CameraSender.Camera getServerCamera() {
+        if (! dimension.getAnchor().equals(Dimension.Anchor.NORMAL_DETAIL)) {
+            return null;
+        }
+        final Camera camera = this.camera;
+        return new CameraSender.Camera(dimension.getWorld(), camera.x, camera.z, camera.y, Math.IEEEremainder(Math.toDegrees(camera.yaw) + 180.0, 360.0), -Math.toDegrees(camera.pitch));
+    }
+
     void copyCamera(PerspectiveView view) {
         synchronized (cameraLock) {
             final Camera camera = view.camera;
@@ -320,6 +334,7 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
     @Override
     public void removeNotify() {
         pressedKeys.clear();
+        mouseHandler.stop();
         synchronized (lock) {
             // Makes the threads exit
             currentSession++;
@@ -1375,6 +1390,7 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
     private volatile boolean objectsLeftOut, objectsMissing;
     private final long maxObjectMemory;
     private final Set<Integer> pressedKeys = ConcurrentHashMap.newKeySet();
+    private final MouseHandler mouseHandler = new MouseHandler();
     private volatile long lastMove;
     private volatile boolean fast, orbiting;
     /** Held while the camera is moved relative to where it is. */
@@ -1447,6 +1463,10 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
         @Override
         public void mousePressed(MouseEvent e) {
             requestFocusInWindow();
+            if (start != null) {
+                // Another button while already looking around
+                return;
+            }
             previousX = e.getX();
             previousY = e.getY();
             pivot = SwingUtilities.isLeftMouseButton(e) ? getPivot(getWidth() / 2, getHeight() / 2) : getPivot(e.getX(), flip(e.getY()));
@@ -1454,16 +1474,108 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
         }
 
         @Override
+        public void mouseReleased(MouseEvent e) {
+            if (SwingUtilities.isLeftMouseButton(e)) {
+                stop();
+            }
+        }
+
+        @Override
         public void mouseDragged(MouseEvent e) {
-            final int dx = e.getX() - previousX, dy = (e.getY() - previousY) * (upsideDown ? -1 : 1);
-            previousX = e.getX();
-            previousY = e.getY();
             if (pivot == null) {
                 return;
             }
-            synchronized (cameraLock) {
-                drag(SwingUtilities.isLeftMouseButton(e), dx, dy);
+            final boolean rotate = SwingUtilities.isLeftMouseButton(e);
+            if (rotate && (start == null) && isShowing() && (getGraphicsConfiguration() != null)) {
+                start = new Point(previousX, previousY);
+                SwingUtilities.convertPointToScreen(start, PerspectiveView.this);
+                canMovePointer = true;
+                failures = 0;
+                setCursor(getHiddenCursor());
             }
+            if ((moved != null) && (moved.distanceSq(e.getPoint()) < e.getPoint().distanceSq(previousX, previousY))) {
+                // This is the pointer having been put back, not the user moving the mouse
+                previousX = moved.x;
+                previousY = moved.y;
+                moved = null;
+            }
+            final int dx = e.getX() - previousX, dy = (e.getY() - previousY) * (upsideDown ? -1 : 1);
+            previousX = e.getX();
+            previousY = e.getY();
+            synchronized (cameraLock) {
+                drag(rotate, dx, dy);
+            }
+            if ((start != null) && canMovePointer && (moved == null)) {
+                keepPointerInside();
+            }
+        }
+
+        /**
+         * Show the mouse pointer again, where it was when the user started looking around.
+         */
+        void stop() {
+            pivot = null;
+            moved = null;
+            if (start != null) {
+                if (canMovePointer) {
+                    movePointer(start);
+                }
+                start = null;
+                setCursor(null);
+            }
+        }
+
+        /**
+         * Put the hidden mouse pointer back in the middle if it has moved far from it, so that it never reaches the edge
+         * of the screen, where it would stop.
+         */
+        private void keepPointerInside() {
+            final Rectangle visible = new Rectangle(getLocationOnScreen(), getSize()).intersection(getGraphicsConfiguration().getBounds());
+            final Point middle = new Point((int) visible.getCenterX(), (int) visible.getCenterY());
+            final Point pointer = new Point(previousX, previousY);
+            SwingUtilities.convertPointToScreen(pointer, PerspectiveView.this);
+            final int margin = Math.min(visible.width, visible.height) / 4;
+            if ((margin < MIN_POINTER_MARGIN) || (pointer.distance(middle) <= margin)) {
+                return;
+            }
+            // Where it ends up can be a little different if the display is scaled. It may also not be possible at all
+            final Point result = movePointer(middle);
+            if ((result != null) && (result.distance(middle) <= margin / 2.0)) {
+                SwingUtilities.convertPointFromScreen(result, PerspectiveView.this);
+                moved = result;
+                failures = 0;
+            } else if (++failures >= MAX_FAILURES) {
+                // Not just the user moving the mouse at the same moment
+                logger.warn("The mouse pointer cannot be kept inside the 3D view; it is at {} instead of {}", result, middle);
+                canMovePointer = false;
+                setCursor(null);
+            }
+        }
+
+        /**
+         * Move the mouse pointer to a location on the screen.
+         *
+         * @return Where it is now, or {@code null} if it could not be moved.
+         */
+        private Point movePointer(Point location) {
+            try {
+                if (robot == null) {
+                    robot = new Robot();
+                }
+                robot.mouseMove(location.x, location.y);
+                final PointerInfo pointerInfo = MouseInfo.getPointerInfo();
+                return (pointerInfo != null) ? pointerInfo.getLocation() : null;
+            } catch (AWTException | SecurityException e) {
+                logger.warn("Could not move the mouse pointer", e);
+                return null;
+            }
+        }
+
+        private Cursor getHiddenCursor() {
+            if (hiddenCursor == null) {
+                hiddenCursor = getToolkit().createCustomCursor(new BufferedImage(32, 32, BufferedImage.TYPE_INT_ARGB), new Point(0, 0), "hidden");
+            }
+            return hiddenCursor;
         }
 
         private void drag(boolean rotate, int dx, int dy) {
@@ -1495,8 +1607,17 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
 
         private int previousX, previousY;
         private double[] pivot;
-        private boolean orbit;
+        private boolean orbit, canMovePointer;
+        /** Where on the screen the user started looking around, if they are. */
+        private Point start;
+        /** Where the pointer has been put, until the event for that has arrived. */
+        private Point moved;
+        private Robot robot;
+        private Cursor hiddenCursor;
 
+        private int failures;
+
+        private static final int MIN_POINTER_MARGIN = 20, MAX_FAILURES = 5;
         /** In radians per pixel. */
         private static final double ROTATE_SPEED = 0.006, LOOK_SPEED = 0.003;
     }

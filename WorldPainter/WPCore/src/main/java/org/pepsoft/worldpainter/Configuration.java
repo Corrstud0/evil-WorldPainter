@@ -811,7 +811,15 @@ public final class Configuration implements Serializable, EventLogger, Minecraft
         this.threeDeeExistingBuildings = threeDeeExistingBuildings;
     }
 
-    /** Whether to show caves and overhangs that were on the server, as opposed to only marking where there are caves. */
+    /** Whether to show the players on the server where the camera of the 3D view is. */
+    public synchronized boolean isThreeDeeCameraShared() {
+        return (threeDeeCameraShared != null) && threeDeeCameraShared;
+    }
+
+    public synchronized void setThreeDeeCameraShared(boolean threeDeeCameraShared) {
+        this.threeDeeCameraShared = threeDeeCameraShared;
+    }
+
     /** Whether dragging with the left mouse button turns the camera around what it is looking at, instead of the camera itself. */
     public synchronized boolean isThreeDeeOrbiting() {
         return (threeDeeOrbiting != null) && threeDeeOrbiting;
@@ -821,6 +829,7 @@ public final class Configuration implements Serializable, EventLogger, Minecraft
         this.threeDeeOrbiting = threeDeeOrbiting;
     }
 
+    /** Whether to show caves and overhangs that were on the server, as opposed to only marking where there are caves. */
     public synchronized boolean isThreeDeeExistingCaveShapes() {
         return (threeDeeExistingCaveShapes == null) || threeDeeExistingCaveShapes;
     }
@@ -1461,7 +1470,7 @@ public final class Configuration implements Serializable, EventLogger, Minecraft
     private int viewDistance = 192; // 12 chunks (default of Minecraft 1.18.2)
     // Settings of the 3D view, or null for the defaults
     private Integer threeDeeViewDistance, threeDeeQuality;
-    private Boolean threeDeeTextures, threeDeeShadows, threeDeeGraphicsCard, threeDeeExistingPlants, threeDeeExistingBuildings, threeDeeExistingCaves, threeDeeExistingCaveShapes, threeDeeOrbiting, syncLive;
+    private Boolean threeDeeTextures, threeDeeShadows, threeDeeGraphicsCard, threeDeeExistingPlants, threeDeeExistingBuildings, threeDeeExistingCaves, threeDeeExistingCaveShapes, threeDeeOrbiting, threeDeeCameraShared, syncLive;
     private String syncServerAddress, syncServerKey, syncServerWorld;
 
     /**
