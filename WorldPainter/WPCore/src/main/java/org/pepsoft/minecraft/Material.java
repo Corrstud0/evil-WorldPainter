@@ -121,7 +121,7 @@ public final class Material implements Serializable {
             blockLight = (int) spec.get("blockLight");
             natural = (boolean) spec.get("natural");
             watery = (boolean) spec.get("watery");
-            colour = spec.containsKey("colour") ? ((int) spec.get("colour")) : UNKNOWN_MATERIAL_COLOUR;
+            colour = spec.containsKey("colour") ? ((int) spec.get("colour")) : EXTRA_COLOURS.getOrDefault(name, UNKNOWN_MATERIAL_COLOUR);
             category = determineCategory();
             propertyDescriptors = (SortedMap<String, PropertyDescriptor>) spec.get("properties");
             horizontalOrientationSchemes = determineHorizontalOrientations(identity, (String) spec.get("horizontal_orientation_schemes"));
@@ -144,7 +144,7 @@ public final class Material implements Serializable {
             blockLight = 0;
             natural = false;
             watery = false;
-            colour = UNKNOWN_MATERIAL_COLOUR;
+            colour = EXTRA_COLOURS.getOrDefault(name, UNKNOWN_MATERIAL_COLOUR);
             category = CATEGORY_UNKNOWN;
             propertyDescriptors = null;
             horizontalOrientationSchemes = determineHorizontalOrientations(identity, null);
@@ -263,7 +263,7 @@ public final class Material implements Serializable {
             blockLight = (int) spec.get("blockLight");
             natural = (boolean) spec.get("natural");
             watery = (boolean) spec.get("watery");
-            colour = spec.containsKey("colour") ? ((int) spec.get("colour")) : UNKNOWN_MATERIAL_COLOUR;
+            colour = spec.containsKey("colour") ? ((int) spec.get("colour")) : EXTRA_COLOURS.getOrDefault(name, UNKNOWN_MATERIAL_COLOUR);
             category = determineCategory();
             propertyDescriptors = (SortedMap<String, PropertyDescriptor>) spec.get("properties");
             horizontalOrientationSchemes = determineHorizontalOrientations(identity, (String) spec.get("horizontal_orientation_schemes"));
@@ -290,7 +290,7 @@ public final class Material implements Serializable {
             blockLight = 0;
             natural = false;
             watery = false;
-            colour = UNKNOWN_MATERIAL_COLOUR;
+            colour = EXTRA_COLOURS.getOrDefault(name, UNKNOWN_MATERIAL_COLOUR);
             category = CATEGORY_UNKNOWN;
             propertyDescriptors = null;
             horizontalOrientationSchemes = determineHorizontalOrientations(identity, null);
@@ -1635,6 +1635,8 @@ public final class Material implements Serializable {
     private static final Map<Integer, Map<String, Object>> LEGACY_BLOCK_SPECS_BY_COMBINED_ID = new HashMap<>();
     private static final Map<String, Set<Map<String, Object>>> LEGACY_BLOCK_SPECS_BY_NAME = new HashMap<>();
     private static final Map<String, Set<Map<String, Object>>> MATERIAL_SPECS = new HashMap<>();
+    /** The colours of blocks for which the materials database has none, by name. */
+    private static final Map<String, Integer> EXTRA_COLOURS = new HashMap<>();
     private static final Map<String, Material> PROTOTYPES = new ConcurrentHashMap<>();
 
     /**
@@ -1724,6 +1726,18 @@ public final class Material implements Serializable {
             } while (! csvDataSource.isEndOfFile());
         } catch (IOException e) {
             throw new RuntimeException("I/O error while reading Minecraft materials database materials.csv from classpath", e);
+        }
+
+        // Read the colours of blocks for which that has none, or which it does not contain
+        try (Reader in = new InputStreamReader(requireNonNull(Material.class.getResourceAsStream("mc-extra-colours.csv")), UTF_8)) {
+            CSVDataSource csvDataSource = new CSVDataSource();
+            csvDataSource.openForReading(in);
+            do {
+                EXTRA_COLOURS.put(csvDataSource.getString("name"), Integer.parseUnsignedInt(csvDataSource.getString("colour"), 16));
+                csvDataSource.next();
+            } while (! csvDataSource.isEndOfFile());
+        } catch (IOException e) {
+            throw new RuntimeException("I/O error while reading mc-extra-colours.csv from classpath", e);
         }
 
         importCustomMaterials(MATERIAL_SPECS, SIMPLE_NAMES_BY_NAMESPACE);

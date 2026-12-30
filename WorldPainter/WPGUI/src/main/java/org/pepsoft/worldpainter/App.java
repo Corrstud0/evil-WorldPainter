@@ -319,6 +319,7 @@ public final class App extends JFrame implements BrushControl,
             }
             world.removePropertyChangeListener(this);
             world = null;
+            pulledWorld = null;
             lastSavedState = lastAutosavedState = -1;
 
             setDimension(null);
@@ -370,6 +371,7 @@ public final class App extends JFrame implements BrushControl,
                 setDimension(world.getDimension(dimension.getAnchor()));
             }
         } else {
+            hideStartScreen();
             this.world = world;
             long now = System.currentTimeMillis();
             if (markClean) {
@@ -432,6 +434,140 @@ public final class App extends JFrame implements BrushControl,
         }
     }
 
+    /**
+     * Replace the current world with one that has just been pulled from the server.
+     */
+    private void openPulledWorld(World2 newWorld) {
+        if ((world != null) && (dimension != null) && dimension.getAnchor().equals(NORMAL_DETAIL) && PullDialog.isSameWorld(world, newWorld)) {
+            // Keep looking at the same place
+            newWorld.getDimension(NORMAL_DETAIL).setLastViewPosition(view.getViewCentreInWorldCoords());
+        }
+        clearWorld();
+        // Not marked as saved, so that the user is asked to save it
+        setWorld(newWorld, false);
+        lastSelectedFile = null;
+        pulledWorld = newWorld;
+        pulledState = newWorld.getChangeNo();
+        final List<Map<String, String>> serverWorlds = Configuration.getInstance().getSyncRecentWorlds();
+        if (! serverWorlds.isEmpty()) {
+            WorldPreview.save(StartScreen.getKey(serverWorlds.get(0)), newWorld, selectedColourScheme);
+        }
+    }
+
+    /**
+     * Pull a world from a server without showing a dialog.
+     *
+     * @param serverWorld One of the worlds that were pulled before, or {@code null} for the last one.
+     */
+    private void pull(Map<String, String> serverWorld) {
+        // Don't bother the user about a pulled world in which nothing was changed, since it is about to be replaced by a
+        // newer copy
+        final boolean unchanged = (world != null) && (world == pulledWorld) && (world.getChangeNo() == pulledState);
+        if ((! unchanged) && (! saveIfNecessary())) {
+            return;
+        }
+        final World2 newWorld = (serverWorld != null) ? PullDialog.pull(this, serverWorld) : PullDialog.pullAgain(this);
+        if (newWorld != null) {
+            openPulledWorld(newWorld);
+        }
+    }
+
+    // The main menu
+
+    static boolean isShowStartScreenAtStart() {
+        return Preferences.userNodeForPackage(App.class).getBoolean(PREF_SHOW_START_SCREEN, true);
+    }
+
+    /**
+     * Show the main menu in place of the editor, until a world is opened or the user closes it.
+     */
+    void showStartScreen() {
+        if (startScreen == null) {
+            startScreen = new StartScreen(new StartScreen.Listener() {
+                @Override public void newWorld() {App.this.newWorld();}
+                @Override public void openWorld() {App.this.open();}
+                @Override public void importMap() {ACTION_IMPORT_MAP.actionPerformed(new ActionEvent(App.this, ActionEvent.ACTION_PERFORMED, null));}
+                @Override public void connect() {ACTION_PULL_WORLD.actionPerformed(new ActionEvent(App.this, ActionEvent.ACTION_PERFORMED, null));}
+                @Override public void open(File file) {App.this.open(file, true); refreshStartScreen();}
+                @Override public void pull(Map<String, String> serverWorld) {App.this.pull(serverWorld); refreshStartScreen();}
+                @Override public void setShowAtStart(boolean show) {Preferences.userNodeForPackage(App.class).putBoolean(PREF_SHOW_START_SCREEN, show);}
+                @Override public void close() {hideStartScreen();}
+
+                @Override
+                public void remove(File file) {
+                    Configuration.getInstance().getRecentFiles().remove(file);
+                    WorldPreview.delete(StartScreen.getKey(file));
+                    updateRecentMenu();
+                    refreshStartScreen();
+                }
+
+                @Override
+                public void remove(Map<String, String> serverWorld) {
+                    Configuration.getInstance().removeSyncRecentWorld(serverWorld);
+                    WorldPreview.delete(StartScreen.getKey(serverWorld));
+                    refreshStartScreen();
+                }
+            });
+        }
+        if (! startScreenVisible) {
+            startScreenVisible = true;
+            // Keep the editor in the window, because it can't process changes to the world otherwise
+            mainPane.add(startScreen, "startScreen");
+            ((CardLayout) mainPane.getLayout()).show(mainPane, "startScreen");
+            getJMenuBar().setVisible(false);
+            KeyboardFocusManager.getCurrentKeyboardFocusManager().addKeyEventDispatcher(startScreenKeyFilter);
+            if (threeDeeFrame != null) {
+                threeDeeFrame.setVisible(false);
+            }
+        }
+        refreshStartScreen();
+        startScreen.requestFocusInWindow();
+    }
+
+    private void refreshStartScreen() {
+        if (startScreenVisible) {
+            final Configuration config = Configuration.getInstance();
+            startScreen.refresh((config.getRecentFiles() != null) ? new ArrayList<>(config.getRecentFiles()) : Collections.emptyList(), config.getSyncRecentWorlds(), world != null, isShowStartScreenAtStart());
+            validate();
+        }
+    }
+
+    private void hideStartScreen() {
+        if (! startScreenVisible) {
+            return;
+        }
+        KeyboardFocusManager.getCurrentKeyboardFocusManager().removeKeyEventDispatcher(startScreenKeyFilter);
+        startScreenVisible = false;
+        ((CardLayout) mainPane.getLayout()).show(mainPane, "editor");
+        mainPane.remove(startScreen);
+        getJMenuBar().setVisible(true);
+        validate();
+        repaint();
+        view.requestFocusInWindow();
+        if (threeDeeFrame != null) {
+            threeDeeFrame.setVisible(true);
+        } else {
+            doLaterOnEventThread(this::open3DViewBesideEditor);
+        }
+    }
+
+    /** Prevents the shortcuts of the editor from changing the world while it can't be seen. */
+    private final KeyEventDispatcher startScreenKeyFilter = event -> {
+        if (KeyboardFocusManager.getCurrentKeyboardFocusManager().getFocusedWindow() != this) {
+            return false;
+        }
+        switch (event.getKeyCode()) {
+            case VK_TAB:
+            case VK_ENTER:
+            case VK_SPACE:
+            case VK_ESCAPE:
+            case VK_SHIFT:
+                return false;
+            default:
+                return true;
+        }
+    };
+
     private void show3DView() {
         Point focusPoint = view.getViewCentreInWorldCoords();
         if (threeDeeFrame != null) {
@@ -466,7 +602,7 @@ public final class App extends JFrame implements BrushControl,
      * Opens the 3D preview along the right hand side of the main window, leaving the 2D editor usable.
      */
     private void open3DViewBesideEditor() {
-        if ((dimension == null) || (threeDeeFrame != null) || (! isOpen3DViewWithWorld())) {
+        if ((dimension == null) || (threeDeeFrame != null) || startScreenVisible || (! isOpen3DViewWithWorld())) {
             return;
         }
         show3DView();
@@ -1138,6 +1274,7 @@ public final class App extends JFrame implements BrushControl,
             }
 
             addRecentlyUsedWorld(originalFile);
+            WorldPreview.save(StartScreen.getKey(originalFile), newWorld, selectedColourScheme);
         }
         setWorld(newWorld, ! (loadedFromBackup || loadedFromAutosave));
     }
@@ -2453,6 +2590,7 @@ public final class App extends JFrame implements BrushControl,
             }
             lastSelectedFile = file;
             addRecentlyUsedWorld(file);
+            WorldPreview.save(StartScreen.getKey(file), world, selectedColourScheme);
 
             config.setWorldDirectory(file.getParentFile());
 
@@ -2740,6 +2878,10 @@ public final class App extends JFrame implements BrushControl,
     }
 
     private void initComponents() {
+        final JPanel editorPane = new JPanel(new BorderLayout());
+        mainPane.add(editorPane, "editor");
+        setContentPane(mainPane);
+
         view = new WorldPainter(selectedColourScheme, customBiomeManager);
         Configuration config = Configuration.getInstance();
         if (config.getBackgroundColour() == -1) {
@@ -2791,15 +2933,15 @@ public final class App extends JFrame implements BrushControl,
 
         // Set up docking framework
         JPanel contentContainer = new JPanel(new BorderLayout());
-        getContentPane().add(contentContainer, BorderLayout.CENTER);
+        editorPane.add(contentContainer, BorderLayout.CENTER);
         dockingManager = new DockingManager(contentContainer);
         contentContainer.add(viewContainer, BorderLayout.CENTER);
 
         setJMenuBar(createMenuBar());
         
-        getContentPane().add(createToolBar(), BorderLayout.NORTH);
+        editorPane.add(createToolBar(), BorderLayout.NORTH);
 
-        getContentPane().add(createStatusBar(), BorderLayout.SOUTH);
+        editorPane.add(createStatusBar(), BorderLayout.SOUTH);
 
         scrollController.install();
 
@@ -3231,6 +3373,8 @@ public final class App extends JFrame implements BrushControl,
         toolPanel.add(createButtonForOperation(new Height(view), 'h'));
         toolPanel.add(createButtonForOperation(new Flatten(view), 'a'));
         toolPanel.add(createButtonForOperation(new Smooth(view), 's'));
+        // Disabled because it does not work well enough yet
+//        toolPanel.add(createButtonForOperation(new Roughen(view)));
         toolPanel.add(createButtonForOperation(new RaiseMountain(view), 'm'));
 
 //        toolPanel.add(createButtonForOperation(new Erode(view, this, mapDragControl), 'm'));
@@ -3244,6 +3388,7 @@ public final class App extends JFrame implements BrushControl,
         toolPanel.add(createButtonForOperation(new RaiseRotatedPyramid(view)));
         toolPanel.add(createButtonForOperation(new RaisePyramid(view)));
         toolPanel.add(createButtonForOperation(new Extrude(view)));
+        toolPanel.add(createButtonForOperation(new FillHole(view)));
 
         final AbstractButton copySelectionButton = createButtonForOperation(new CopySelectionOperation(view));
         copySelectionButton.setEnabled(selectionState.getValue());
@@ -3926,6 +4071,8 @@ public final class App extends JFrame implements BrushControl,
         menuItem.setMnemonic('n');
         JMenu menu = new JMenu(strings.getString("file"));
         menu.setMnemonic('i');
+        menu.add(ACTION_START_SCREEN);
+        menu.addSeparator();
         menu.add(menuItem);
 
         menuItem = new JMenuItem(ACTION_OPEN_WORLD);
@@ -3977,6 +4124,10 @@ public final class App extends JFrame implements BrushControl,
 
         menuItem = new JMenuItem(ACTION_PULL_WORLD);
         menuItem.setMnemonic('l');
+        menu.add(menuItem);
+
+        menuItem = new JMenuItem(ACTION_PULL_AGAIN);
+        menuItem.setMnemonic('q');
         menu.add(menuItem);
 
         syncLiveMenuItem = new JCheckBoxMenuItem("Live updates from server", config.isSyncLive());
@@ -4683,12 +4834,14 @@ public final class App extends JFrame implements BrushControl,
 
     private JToolBar createToolBar() {
         JToolBar toolBar = new JToolBar();
+        toolBar.add(ACTION_START_SCREEN);
         toolBar.add(ACTION_NEW_WORLD);
         toolBar.add(ACTION_OPEN_WORLD);
         toolBar.add(ACTION_SAVE_WORLD);
         toolBar.add(ACTION_EXPORT_WORLD);
         toolBar.add(ACTION_SYNC_WORLD);
         toolBar.add(ACTION_PULL_WORLD);
+        toolBar.add(ACTION_PULL_AGAIN);
         toolBar.addSeparator();
         toolBar.add(ACTION_UNDO);
         toolBar.add(ACTION_REDO);
@@ -6103,6 +6256,19 @@ public final class App extends JFrame implements BrushControl,
     public final IntensityAction ACTION_INTENSITY_90_PERCENT  = new IntensityAction( 86, VK_9);
     public final IntensityAction ACTION_INTENSITY_100_PERCENT = new IntensityAction(100, VK_0);
     
+    private final BetterAction ACTION_START_SCREEN = new BetterAction("mainMenu", "Main menu", ICON_START_SCREEN, false) {
+        {
+            setShortDescription("Show the main menu with your recent worlds and server worlds");
+        }
+
+        @Override
+        public void performAction(ActionEvent e) {
+            showStartScreen();
+        }
+
+        private static final long serialVersionUID = 1L;
+    };
+
     private final BetterAction ACTION_NEW_WORLD = new BetterAction("newWorld", strings.getString("new.world") + "...", ICON_NEW_WORLD, false) {
         {
             setAcceleratorKey(getKeyStroke(VK_N, PLATFORM_COMMAND_MASK));
@@ -6239,11 +6405,27 @@ public final class App extends JFrame implements BrushControl,
             final PullDialog dialog = new PullDialog(App.this);
             dialog.setVisible(true);
             if (dialog.getWorld() != null) {
-                clearWorld();
-                // Not marked as saved, so that the user is asked to save it
-                setWorld(dialog.getWorld(), false);
-                lastSelectedFile = null;
+                openPulledWorld(dialog.getWorld());
             }
+        }
+
+        private static final long serialVersionUID = 1L;
+    };
+
+    private final BetterAction ACTION_PULL_AGAIN = new BetterAction("pullFromServerAgain", "Quick pull", ICON_PULL_AGAIN) {
+        {
+            setAcceleratorKey(getKeyStroke(VK_P, PLATFORM_COMMAND_MASK | SHIFT_DOWN_MASK));
+            setShortDescription("Open the world that you pulled the last time again, as it is on the server now, without asking anything");
+        }
+
+        @Override
+        public void performAction(ActionEvent e) {
+            if (PullDialog.getLastPulledWorld() == null) {
+                // There is nothing to repeat yet
+                ACTION_PULL_WORLD.actionPerformed(e);
+                return;
+            }
+            pull(null);
         }
 
         private static final long serialVersionUID = 1L;
@@ -6817,6 +6999,13 @@ public final class App extends JFrame implements BrushControl,
     private final ScrollController scrollController = new ScrollController(this);
 
     private World2 world;
+    private StartScreen startScreen;
+    private boolean startScreenVisible;
+    /** Contains the editor, and the main menu when it is visible. */
+    private final JPanel mainPane = new JPanel(new CardLayout());
+    /** The world that was pulled the last time, and its state at that time. */
+    private World2 pulledWorld;
+    private long pulledState;
     private long lastSavedState = -1, lastAutosavedState = -1, lastSaveTimestamp = -1;
     private volatile long lastChangeTimestamp = -1;
     private Dimension dimension, backgroundDimension;
@@ -6844,7 +7033,7 @@ public final class App extends JFrame implements BrushControl,
     private ColourScheme selectedColourScheme;
     private BiomeHelper biomeHelper;
     private SortedMap<String, BrushGroup> customBrushes;
-    private static final String PREF_OPEN_3D_VIEW = "open3DViewWithWorld";
+    private static final String PREF_OPEN_3D_VIEW = "open3DViewWithWorld", PREF_SHOW_START_SCREEN = "showMainMenuAtStart";
 
     private ThreeDeeFrame threeDeeFrame;
     private BiomesViewerFrame biomesViewerFrame;
@@ -6910,7 +7099,9 @@ public final class App extends JFrame implements BrushControl,
     private static final Icon ICON_NEW_WORLD            = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/page_white.png");
     private static final Icon ICON_OPEN_WORLD           = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/folder_page_white.png");
     private static final Icon ICON_SAVE_WORLD           = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/disk.png");
+    private static final Icon ICON_START_SCREEN         = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/main_menu.png");
     private static final Icon ICON_PULL_WORLD           = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/arrow_down.png");
+    private static final Icon ICON_PULL_AGAIN           = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/arrow_down_quick.png");
     private static final Icon ICON_SYNC_WORLD           = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/arrow_up.png");
     private static final Icon ICON_EXPORT_WORLD         = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/map_go.png");
     private static final Icon ICON_EXIT                 = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/door_in.png");

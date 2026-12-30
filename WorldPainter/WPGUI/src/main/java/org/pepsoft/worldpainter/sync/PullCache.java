@@ -3,7 +3,6 @@ package org.pepsoft.worldpainter.sync;
 import org.pepsoft.util.AttributeKey;
 import org.pepsoft.worldpainter.Configuration;
 import org.pepsoft.worldpainter.Dimension;
-import org.pepsoft.worldpainter.Version;
 import org.pepsoft.worldpainter.World2;
 import org.pepsoft.worldpainter.WorldIO;
 import org.slf4j.Logger;
@@ -76,7 +75,7 @@ final class PullCache {
             final World2 world = worldIO.getWorld();
             final HashMap<String, Object> info = world.getAttribute(ATTRIBUTE_INFO).orElse(null);
             // Another version may recognise other things in the same map
-            if ((info != null) && VERSION.equals(info.get("version")) && getKey(server, serverWorld, area).equals(info.get("key"))
+            if ((info != null) && (info.get("version") instanceof String) && COMPATIBLE_VERSIONS.contains((String) info.get("version")) && getKey(server, serverWorld, area).equals(info.get("key"))
                     && (ExistingMap.get(world) != null) && (world.getDimension(NORMAL_DETAIL) != null)) {
                 world.setAttribute(ATTRIBUTE_INFO, null);
                 return new PullCache(world, (Map<Point, long[]>) info.get("chunks"), (String) info.get("warnings"));
@@ -296,8 +295,13 @@ final class PullCache {
     final String warnings;
 
     private static final String FOLDER = "pulled", EXTENSION = ".pulled";
-    /** Increase the number if the result of pulling the same map changes, to have it done again. */
-    private static final String VERSION = "1/" + Version.VERSION + "/" + Version.RELEASE;
+    /**
+     * Change this if the result of pulling the same map changes, or the way in which it is stored, to have everything
+     * received again. It is not the current release on purpose, because that would happen after every update then.
+     */
+    private static final String VERSION = "1/2.27.2-SNAPSHOT/1.3.0";
+    /** The versions of which the result is the same as that of the current one. */
+    private static final Set<String> COMPATIBLE_VERSIONS = Set.of(VERSION, "1/2.27.2-SNAPSHOT/1.3.1");
     private static final int MAX_COUNT = 5;
     private static final long MAX_SIZE = 4L << 30, MIN_FREE_SPACE = 2L << 30;
     /** Classes from the JDK only. It is never present in the world of the user. */

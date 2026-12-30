@@ -296,6 +296,23 @@ public class BiomeSchemeManager {
         }
     }
 
+    /**
+     * Find the Minecraft jars that were downloaded by Prism Launcher, which are named
+     * {@code com/mojang/minecraft/<version>/minecraft-<version>-client.jar}.
+     */
+    private static void scanPrismLauncherLibraries(File librariesDir) {
+        final File[] versionDirs = new File(librariesDir, "com/mojang/minecraft").listFiles(File::isDirectory);
+        if (versionDirs != null) {
+            for (File versionDir: versionDirs) {
+                final String version = versionDir.getName();
+                final File file = new File(versionDir, "minecraft-" + version + "-client.jar");
+                if (VERSION_NUMBERS_ONLY.matcher(version).matches() && file.isFile() && file.canRead()) {
+                    ALL_JARS.putIfAbsent(Version.parse(version), file);
+                }
+            }
+        }
+    }
+
     private static void initialise() {
         synchronized (initialisationLock) {
             if (initialised) {
@@ -379,6 +396,9 @@ public class BiomeSchemeManager {
                         logger.error("I/O error while scanning Minecraft jar " + file.getAbsolutePath() + "; skipping file", e);
                     }
                 }
+
+                // Also use the jars from Prism Launcher, but only for loading resources
+                MinecraftUtil.findPrismLauncherLibraries().forEach(BiomeSchemeManager::scanPrismLauncherLibraries);
             } finally {
                 // Done
                 initialised = true;

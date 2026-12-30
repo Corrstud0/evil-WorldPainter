@@ -767,6 +767,68 @@ public final class Configuration implements Serializable, EventLogger, Minecraft
         this.syncServerWorld = syncServerWorld;
     }
 
+    /** The world on the server that was pulled the last time, or {@code null} if that has not been done yet. */
+    public synchronized String getSyncPulledWorld() {
+        return syncPulledWorld;
+    }
+
+    /** The part of the world that was pulled the last time, or {@code null} if it was all of it. */
+    public synchronized String getSyncPulledArea() {
+        return syncPulledArea;
+    }
+
+    public synchronized void setSyncPulled(String world, String area) {
+        syncPulledWorld = world;
+        syncPulledArea = area;
+        final Map<String, String> entry = createSyncEntry(world, area);
+        final List<Map<String, String>> entries = getSyncRecentWorlds();
+        entries.removeIf(existingEntry -> isSameSyncEntry(existingEntry, entry));
+        entries.add(0, entry);
+        while (entries.size() > 12) {
+            entries.remove(entries.size() - 1);
+        }
+        syncRecentWorlds = entries;
+    }
+
+    /**
+     * Get the worlds that were pulled from servers, most recent first. Every one has an {@code address}, a {@code key}, a
+     * {@code world} and a {@code time}, and an {@code area} if only part of it was pulled.
+     *
+     * @return A copy of the list.
+     */
+    public synchronized List<Map<String, String>> getSyncRecentWorlds() {
+        final List<Map<String, String>> entries = new ArrayList<>();
+        if (syncRecentWorlds != null) {
+            entries.addAll(syncRecentWorlds);
+        } else if ((syncPulledWorld != null) && (syncServerAddress != null)) {
+            // Pulled before this list existed
+            entries.add(createSyncEntry(syncPulledWorld, syncPulledArea));
+        }
+        return entries;
+    }
+
+    public synchronized void removeSyncRecentWorld(Map<String, String> entry) {
+        final List<Map<String, String>> entries = getSyncRecentWorlds();
+        entries.removeIf(existingEntry -> isSameSyncEntry(existingEntry, entry));
+        syncRecentWorlds = entries;
+    }
+
+    private Map<String, String> createSyncEntry(String world, String area) {
+        final Map<String, String> entry = new HashMap<>();
+        entry.put("address", syncServerAddress);
+        entry.put("key", syncServerKey);
+        entry.put("world", world);
+        if (area != null) {
+            entry.put("area", area);
+        }
+        entry.put("time", Long.toString(System.currentTimeMillis()));
+        return entry;
+    }
+
+    private static boolean isSameSyncEntry(Map<String, String> entry, Map<String, String> otherEntry) {
+        return Objects.equals(entry.get("address"), otherEntry.get("address")) && Objects.equals(entry.get("world"), otherEntry.get("world")) && Objects.equals(entry.get("area"), otherEntry.get("area"));
+    }
+
     /** How far to show the terrain in the 3D view, in blocks. */
     public synchronized int getThreeDeeViewDistance() {
         return (threeDeeViewDistance != null) ? threeDeeViewDistance : 2000;
@@ -1480,7 +1542,9 @@ public final class Configuration implements Serializable, EventLogger, Minecraft
     // Settings of the 3D view, or null for the defaults
     private Integer threeDeeViewDistance, threeDeeQuality;
     private Boolean threeDeeTextures, threeDeeShadows, threeDeeGraphicsCard, threeDeeExistingPlants, threeDeeExistingBuildings, threeDeeExistingCaves, threeDeeExistingCaveShapes, threeDeeOrbiting, threeDeeCameraShared, syncLive;
-    private String syncServerAddress, syncServerKey, syncServerWorld, threeDeeCameraName;
+    private String syncServerAddress, syncServerKey, syncServerWorld, syncPulledWorld, syncPulledArea, threeDeeCameraName;
+    /** Only contains standard classes, so that older versions can still read the configuration. */
+    private List<Map<String, String>> syncRecentWorlds;
 
     /**
      * The acceleration type is only stored here at runtime. It is saved to disk

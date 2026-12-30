@@ -22,6 +22,7 @@ import org.pepsoft.worldpainter.plugins.Plugin;
 import org.pepsoft.worldpainter.plugins.WPPluginManager;
 import org.pepsoft.worldpainter.update.Updater;
 import org.pepsoft.worldpainter.util.BetterAction;
+import org.pepsoft.worldpainter.util.ProgressDialogFitter;
 import org.pepsoft.worldpainter.util.WindowsTaskbar;
 import org.pepsoft.worldpainter.vo.EventVO;
 import org.slf4j.LoggerFactory;
@@ -466,8 +467,13 @@ public class Main {
             // Don't paint values above sliders in GTK look and feel
             UIManager.put("Slider.paintValue", Boolean.FALSE);
 
+            ProgressDialogFitter.install();
             WindowsTaskbar.install();
             final App app = App.getInstance();
+            final boolean showStartScreen = (world != null) && App.isShowStartScreenAtStart();
+            if (showStartScreen) {
+                app.showStartScreen();
+            }
             app.setVisible(true);
             // Swing quirk:
             if (myConfig.isMaximised() && (System.getProperty("org.pepsoft.worldpainter.size") == null)) {
@@ -497,6 +503,10 @@ public class Main {
                     // On a Mac we may be doing this unnecessarily because we may be opening a .world file, but it has
                     // proven difficult to detect that. TODO
                     app.setWorld(world, true);
+                    if (showStartScreen) {
+                        // Opening the default world has closed it
+                        app.showStartScreen();
+                    }
                 } else if ((! autosaveInhibited) && myConfig.isAutosaveEnabled() && autosaveFile.isFile()) {
                     logger.info("Recovering autosaved world");
                     app.open(autosaveFile);

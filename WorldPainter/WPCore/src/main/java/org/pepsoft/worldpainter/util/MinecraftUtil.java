@@ -9,6 +9,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.File;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  *
@@ -79,6 +81,38 @@ public class MinecraftUtil {
             }
         }
         return null;
+    }
+
+    /**
+     * Get the directories in which Prism Launcher keeps the libraries it has downloaded, which include the original
+     * Minecraft jars. Only existing directories are returned.
+     */
+    public static List<File> findPrismLauncherLibraries() {
+        final List<File> candidates = new ArrayList<>();
+        final File home = new File(System.getProperty("user.home"));
+        if (SystemUtils.isWindows()) {
+            final String appData = System.getenv("APPDATA");
+            if (appData != null) {
+                candidates.add(new File(appData, "PrismLauncher"));
+            }
+        } else if (SystemUtils.isMac()) {
+            candidates.add(new File(home, "Library/Application Support/PrismLauncher"));
+        } else {
+            final String dataHome = System.getenv("XDG_DATA_HOME");
+            if ((dataHome != null) && (! dataHome.isEmpty())) {
+                candidates.add(new File(dataHome, "PrismLauncher"));
+            }
+            candidates.add(new File(home, ".local/share/PrismLauncher"));
+            candidates.add(new File(home, ".var/app/org.prismlauncher.PrismLauncher/data/PrismLauncher"));
+        }
+        final List<File> directories = new ArrayList<>();
+        for (File candidate: candidates) {
+            final File directory = new File(candidate, "libraries");
+            if (directory.isDirectory() && (! directories.contains(directory))) {
+                directories.add(directory);
+            }
+        }
+        return directories;
     }
 
     public static String blocksToWalkingTime(int blocks) {

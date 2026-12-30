@@ -66,18 +66,23 @@ final class BlockShapes {
             return THIN_POST;
         } else if (name.endsWith("chest")) {
             return CHEST;
+        } else if (name.endsWith("_shelf")) {
+            return SHELF + getFacing(material);
+        } else if (name.endsWith("_golem_statue")) {
+            return STATUE;
         } else if (name.endsWith("_bed")) {
             return BED;
         } else if (name.endsWith("_path") || name.endsWith("farmland")) {
             return PATH;
         } else if (name.endsWith("candle") || name.endsWith("_sign") || name.endsWith("_banner") || name.endsWith("lever") || name.endsWith("_button")
-                || name.endsWith(":bamboo") || name.endsWith("dripstone")) {
+                || name.endsWith(":bamboo") || name.endsWith("dripstone") || name.endsWith(":icicle") || name.endsWith("sulfur_spike")) {
             return POST;
         } else if (name.endsWith("cactus") || name.endsWith("melon") || name.endsWith("pumpkin") || material.isNamed(MC_LAVA)) {
             return CUBE;
         } else if (FLOWERS.contains(name) || name.endsWith("_tulip")) {
             return FLOWER;
-        } else if (material.vegetation || material.insubstantial || name.endsWith("_sapling") || name.endsWith("vine") || name.endsWith("vines")) {
+        } else if (material.vegetation || material.insubstantial || name.endsWith("_sapling") || name.endsWith("vine") || name.endsWith("vines")
+                || name.endsWith("ice_crystal") || name.endsWith("red_shrub") || name.endsWith("shelf_mushroom")) {
             return PLANT;
         } else {
             return CUBE;
@@ -129,7 +134,8 @@ final class BlockShapes {
 
     static final int CUBE = 1, LEAVES = 2, PLANT = 3, FLOWER = 8;
     private static final int POST = 4, LOWER_HALF = 5, UPPER_HALF = 6, SNOW = 10, STAIRS = 20, FENCE = 60, PANE = 80, WALL = 100,
-            PANEL = 132, HATCH = 140, HATCH_TOP = 141, CHEST = 142, BED = 143, PATH = 144, GATE = 145, TORCH = 150, LANTERN = 151, THIN_POST = 152, SHEETS = 160;
+            PANEL = 132, HATCH = 140, HATCH_TOP = 141, CHEST = 142, BED = 143, PATH = 144, GATE = 145, TORCH = 150, LANTERN = 151, THIN_POST = 152, SHEETS = 160,
+            SHELF = 180, STATUE = 184;
     static final int CARPET = 7;
 
     /**
@@ -140,7 +146,7 @@ final class BlockShapes {
 
     private static final List<String> DIRECTIONS = Arrays.asList("north", "east", "south", "west");
     private static final List<String> STAIR_SHAPES = Arrays.asList("straight", "outer_left", "outer_right", "inner_left", "inner_right");
-    private static final Set<String> FLOWERS = new HashSet<>(Arrays.asList("minecraft:dandelion", "minecraft:poppy", "minecraft:blue_orchid",
+    private static final Set<String> FLOWERS = new HashSet<>(Arrays.asList("minecraft:dandelion", "minecraft:golden_dandelion", "minecraft:poppy", "minecraft:blue_orchid",
             "minecraft:allium", "minecraft:azure_bluet", "minecraft:oxeye_daisy", "minecraft:cornflower", "minecraft:lily_of_the_valley",
             "minecraft:wither_rose", "minecraft:torchflower", "minecraft:red_mushroom", "minecraft:brown_mushroom"));
 
@@ -157,11 +163,13 @@ final class BlockShapes {
         define(TORCH, box(7, 7, 0, 9, 9, 10));
         define(LANTERN, box(5, 5, 0, 11, 11, 9));
         define(THIN_POST, box(7, 7, 0, 9, 9, 16));
+        define(STATUE, box(4, 4, 0, 12, 12, 15));
         for (int i = 0; i < 7; i++) {
             define(SNOW + i, box(0, 0, 0, 16, 16, (i + 1) * 2));
         }
         for (int i = 0; i < 4; i++) {
             define(PANEL + i, turn(box(0, 0, 0, 16, 3, 16), i));
+            define(SHELF + i, turn(box(0, 13, 0, 16, 16, 16), i), turn(box(0, 11, 0, 16, 13, 4), i), turn(box(0, 11, 12, 16, 13, 16), i));
             for (int half = 0; half < 2; half++) {
                 final int bottom = (half == 0) ? 8 : 0, top = bottom + 8;
                 final double[] slab = box(0, 0, 8 - bottom, 16, 16, 16 - bottom);

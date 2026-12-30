@@ -17,7 +17,7 @@ The `WorldPainterSync` directory is a separate Maven project, which needs a Java
 ## Make a release
 WorldPainter looks at the latest release on GitHub to see whether there is an update, so:
 
-1. Increase `evil.release` in `WorldPainter/pom.xml`, and build WorldPainter.
+1. Increase `evil.release` in `WorldPainter/pom.xml`, and build WorldPainter. If pulling the same map from a server now gives a different result, also change `VERSION` in `PullCache.java`.
 2. Create the package for Windows from that of the previous release: `python3 packaging/windows/package.py <previous WorldPainter-Windows.zip> <new WorldPainter-Windows.zip>`
 3. Create a release on GitHub with the tag `v` followed by the same version number (for instance `v1.0.1`), and add the package to it. It must be called `WorldPainter-Windows.zip`. The description of the release is shown to users as what is new.
 

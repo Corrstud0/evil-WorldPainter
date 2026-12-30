@@ -188,6 +188,11 @@ final class BlockTextures {
             modelName = (String) model.get("parent");
         }
 
+        if (material.name.endsWith("_shelf")) {
+            // Its texture contains all sides next to each other. Use the one of the wood it is made of instead
+            elements = null;
+        }
+
         String northSouth = getTexture(elements, variables, "north", "south"), eastWest = getTexture(elements, variables, "west", "east");
         String top = getTexture(elements, variables, "up"), bottom = getTexture(elements, variables, "down");
         String any = null;

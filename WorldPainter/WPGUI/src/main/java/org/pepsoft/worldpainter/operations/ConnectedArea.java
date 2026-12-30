@@ -20,9 +20,9 @@ import static org.pepsoft.worldpainter.Constants.*;
  * An area of columns that are connected to each other and at about the same height. Every column of the area has the same
  * area, so it does not matter from which one it is determined.
  */
-final class ConnectedArea {
-    private ConnectedArea() {
-        // Use find()
+class ConnectedArea {
+    ConnectedArea() {
+        // Do nothing
     }
 
     /**
@@ -70,6 +70,14 @@ final class ConnectedArea {
             }
         }
         return area;
+    }
+
+    /**
+     * Add a column that is not part of the area yet.
+     */
+    final void add(int x, int y) {
+        parts.computeIfAbsent(new Point(x >> TILE_SIZE_BITS, y >> TILE_SIZE_BITS), coords -> new Part(coords.x, coords.y)).columns.set(getIndex(x & TILE_SIZE_MASK, y & TILE_SIZE_MASK));
+        count++;
     }
 
     boolean contains(int x, int y) {

@@ -226,6 +226,13 @@ abstract class ServerDialog extends WorldPainterDialog {
      * Perform a task in the background while showing its progress. If it fails the reason is shown.
      */
     final <T> Result<T> execute(String name, ProgressDialog.Option option, Task<T> task) {
+        return execute(this, getTitle(), name, option, task);
+    }
+
+    /**
+     * Perform a task in the background while showing its progress. If it fails the reason is shown.
+     */
+    static <T> Result<T> execute(Window parent, String title, String name, ProgressDialog.Option option, Task<T> task) {
         final ProgressTask<Result<T>> progressTask = new ProgressTask<Result<T>>() {
             @Override
             public String getName() {
@@ -247,9 +254,9 @@ abstract class ServerDialog extends WorldPainterDialog {
                 }
             }
         };
-        final Result<T> result = (option != null) ? ProgressDialog.executeTask(this, progressTask, option) : ProgressDialog.executeTask(this, progressTask);
+        final Result<T> result = (option != null) ? ProgressDialog.executeTask(parent, progressTask, option) : ProgressDialog.executeTask(parent, progressTask);
         if ((result != null) && (result.error != null)) {
-            beepAndShowError(this, result.error, getTitle());
+            beepAndShowError(parent, result.error, title);
         }
         return result;
     }
