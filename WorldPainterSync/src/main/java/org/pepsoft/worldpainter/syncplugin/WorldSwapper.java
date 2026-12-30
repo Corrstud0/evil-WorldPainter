@@ -469,6 +469,8 @@ final class WorldSwapper {
     }
 
     private Map<UUID, Location> evacuate(World world) {
+        // Otherwise they would come back in the air, at the camera
+        plugin.getSpectators().clear();
         final Map<UUID, Location> players = new HashMap<>();
         final Location refuge = Bukkit.getWorlds().get(0).getSpawnLocation().add(0.5, 0, 0.5);
         for (Player player: new ArrayList<>(world.getPlayers())) {

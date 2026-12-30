@@ -15,11 +15,13 @@ import org.pepsoft.worldpainter.ColourScheme;
 import org.pepsoft.worldpainter.Configuration;
 import org.pepsoft.worldpainter.Dimension;
 import org.pepsoft.worldpainter.Tile;
+import org.pepsoft.worldpainter.World2;
 import org.pepsoft.worldpainter.biomeschemes.CustomBiomeManager;
 import org.pepsoft.worldpainter.layers.Layer;
 import org.pepsoft.worldpainter.operations.Operation;
 import org.pepsoft.worldpainter.sync.CameraSender;
 import org.pepsoft.worldpainter.sync.ExistingMap;
+import org.pepsoft.worldpainter.sync.ServerView;
 import org.pepsoft.worldpainter.threedeeview.Tile3DRenderer.LayerVisibilityMode;
 import org.pepsoft.worldpainter.util.BetterAction;
 import org.pepsoft.worldpainter.util.ImageUtils;
@@ -176,6 +178,20 @@ public class ThreeDeeFrame extends JFrame implements WindowListener {
                 toolsButton.doClick(0);
             }
         });
+        actionMap.put("goToCave", new AbstractAction() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                goToCave();
+            }
+        });
+        actionMap.put("chat", new AbstractAction() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                if (isChatAvailable()) {
+                    perspectiveView.openChat();
+                }
+            }
+        });
         actionMap.put("undo", createToolsAction(App.getInstance()::getUndoAction));
         actionMap.put("redo", createToolsAction(App.getInstance()::getRedoAction));
 
@@ -186,6 +202,8 @@ public class ThreeDeeFrame extends JFrame implements WindowListener {
         inputMap.put(KeyStroke.getKeyStroke('0'), "resetZoom");
         inputMap.put(KeyStroke.getKeyStroke('+'), "zoomIn");
         inputMap.put(KeyStroke.getKeyStroke(KeyEvent.VK_T, 0), "useTools");
+        inputMap.put(KeyStroke.getKeyStroke(KeyEvent.VK_C, 0), "goToCave");
+        inputMap.put(KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, 0), "chat");
         final int commandMask = Toolkit.getDefaultToolkit().getMenuShortcutKeyMask();
         inputMap.put(KeyStroke.getKeyStroke(KeyEvent.VK_Z, commandMask), "undo");
         inputMap.put(KeyStroke.getKeyStroke(KeyEvent.VK_Y, commandMask), "redo");
@@ -199,11 +217,13 @@ public class ThreeDeeFrame extends JFrame implements WindowListener {
         
         addWindowListener(this);
         cameraSender.setEnabled(Configuration.getInstance().isThreeDeeCameraShared());
+        serverView.start();
     }
 
     @Override
     public void dispose() {
         cameraSender.setEnabled(false);
+        serverView.stop();
         super.dispose();
     }
 
@@ -307,12 +327,23 @@ public class ThreeDeeFrame extends JFrame implements WindowListener {
             updateHelp();
         });
         menu.add(orbitItem);
+        final JCheckBoxMenuItem cavePreviewItem = new JCheckBoxMenuItem("Preview caves", config.isThreeDeeCavePreview());
+        cavePreviewItem.setToolTipText("Show the caves that WorldPainter will make when you export or merge, from the Caves, Caverns, Chasms and Custom Cave/Tunnel layers. Loading takes longer");
+        cavePreviewItem.addActionListener(e -> {
+            config.setThreeDeeCavePreview(cavePreviewItem.isSelected());
+            perspectiveView.refresh();
+        });
+        menu.add(cavePreviewItem);
+        final JMenuItem caveItem = new JMenuItem("Go to the nearest cave (C)");
+        caveItem.setToolTipText("Move the camera into the nearest cave that is shown. Use it again to go to another one");
+        caveItem.addActionListener(e -> goToCave());
+        menu.add(caveItem);
         final boolean cameraSupported = (dimension != null) && dimension.getAnchor().equals(NORMAL_DETAIL) && CameraSender.isSupported(dimension.getWorld());
         final JCheckBoxMenuItem cameraItem = new JCheckBoxMenuItem("Show my camera on the server" + ((config.isThreeDeeCameraShared() && cameraSupported && (cameraProblem != null)) ? " (not working)" : ""), config.isThreeDeeCameraShared());
         // It can always be turned off
         cameraItem.setEnabled(cameraSupported || config.isThreeDeeCameraShared());
         cameraItem.setToolTipText(! cameraSupported ? "Only for the surface of a world that was pulled from the server, or sent to it"
-                : ((config.isThreeDeeCameraShared() && (cameraProblem != null)) ? cameraProblem.replace('\n', ' ') : "Players on the server see a camera where you are in the 3D view, and can go to it with /wpcamera"));
+                : ((config.isThreeDeeCameraShared() && (cameraProblem != null)) ? cameraProblem.replace('\n', ' ') : "Players on the server see a camera where you are in the 3D view, can go to it with /wpcamera and look through it with /wpspectate"));
         cameraItem.addActionListener(e -> {
             config.setThreeDeeCameraShared(cameraItem.isSelected());
             cameraProblem = null;
@@ -320,11 +351,32 @@ public class ThreeDeeFrame extends JFrame implements WindowListener {
             cameraSender.setEnabled(cameraItem.isSelected());
         });
         menu.add(cameraItem);
+        final String serverProblem = cameraSupported ? serverView.getProblem() : null;
+        final JCheckBoxMenuItem playersItem = new JCheckBoxMenuItem("Players and other cameras on the server" + ((config.isThreeDeePlayers() && (serverProblem != null)) ? " (not working)" : ""), config.isThreeDeePlayers());
+        playersItem.setEnabled(cameraSupported);
+        playersItem.setToolTipText(! cameraSupported ? "Only for the surface of a world that was pulled from the server, or sent to it"
+                : ((serverProblem != null) ? serverProblem.replace('\n', ' ') : "Show where the players are in this world on the server, and the cameras of others who use WorldPainter"));
+        playersItem.addActionListener(e -> {
+            config.setThreeDeePlayers(playersItem.isSelected());
+            serverView.update();
+        });
+        menu.add(playersItem);
+        final JCheckBoxMenuItem chatItem = new JCheckBoxMenuItem("Chat of the server" + ((config.isThreeDeeChat() && (serverProblem != null)) ? " (not working)" : ""), config.isThreeDeeChat());
+        chatItem.setEnabled(cameraSupported);
+        chatItem.setToolTipText(! cameraSupported ? "Only for the surface of a world that was pulled from the server, or sent to it"
+                : ((serverProblem != null) ? serverProblem.replace('\n', ' ') : "Show what is said on the server. Press Enter in the 3D view to say something"));
+        chatItem.addActionListener(e -> {
+            config.setThreeDeeChat(chatItem.isSelected());
+            serverView.update();
+            updateHelp();
+            perspectiveView.repaint();
+        });
+        menu.add(chatItem);
         final String cameraName = config.getThreeDeeCameraName();
-        final JMenuItem cameraNameItem = new JMenuItem((cameraName != null) ? ("Name of my camera: " + cameraName + "...") : "Name of my camera...");
-        cameraNameItem.setToolTipText("Shown above your camera on the server. Players can go to it with /wpcamera and this name");
+        final JMenuItem cameraNameItem = new JMenuItem((cameraName != null) ? ("My name on the server: " + cameraName + "...") : "My name on the server...");
+        cameraNameItem.setToolTipText("Shown above your camera and with what you say. Players can use this name with /wpcamera and /wpspectate");
         cameraNameItem.addActionListener(e -> {
-            final String name = (String) JOptionPane.showInputDialog(this, "The name that players on the server see above your camera.\nLetters, digits, spaces and _ . - (at most " + CameraSender.MAX_NAME_LENGTH + "). Leave it empty for no name.\nThis needs version 1.6.0 or later of the WorldPainterSync plugin.", "Name of My Camera", JOptionPane.PLAIN_MESSAGE, null, null, (cameraName != null) ? cameraName : "");
+            final String name = (String) JOptionPane.showInputDialog(this, "The name that players on the server see above your camera,\nand in front of what you say in the chat.\nLetters, digits, spaces and _ . - (at most " + CameraSender.MAX_NAME_LENGTH + "). Leave it empty for no name.\nThis needs version 1.6.0 or later of the WorldPainterSync plugin.", "My Name on the Server", JOptionPane.PLAIN_MESSAGE, null, null, (cameraName != null) ? cameraName : "");
             if (name != null) {
                 final String cleanName = CameraSender.cleanName(name);
                 config.setThreeDeeCameraName(cleanName.isEmpty() ? null : cleanName);
@@ -406,6 +458,7 @@ public class ThreeDeeFrame extends JFrame implements WindowListener {
             if (coords != null) {
                 perspectiveView.moveTo(coords.x, coords.y);
             }
+            perspectiveView.setServerView(serverView);
             viewContainer.add(perspectiveView, BorderLayout.CENTER);
             updateTools();
         }
@@ -433,13 +486,24 @@ public class ThreeDeeFrame extends JFrame implements WindowListener {
         }
     }
 
+    private boolean isChatAvailable() {
+        return (perspectiveView != null) && Configuration.getInstance().isThreeDeeChat() && CameraSender.isSupported(perspectiveView.getServerWorld());
+    }
+
+    private void goToCave() {
+        if ((perspectiveView != null) && (! perspectiveView.goToCave())) {
+            Toolkit.getDefaultToolkit().beep();
+        }
+    }
+
     private void updateHelp() {
+        final String chatHelp = isChatAvailable() ? "   |   Enter - Chat" : "";
         if ((! isometric) && toolsButton.isSelected()) {
-            helpLabel.setText("LMB - Use tool   |   RMB - Opposite   |   MMB - Look   |   T - Tools off   |   Ctrl+Wheel - Brush size   |   Wheel - Zoom   |   WASD - Fly   |   Q/E - Down/Up   |   Shift - Faster");
+            helpLabel.setText("LMB - Use tool   |   RMB - Opposite   |   MMB - Look   |   T - Tools off   |   Ctrl+Wheel - Brush size, or height of a build   |   Wheel - Zoom   |   WASD - Fly   |   Q/E - Down/Up   |   Shift - Faster" + chatHelp);
             helpLabel.setToolTipText(helpLabel.getText());
             return;
         }
-        helpLabel.setText(isometric ? "Drag - Move   |   Wheel - Zoom" : ((Configuration.getInstance().isThreeDeeOrbiting() ? "LMB - Orbit" : "LMB - Look") + "   |   RMB - Move   |   Wheel - Zoom   |   WASD - Fly   |   Q/E - Down/Up   |   Shift - Faster   |   T - Use tools"));
+        helpLabel.setText(isometric ? "Drag - Move   |   Wheel - Zoom" : ((Configuration.getInstance().isThreeDeeOrbiting() ? "LMB - Orbit" : "LMB - Look") + "   |   RMB - Move   |   Wheel - Zoom   |   WASD - Fly   |   Q/E - Down/Up   |   Shift - Faster   |   T - Use tools" + chatHelp));
         // It may not fit
         helpLabel.setToolTipText(helpLabel.getText());
     }
@@ -860,6 +924,32 @@ public class ThreeDeeFrame extends JFrame implements WindowListener {
         final PerspectiveView view = perspectiveView;
         return (view != null) ? view.getServerCamera() : null;
     }, this::cameraStatusChanged);
+    private final ServerView serverView = new ServerView(new ServerView.Host() {
+        @Override
+        public World2 getWorld() {
+            final PerspectiveView view = perspectiveView;
+            return (view != null) ? view.getServerWorld() : null;
+        }
+
+        @Override
+        public String getCameraId() {
+            return cameraSender.getId();
+        }
+
+        @Override
+        public boolean isVisible() {
+            return isShowing() && ((getExtendedState() & ICONIFIED) == 0);
+        }
+
+        @Override
+        public void updated() {
+            SwingUtilities.invokeLater(() -> {
+                if (perspectiveView != null) {
+                    perspectiveView.updateServerView();
+                }
+            });
+        }
+    });
     /** Why the camera is not shown on the server, if it should be. */
     private String cameraProblem;
     /** Whether the user has just turned it on, and should be told whether that worked. */

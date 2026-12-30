@@ -1,0 +1,109 @@
+package org.pepsoft.worldpainter.syncplugin;
+
+import org.bukkit.Bukkit;
+import org.bukkit.GameMode;
+import org.bukkit.Location;
+import org.bukkit.attribute.Attribute;
+import org.bukkit.attribute.AttributeInstance;
+import org.bukkit.entity.Player;
+import org.bukkit.metadata.MetadataValue;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Properties;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * Tells WorldPainter where the players are. Their locations are only collected while a 3D view is asking for them.
+ */
+final class Players {
+    Players(SyncPlugin plugin) {
+        this.plugin = plugin;
+    }
+
+    /**
+     * Collect the locations. Has to be invoked regularly, on the main thread.
+     */
+    void tick() {
+        if ((! requested) || (System.nanoTime() - lastRequest > MAX_AGE)) {
+            requested = false;
+            players = Map.of();
+            return;
+        }
+        final Map<String, List<PlayerInfo>> newPlayers = new HashMap<>();
+        if (plugin.getConfig().getBoolean("show-players", true)) {
+            for (Player player: Bukkit.getOnlinePlayers()) {
+                if (plugin.getSpectators().isSpectating(player)) {
+                    // They would be in front of that camera, and in the way in the 3D view
+                    continue;
+                }
+                // Set by the plugins with which moderators can hide themselves
+                if (player.getMetadata("vanished").stream().noneMatch(MetadataValue::asBoolean)) {
+                    newPlayers.computeIfAbsent(player.getWorld().getName(), key -> new ArrayList<>()).add(new PlayerInfo(describe(player), getScale(player)));
+                }
+            }
+        }
+        players = newPlayers;
+    }
+
+    private static String describe(Player player) {
+        final Location location = player.getLocation();
+        final Posture posture;
+        if (player.getGameMode() == GameMode.SPECTATOR) {
+            posture = Posture.SPECTATING;
+        } else if (player.isInsideVehicle()) {
+            posture = Posture.SITTING;
+        } else {
+            posture = switch (player.getPose()) {
+                case SNEAKING -> Posture.SNEAKING;
+                case SWIMMING, FALL_FLYING, SPIN_ATTACK, SLEEPING, DYING -> Posture.LYING;
+                default -> Posture.STANDING;
+            };
+        }
+        return round(location.getX()) + " " + round(location.getY()) + " " + round(location.getZ()) + " " + round(player.getBodyYaw()) + " " + round(location.getYaw()) + " " + round(location.getPitch()) + " " + posture + " " + player.getName();
+    }
+
+    /** How large a player is compared to normal, including the effects of items and so on. */
+    private static double getScale(Player player) {
+        final AttributeInstance scale = player.getAttribute(Attribute.SCALE);
+        // Small players can be 0.0625, so more precise than the locations
+        return (scale != null) ? (Math.round(scale.getValue() * 10000) / 10000.0) : 1.0;
+    }
+
+    /**
+     * Report where the players in a world are. May be invoked on any thread.
+     */
+    void describe(String world, Properties response) {
+        lastRequest = System.nanoTime();
+        requested = true;
+        final List<PlayerInfo> list = players.getOrDefault(world, List.of());
+        for (int i = 0; i < list.size(); i++) {
+            final PlayerInfo player = list.get(i);
+            response.setProperty("player." + i, player.description);
+            if (player.scale != 1.0) {
+                // Separate, because versions of WorldPainter that don't know it would take it for a part of the name
+                response.setProperty("player." + i + ".scale", Double.toString(player.scale));
+            }
+        }
+        response.setProperty("players", Integer.toString(list.size()));
+    }
+
+    static double round(double value) {
+        return Math.round(value * 100) / 100.0;
+    }
+
+    private final SyncPlugin plugin;
+    /** The players in each world. Replaced, never changed. */
+    private volatile Map<String, List<PlayerInfo>> players = Map.of();
+    private volatile boolean requested;
+    private volatile long lastRequest;
+
+    /** In nanoseconds. */
+    private static final long MAX_AGE = TimeUnit.SECONDS.toNanos(10);
+
+    private record PlayerInfo(String description, double scale) {}
+
+    private enum Posture {STANDING, SNEAKING, SITTING, LYING, SPECTATING}
+}

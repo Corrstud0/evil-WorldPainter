@@ -35,6 +35,7 @@ import org.slf4j.LoggerFactory;
 
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
+import javax.swing.SwingUtilities;
 import java.awt.*;
 import java.io.*;
 import java.net.*;
@@ -54,6 +55,7 @@ import java.util.zip.ZipInputStream;
 import java.util.zip.ZipOutputStream;
 
 import static java.util.Collections.singleton;
+import static java.util.stream.Collectors.toList;
 import static org.pepsoft.minecraft.Constants.DEFAULT_WATER_LEVEL;
 import static org.pepsoft.worldpainter.Constants.*;
 import static org.pepsoft.worldpainter.DefaultPlugin.ATTRIBUTE_EXPORT_DATA_VERSION;
@@ -262,13 +264,22 @@ final class SyncClient {
             final boolean pulledFromHere = serverWorld.equals(world.getAttribute(ATTRIBUTE_PULLED_FROM).orElse(null));
             if (area == null) {
                 if (pulledFromHere) {
-                    // Nothing of what was there when it was pulled is left
+                    // Nothing of what was there when it was pulled is left, so anything that was moved is ignored too
                     ExistingMap.remove(world);
                 }
                 setOrigin(world, serverWorld, client, result.getProperty("time"), null);
             } else {
                 if (pulledFromHere && (existingMap != null)) {
                     existingMap.replace(world, getChunks(world, area)).store(world);
+                    SwingUtilities.invokeLater(() -> {
+                        // What was moved from or to there is gone
+                        final Dimension dimension = world.getDimension(NORMAL_DETAIL);
+                        final Builds builds = Builds.get(dimension);
+                        final List<Builds.Build> replacedBuilds = builds.list.stream().filter(build -> build.getChangedChunks().stream().anyMatch(coords -> area.contains(coords.x, coords.y))).collect(toList());
+                        if (! replacedBuilds.isEmpty()) {
+                            builds.without(replacedBuilds).store(dimension);
+                        }
+                    });
                 }
                 if (! sameOrigin) {
                     setOrigin(world, serverWorld, client, result.getProperty("time"), area);
@@ -348,25 +359,56 @@ final class SyncClient {
      * @param camera The location and direction, as a query.
      */
     void showCamera(String serverWorld, String id, String camera) throws SyncException {
-        final String path = "/wpsync/camera/" + encode(serverWorld) + "?client=" + id + "&" + camera;
+        repeat("POST", "/wpsync/camera/" + encode(serverWorld) + "?client=" + id + "&" + camera, CAMERA_VERSION);
+    }
+
+    /**
+     * Get where the players and cameras are, and what has been said. Has to be invoked on one thread at a time.
+     *
+     * @param query What to get.
+     */
+    Properties getLive(String serverWorld, String query) throws SyncException {
+        return repeat("GET", "/wpsync/live/" + encode(serverWorld) + "?" + query.substring(1), LIVE_VERSION);
+    }
+
+    /**
+     * Say something in the chat of the server.
+     *
+     * @param name The name of the user. May be empty.
+     */
+    void say(String name, String text) throws SyncException {
+        request("POST", "/wpsync/say?name=" + encode(name) + "&text=" + encode(text), null, null, null);
+    }
+
+    /**
+     * Do a request of a type that is repeated often, for which the server provides the next challenge in its response.
+     *
+     * @param version The first version of the plugin that supports it.
+     */
+    private Properties repeat(String method, String path, String version) throws SyncException {
         // They are valid for a minute
-        final String challenge = (System.nanoTime() - cameraChallengeTime < 30_000_000_000L) ? cameraChallenge : null;
-        cameraChallenge = null;
+        final String challenge = (System.nanoTime() - nextChallengeTime < 30_000_000_000L) ? nextChallenge : null;
+        nextChallenge = null;
         final Properties response;
         try {
-            response = (challenge != null) ? send("POST", path, null, null, challenge, null) : request("POST", path, null, null, null);
+            response = (challenge != null) ? send(method, path, null, null, challenge, null) : request(method, path, null, null, null);
         } catch (IOException e) {
             throw translate(e);
         } catch (OperationCancelled e) {
             throw new Cancelled(e);
         } catch (SyncException e) {
-            if ((challenge == null) && (compareVersions(getStatus().getProperty("plugin", "0"), CAMERA_VERSION) < 0)) {
+            if (challenge != null) {
+                // The server doesn't know it any more if the plugin was reloaded, so try again with a new one
+                return repeat(method, path, version);
+            }
+            if (compareVersions(getStatus().getProperty("plugin", "0"), version) < 0) {
                 throw new SyncException(OLD_PLUGIN_MESSAGE);
             }
             throw e;
         }
-        cameraChallenge = response.getProperty("challenge");
-        cameraChallengeTime = System.nanoTime();
+        nextChallenge = response.getProperty("challenge");
+        nextChallengeTime = System.nanoTime();
+        return response;
     }
 
     void hideCamera(String serverWorld, String id) throws SyncException {
@@ -574,6 +616,9 @@ final class SyncClient {
      */
     Merger merge(World2 world, String serverWorld, MergePlanner edits, Properties status, ProgressReceiver progressReceiver) throws SyncException, IOException, OperationCancelled {
         checkCurrent(status);
+        if ((! edits.getBuilds().isEmpty()) && (compareVersions(status.getProperty("plugin"), BUILDS_VERSION) < 0)) {
+            throw new SyncException("To move, copy or delete builds, the server needs version " + BUILDS_VERSION + " or later of the WorldPainterSync plugin.\nInstall the new WorldPainterSync.jar on the server and restart it.");
+        }
         final Merger merger = new Merger(world, edits);
         final Map<String, String> origin = world.getAttribute(ATTRIBUTE_ORIGIN).orElse(null);
         final String query = "?queue=" + UUID.randomUUID() + ((origin != null) ? ("&client=" + origin.get("client")) : "");
@@ -581,7 +626,7 @@ final class SyncClient {
             final Set<Point> remaining = new HashSet<>(edits.getEditedChunks());
             float offset = 0.0f;
             for (int round = 0; (round < MergePlanner.MAX_ROUNDS) && (! remaining.isEmpty()); round++) {
-                final List<Set<Point>> parts = MergePlanner.divide(remaining, round);
+                final List<Set<Point>> parts = (round == 0) ? edits.getParts() : MergePlanner.divide(remaining, round);
                 // If there is only one part nothing can stand on the edge between two
                 final float extent = (parts.size() == 1) ? (1.0f - offset) : ((1.0f - offset) * 0.7f);
                 for (int i = 0; i < parts.size(); i++) {
@@ -639,7 +684,7 @@ final class SyncClient {
             }
 
             final Set<Point> skippedChunks = new HashSet<>();
-            if (planner.chunkCount > 0) {
+            if (planner.hasChanges()) {
                 progressReceiver.setMessage(prefix + "sending the changes to the server");
                 final String id = request("POST", "/wpsync/merge/" + encode(serverWorld) + query, file, getHash(file), new SubProgressReceiver(progressReceiver, 0.7f, 0.1f)).getProperty("id");
                 final Properties status = waitForServer(id, progressReceiver);
@@ -1278,13 +1323,15 @@ final class SyncClient {
 
     private final String baseUrl, key;
     private final int timeout;
-    /** The challenge for the next camera request, if the server has already provided it, and when that was. */
-    private String cameraChallenge;
-    private long cameraChallengeTime;
+    /** The challenge for the next request that is repeated, if the server has already provided it, and when that was. */
+    private String nextChallenge;
+    private long nextChallengeTime;
 
     static final int DEFAULT_PORT = 25580;
     /** The first version of the plugin that can show the camera. */
     private static final String CAMERA_VERSION = "1.5.0";
+    /** The first version of the plugin that can tell where the players are, and what is said. */
+    static final String LIVE_VERSION = "1.9.0";
 
     /** The name of the world on the server from which a world was pulled, if any. */
     static final AttributeKey<String> ATTRIBUTE_PULLED_FROM = new AttributeKey<>("org.pepsoft.worldpainter.sync.pulledFrom");
@@ -1307,6 +1354,8 @@ final class SyncClient {
     private static final Pattern HEADER_NAME = Pattern.compile("header/r\\.-?\\d{1,7}\\.-?\\d{1,7}\\.mca");
     /** The first version of the plugin that can tell which chunks have been saved since an earlier time. */
     private static final String PARTIAL_PULL_VERSION = "1.7.0";
+    /** The first version of the plugin that can move builds. */
+    private static final String BUILDS_VERSION = "1.8.0";
     /** If more than this part of a map is needed, all of it is downloaded. */
     private static final double MAX_CHANGED_PART = 0.7;
     private static final int MAX_QUERY_LENGTH = 6000, MAX_ATTEMPTS = 3;

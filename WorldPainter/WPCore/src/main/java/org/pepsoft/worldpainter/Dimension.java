@@ -2259,6 +2259,9 @@ public class Dimension extends InstanceKeeper implements TileProvider, Serializa
             if (attributes != null) {
                 attributes.remove(key.key);
             }
+            changeNo++;
+            propertyChangeSupport.firePropertyChange(PROPERTY_MANAGED_ATTRIBUTES, null, null);
+            return;
         } else {
             ensureManagedAttributesReadable();
             if (managedAttributes.containsKey(key.key)) {
@@ -2440,9 +2443,19 @@ public class Dimension extends InstanceKeeper implements TileProvider, Serializa
 
     @Override
     public void bufferChanged(BufferKey<?> key) {
-        managedAttributesReadable = false;
-        managedAttributesWritable = false;
+        synchronized (this) {
+            managedAttributesReadable = false;
+            managedAttributesWritable = false;
+            changeNo++;
+        }
+        propertyChangeSupport.firePropertyChange(PROPERTY_MANAGED_ATTRIBUTES, null, null);
     }
+
+    /**
+     * The name of the property change event that is fired when one or more attributes with undo support have changed,
+     * including when that was undone or redone.
+     */
+    public static final String PROPERTY_MANAGED_ATTRIBUTES = "managedAttributes";
 
     void changeAnchorToFloatingFloor() {
         if (anchor.role != CAVE_FLOOR) {

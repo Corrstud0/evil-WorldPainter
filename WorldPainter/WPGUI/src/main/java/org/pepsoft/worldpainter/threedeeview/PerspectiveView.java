@@ -6,13 +6,16 @@ import org.pepsoft.worldpainter.Configuration;
 import org.pepsoft.worldpainter.Dimension;
 import org.pepsoft.worldpainter.Overlay;
 import org.pepsoft.worldpainter.Tile;
+import org.pepsoft.worldpainter.World2;
 import org.pepsoft.worldpainter.biomeschemes.CustomBiomeManager;
 import org.pepsoft.worldpainter.brushes.Brush;
 import org.pepsoft.worldpainter.layers.Layer;
 import org.pepsoft.worldpainter.operations.*;
 import org.pepsoft.worldpainter.selection.CopySelectionOperation;
 import org.pepsoft.worldpainter.sync.CameraSender;
+import org.pepsoft.worldpainter.sync.Builds;
 import org.pepsoft.worldpainter.sync.ExistingMap;
+import org.pepsoft.worldpainter.sync.ServerView;
 import org.pepsoft.worldpainter.threedeeview.PerspectiveRenderer.Camera;
 import org.pepsoft.worldpainter.threedeeview.PerspectiveRenderer.Scene;
 import org.pepsoft.worldpainter.threedeeview.Tile3DRenderer.LayerVisibilityMode;
@@ -27,6 +30,7 @@ import java.awt.geom.AffineTransform;
 import java.awt.geom.Path2D;
 import java.awt.image.BufferedImage;
 import java.awt.image.DataBufferInt;
+import java.beans.PropertyChangeListener;
 import java.lang.management.ManagementFactory;
 import java.lang.management.MemoryPoolMXBean;
 import java.lang.management.MemoryType;
@@ -82,6 +86,7 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
         maxObjectMemory = Runtime.getRuntime().maxMemory() / 6;
         scene = new Scene(0, 0, 0, new TerrainTile[0], dimension.getMinHeight(), tileRadius * TILE_SIZE);
 
+        cavePreview = createCavePreview();
         loadSettings();
 
         setOpaque(true);
@@ -169,8 +174,34 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
     }
 
     /**
-     * Look at the same thing as another view.
+     * Get the world, or {@code null} if this is not the surface of it. May be invoked on any thread.
      */
+    World2 getServerWorld() {
+        return dimension.getAnchor().equals(Dimension.Anchor.NORMAL_DETAIL) ? dimension.getWorld() : null;
+    }
+
+    /**
+     * Show the players, cameras and chat of the server.
+     */
+    void setServerView(ServerView serverView) {
+        serverOverlay = new ServerOverlay(this, renderer, serverView);
+    }
+
+    /**
+     * There is something new to show from the server.
+     */
+    void updateServerView() {
+        if (serverOverlay != null) {
+            serverOverlay.update();
+        }
+    }
+
+    void openChat() {
+        if (serverOverlay != null) {
+            serverOverlay.openChat();
+        }
+    }
+
     /**
      * Get the location and direction of the camera for showing it on a server. May be invoked on any thread.
      *
@@ -184,6 +215,9 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
         return new CameraSender.Camera(dimension.getWorld(), camera.x, camera.z, camera.y, Math.IEEEremainder(Math.toDegrees(camera.yaw) + 180.0, 360.0), -Math.toDegrees(camera.pitch));
     }
 
+    /**
+     * Look at the same thing as another view.
+     */
     void copyCamera(PerspectiveView view) {
         synchronized (cameraLock) {
             final Camera camera = view.camera;
@@ -263,6 +297,8 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
     void refresh() {
         findMissingObjects();
         synchronized (lock) {
+            // The settings of the layers may have been changed
+            cavePreview = createCavePreview();
             settingsVersion++;
             buildingTiles.clear();
             editedTiles.clear();
@@ -301,6 +337,18 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
             lock.notifyAll();
         }
         requestSceneUpdate();
+    }
+
+    /**
+     * Show what has been moved, copied or deleted, or that it was undone.
+     */
+    private void updateBuilds() {
+        final Builds newBuilds = Builds.get(dimension);
+        if (newBuilds != builds) {
+            final Set<Point> tiles = newBuilds.getChangedTiles(builds);
+            builds = newBuilds;
+            refresh(tiles);
+        }
     }
 
     /**
@@ -389,6 +437,12 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
         }
         // While the ground is moving, keep looking at how it was. Otherwise it would be moving towards the camera
         toolScene = scene;
+        if ((tool instanceof PreviewOperation) && (toolScene != null)) {
+            // It may not know the exact location yet
+            final Location location = getLocation(toolScene, e.getPoint());
+            hoverLocation = location;
+            ((PreviewOperation) tool).hover(location, (location != null) ? location.height : null);
+        }
         activeTool = (MouseOrTabletOperation) tool;
         toolButton = e.getButton();
         boolean active = false;
@@ -433,7 +487,7 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
      *
      * @return Its location in world coordinates, or {@code null} if there is no ground there.
      */
-    private Point getLocation(Scene scene, Point location) {
+    private Location getLocation(Scene scene, Point location) {
         final int x = location.x, y = upsideDown ? (getHeight() - 1 - location.y) : location.y;
         final Camera camera = this.camera;
         final double distance = renderer.getDistance(scene, camera, x, y, Math.max(getWidth(), 1), Math.max(getHeight(), 1)) + PerspectiveRenderer.HIGHLIGHT_OFFSET;
@@ -441,7 +495,7 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
             return null;
         }
         final double[] direction = getDirection(camera, x, y);
-        return new Point((int) Math.floor(camera.x + direction[0] * distance), (int) Math.floor(camera.y + direction[1] * distance));
+        return new Location((int) Math.floor(camera.x + direction[0] * distance), (int) Math.floor(camera.y + direction[1] * distance), (int) Math.floor(camera.z + direction[2] * distance));
     }
 
     /**
@@ -456,13 +510,13 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
         final Highlight brushHighlight = this.brushHighlight;
         final Point mouse = mouseHandler.isLooking() ? null : this.mouse;
         final Scene toolScene = this.toolScene;
-        final Point location = ((mouse != null) && ((brushHighlight != null) || (tool instanceof PreviewOperation))) ? getLocation((toolScene != null) ? toolScene : scene, mouse) : null;
+        final Location location = ((mouse != null) && ((brushHighlight != null) || (tool instanceof PreviewOperation))) ? getLocation((toolScene != null) ? toolScene : scene, mouse) : null;
         if (tool instanceof PreviewOperation) {
             if ((mouse != null) && (! Objects.equals(location, hoverLocation))) {
                 hoverLocation = location;
                 SwingUtilities.invokeLater(() -> {
                     if ((this.tool == tool) && (this.mouse != null)) {
-                        ((PreviewOperation) tool).hover(location);
+                        ((PreviewOperation) tool).hover(location, (location != null) ? location.height : null);
                     }
                 });
             }
@@ -481,6 +535,8 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
     public void addNotify() {
         super.addNotify();
         dimension.addDimensionListener(this);
+        builds = Builds.get(dimension);
+        dimension.addPropertyChangeListener(Dimension.PROPERTY_MANAGED_ATTRIBUTES, buildsListener);
         dimension.getTiles().forEach(tile -> tile.addListener(this));
         synchronized (lock) {
             final int session = ++currentSession;
@@ -497,6 +553,9 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
     @Override
     public void removeNotify() {
         pressedKeys.clear();
+        if (serverOverlay != null) {
+            serverOverlay.stop();
+        }
         setMouse(null);
         setTools(null);
         synchronized (lock) {
@@ -519,6 +578,7 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
         requestSceneUpdate();
         dimension.getTiles().forEach(tile -> tile.removeListener(this));
         dimension.removeDimensionListener(this);
+        dimension.removePropertyChangeListener(Dimension.PROPERTY_MANAGED_ATTRIBUTES, buildsListener);
         super.removeNotify();
     }
 
@@ -526,8 +586,12 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
     protected void paintComponent(Graphics g) {
         final Graphics2D g2 = (Graphics2D) g;
         final BufferedImage image;
+        final Scene scene;
+        final Camera camera;
         synchronized (images) {
             image = frame;
+            scene = frameScene;
+            camera = frameCamera;
             paintedImage = image;
         }
         if (image != null) {
@@ -539,6 +603,9 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
             }
             synchronized (images) {
                 paintedImage = null;
+            }
+            if ((serverOverlay != null) && (! upsideDown)) {
+                serverOverlay.paint(g2, scene, camera);
             }
         } else {
             g2.setColor(getBackground());
@@ -655,8 +722,71 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
     }
 
     private double getLowestAboveGround(double x, double y) {
-        final int minHeight = dimension.getMinHeight();
-        return Math.max(dimension.getIntHeightAt((int) Math.floor(x), (int) Math.floor(y), minHeight), minHeight) + 2.5;
+        final int blockX = (int) Math.floor(x), blockY = (int) Math.floor(y), minHeight = dimension.getMinHeight();
+        int height = dimension.getIntHeightAt(blockX, blockY, minHeight);
+        final TerrainTile tile = getTileAt(blockX, blockY);
+        if ((tile != null) && (tile.lod == 0) && (cavePreview != null)) {
+            // A cave may have made a hole in the surface
+            height = Math.min(height, tile.tops[(blockX & TILE_SIZE_MASK) | ((blockY & TILE_SIZE_MASK) << TILE_SIZE_BITS)]);
+        }
+        return Math.max(height, minHeight) + 2.5;
+    }
+
+    /**
+     * Get the tile that is shown at a location, or {@code null} if there is none.
+     */
+    private TerrainTile getTileAt(int blockX, int blockY) {
+        final Scene scene = this.scene;
+        final int tileX = (blockX >> TILE_SIZE_BITS) - scene.tileX, tileY = (blockY >> TILE_SIZE_BITS) - scene.tileY;
+        return ((tileX >= 0) && (tileY >= 0) && (tileX < scene.size) && (tileY < scene.size)) ? scene.tiles[tileX + tileY * scene.size] : null;
+    }
+
+    /**
+     * Move the camera into the nearest cave. If it already is in one, go to another one.
+     *
+     * @return Whether there is one.
+     */
+    boolean goToCave() {
+        synchronized (cameraLock) {
+            final Camera camera = this.camera;
+            final Scene scene = this.scene;
+            final boolean inCave = (camera.z < getLowestAboveGround(camera.x, camera.y)) && isOpen(camera.x, camera.y, camera.z);
+            double bestDistance = Double.MAX_VALUE;
+            double[] best = null;
+            for (int i = 0; i < scene.tiles.length; i++) {
+                final TerrainTile tile = scene.tiles[i];
+                if ((tile == null) || (tile.caveOffsets == null)) {
+                    continue;
+                }
+                final int tileX = (scene.tileX + i % scene.size) << TILE_SIZE_BITS, tileY = (scene.tileY + i / scene.size) << TILE_SIZE_BITS;
+                for (int index = 0; index < tile.caveOffsets.length; index++) {
+                    final int offset = tile.caveOffsets[index];
+                    if (offset < 0) {
+                        continue;
+                    }
+                    final double x = tileX + (index & TILE_SIZE_MASK) + 0.5, y = tileY + (index >> TILE_SIZE_BITS) + 0.5;
+                    final double dx = x - camera.x, dy = y - camera.y;
+                    if (dx * dx + dy * dy >= bestDistance) {
+                        continue;
+                    }
+                    for (int j = 0; j < tile.caves[offset]; j++) {
+                        final int levels = tile.caves[offset + 1 + j * 2], low = (short) levels, high = (levels >> 16) + 1;
+                        final double z = (low + high) / 2.0, distance = dx * dx + dy * dy + (z - camera.z) * (z - camera.z);
+                        if ((high - low >= MIN_CAVE_HEIGHT) && (distance < bestDistance) && ((! inCave) || (distance > OTHER_CAVE_DISTANCE * OTHER_CAVE_DISTANCE))
+                                && (! Double.isNaN(getOpenHeight(x, y, z, 0.0)))) {
+                            bestDistance = distance;
+                            best = new double[] {x, y, z};
+                        }
+                    }
+                }
+            }
+            if (best == null) {
+                return false;
+            }
+            this.camera = new Camera(best[0], best[1], best[2], camera.yaw, 0.0);
+        }
+        requestRender();
+        return true;
     }
 
     /**
@@ -716,9 +846,7 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
      */
     private double[] getOpenSpace(double x, double y, double z) {
         final int blockX = (int) Math.floor(x), blockY = (int) Math.floor(y);
-        final Scene scene = this.scene;
-        final int tileX = (blockX >> TILE_SIZE_BITS) - scene.tileX, tileY = (blockY >> TILE_SIZE_BITS) - scene.tileY;
-        final TerrainTile tile = ((tileX >= 0) && (tileY >= 0) && (tileX < scene.size) && (tileY < scene.size)) ? scene.tiles[tileX + tileY * scene.size] : null;
+        final TerrainTile tile = getTileAt(blockX, blockY);
         final int offset = ((tile != null) && (tile.caveOffsets != null)) ? tile.caveOffsets[(blockX & TILE_SIZE_MASK) | ((blockY & TILE_SIZE_MASK) << TILE_SIZE_BITS)] : -1;
         double[] result = {getLowestAboveGround(x, y) - 1.5, Double.POSITIVE_INFINITY};
         if (offset >= 0) {
@@ -1075,7 +1203,7 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
                 TileObjects objects = TileObjects.EMPTY;
                 try {
                     if (version != objectsVersion) {
-                        objectsBuilder = new TileObjects.Builder(dimension, palette, layerVisibility, hiddenLayers);
+                        objectsBuilder = new TileObjects.Builder(dimension, builds, cavePreview, palette, layerVisibility, hiddenLayers);
                         objectsVersion = version;
                     }
                     final Tile tile = dimension.getTile(coords);
@@ -1110,7 +1238,7 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
             if (loadTerrain) {
                 try {
                     if (version != terrainVersion) {
-                        terrainBuilder = new TerrainTile.Builder(dimension, colourScheme, palette, customBiomeManager, layerVisibility, hiddenLayers);
+                        terrainBuilder = new TerrainTile.Builder(dimension, builds, cavePreview, colourScheme, palette, customBiomeManager, layerVisibility, hiddenLayers);
                         terrainVersion = version;
                     }
                     final Tile tile = dimension.getTile(coords);
@@ -1361,6 +1489,9 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
         if (! (loadedTiles.containsKey(coords) || loadingTiles.contains(coords))) {
             // Not visible yet, so show it as soon as possible
             staleTiles.add(coords);
+            if (itself) {
+                updateCavePreview(coords);
+            }
             return;
         }
         final long now = System.nanoTime() / 1_000_000;
@@ -1368,6 +1499,29 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
         final Edit edit = editedTiles.computeIfAbsent(coords, key -> new Edit((itself && (editedTiles.size() < MAX_FAST_EDITS)) ? (now - EDIT_UPDATE_INTERVAL) : now));
         edit.last = now;
         edit.itself |= itself;
+    }
+
+    /**
+     * Have the caves updated on the tiles around one that has been edited, because they can be longer than a tile.
+     */
+    private void updateCavePreview(Point coords) {
+        if (cavePreview != null) {
+            for (Point otherCoords: cavePreview.tileChanged(coords)) {
+                forgetIncompleteObjects(Collections.singleton(otherCoords));
+                if (loadedObjects.containsKey(otherCoords) || loadingObjects.contains(otherCoords)) {
+                    staleObjects.add(otherCoords);
+                }
+            }
+        }
+    }
+
+    private CavePreview createCavePreview() {
+        return (isCavePreviewEnabled() && CavePreview.hasCaves(dimension)) ? new CavePreview(dimension) : null;
+    }
+
+    private static boolean isCavePreviewEnabled() {
+        final Configuration config = Configuration.getInstance();
+        return (config != null) && config.isThreeDeeCavePreview();
     }
 
     /**
@@ -1393,6 +1547,9 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
             if (untilPause <= 0) {
                 staleTiles.add(coords);
                 nextTiles.addFirst(coords);
+                if (edit.itself) {
+                    updateCavePreview(coords);
+                }
                 forgetIncompleteObjects(Collections.singleton(coords));
                 if (loadedObjects.containsKey(coords) || loadingObjects.contains(coords)) {
                     staleObjects.add(coords);
@@ -1508,11 +1665,16 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
                     final int imageWidth = Math.max((int) (width / divisor), 1), imageHeight = Math.max((int) (height / divisor), 1);
                     final BufferedImage image = getFreeImage(imageWidth, imageHeight);
                     final long start = System.nanoTime();
-                    final boolean completed = render(gpuRenderer, getHighlight(), ((DataBufferInt) image.getRaster().getDataBuffer()).getData(), imageWidth, imageHeight,
+                    // The players are painted over it later, and have to match
+                    final Scene scene = this.scene;
+                    final Camera camera = this.camera;
+                    final boolean completed = render(gpuRenderer, scene, camera, getHighlight(), ((DataBufferInt) image.getRaster().getDataBuffer()).getData(), imageWidth, imageHeight,
                             refine, () -> (refine && (frameVersion != version)) || (session != currentSession));
                     if (completed) {
                         synchronized (images) {
                             frame = image;
+                            frameScene = scene;
+                            frameCamera = camera;
                         }
                         repaint();
                         if (! refine) {
@@ -1540,7 +1702,7 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
     /**
      * Render a frame on the graphics card, or if that is not possible, on the processor.
      */
-    private boolean render(GpuRenderer gpuRenderer, Highlight highlight, int[] buffer, int width, int height, boolean refine, BooleanSupplier cancelled) {
+    private boolean render(GpuRenderer gpuRenderer, Scene scene, Camera camera, Highlight highlight, int[] buffer, int width, int height, boolean refine, BooleanSupplier cancelled) {
         final int samples = refine ? REFINE_SAMPLES[quality] : 1;
         if (graphicsCard && (GpuRenderer.getProblem() == null)) {
             try {
@@ -1621,8 +1783,19 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
 
     @Override
     public void layerDataChanged(Tile tile, Set<Layer> changedLayers) {
+        final boolean cavesChanged = isCavePreviewEnabled() && changedLayers.stream().anyMatch(CavePreview::makesCaves);
+        if (cavesChanged) {
+            synchronized (lock) {
+                if (cavePreview == null) {
+                    // These are the first caves
+                    cavePreview = new CavePreview(dimension);
+                    settingsVersion++;
+                }
+            }
+        }
         for (Layer layer: changedLayers) {
             if ((layerVisibility == SYNC)
+                    || (cavesChanged && CavePreview.makesCaves(layer))
                     || (layer instanceof org.pepsoft.worldpainter.layers.Void)
                     || ((layerVisibility == SURFACE) && (! Tile3DRenderer.DEFAULT_HIDDEN_LAYERS.contains(layer)))) {
                 tileChanged(tile, layer instanceof org.pepsoft.worldpainter.layers.Void);
@@ -1658,6 +1831,9 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
     private volatile boolean gpuTilesMissing;
     private final boolean upsideDown;
     private final int tileRadius, detailRadius, objectRadius;
+    /** What has been moved, copied or deleted of what is on the server. */
+    private volatile Builds builds = Builds.NONE;
+    private final PropertyChangeListener buildsListener = e -> updateBuilds();
     /** The tiles for which it is not known what stands on them on the server. */
     private volatile Set<Point> missingObjects = Collections.emptySet();
     /** The tiles on which there are buildings that were on the server, as far as is known. */
@@ -1699,6 +1875,8 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
     private boolean tilesChanged;
     private long lastSceneUpdate = System.nanoTime() - SCENE_UPDATE_INTERVAL;
     private int settingsVersion;
+    /** Makes the caves that will be exported, or {@code null} if those are not shown. */
+    private volatile CavePreview cavePreview;
     /** How long it takes to load a tile with all details, in milliseconds. */
     private double tileLoadTime = 10.0;
     private volatile int currentSession;
@@ -1709,6 +1887,10 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
     private volatile Camera camera = new Camera(0, 0, 0, DEFAULT_YAW, DEFAULT_PITCH);
     private volatile Scene scene;
     private volatile BufferedImage frame;
+    /** What is on the {@link #frame}. Guarded by {@link #images}. */
+    private Scene frameScene;
+    private Camera frameCamera;
+    private ServerOverlay serverOverlay;
     private volatile int quality = 1;
 
     // The fields for the tools are only changed by the event thread, except where specified otherwise
@@ -1747,9 +1929,25 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
     private static final MemoryPoolMXBean OLD_GENERATION = ManagementFactory.getMemoryPoolMXBeans().stream()
             .filter(pool -> (pool.getType() == MemoryType.HEAP) && pool.getName().contains("Old Gen")).findFirst().orElse(null);
     private static final int LOADER_THREADS = Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors() / 2));
+    /** In blocks. */
+    private static final int MIN_CAVE_HEIGHT = 3, OTHER_CAVE_DISTANCE = 40;
     private static final List<Integer> MOVEMENT_KEYS = Arrays.asList(VK_W, VK_A, VK_S, VK_D, VK_Q, VK_E, VK_SPACE, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT);
     private static final Logger logger = LoggerFactory.getLogger(PerspectiveView.class);
     private static final long serialVersionUID = 1L;
+
+    /** A location that also knows how high it is. */
+    private static final class Location extends Point {
+        Location(int x, int y, int height) {
+            super(x, y);
+            this.height = height;
+        }
+
+        // Only the column matters for equality, because tools that don't look at the height should not be bothered
+
+        final int height;
+
+        private static final long serialVersionUID = 1L;
+    }
 
     /** The connection to the tools in the main window. */
     interface Tools {
@@ -1949,7 +2147,9 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
         @Override
         public void mouseWheelMoved(MouseWheelEvent e) {
             if ((tools != null) && (e.isControlDown() || e.isMetaDown())) {
-                if (e.getWheelRotation() != 0) {
+                if ((e.getWheelRotation() != 0) && (tool instanceof EditBuilds)) {
+                    ((EditBuilds) tool).changeHeight(-e.getWheelRotation());
+                } else if (e.getWheelRotation() != 0) {
                     tools.changeRadius(e.getWheelRotation(), e.isShiftDown());
                     updateTool();
                 }

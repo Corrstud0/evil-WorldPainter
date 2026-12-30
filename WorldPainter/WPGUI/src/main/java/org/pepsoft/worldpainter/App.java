@@ -3391,6 +3391,8 @@ public final class App extends JFrame implements BrushControl,
         toolPanel.add(createButtonForOperation(new RaisePyramid(view)));
         toolPanel.add(createButtonForOperation(new Extrude(view)));
         toolPanel.add(createButtonForOperation(new FillHole(view)));
+        toolPanel.add(createButtonForOperation(new Slope(view)));
+        toolPanel.add(createButtonForOperation(new EditBuilds(view)));
 
         final AbstractButton copySelectionButton = createButtonForOperation(new CopySelectionOperation(view));
         copySelectionButton.setEnabled(selectionState.getValue());

@@ -15,6 +15,7 @@ import org.pepsoft.worldpainter.layers.*;
 import org.pepsoft.worldpainter.layers.groundcover.GroundCoverLayer;
 import org.pepsoft.worldpainter.layers.pockets.UndergroundPocketsLayer;
 import org.pepsoft.worldpainter.layers.tunnel.TunnelLayer;
+import org.pepsoft.worldpainter.sync.Builds.Build;
 import org.pepsoft.worldpainter.sync.ExistingMap.Edits;
 import org.pepsoft.worldpainter.sync.ExistingMap.Landscape;
 import org.pepsoft.worldpainter.sync.ExistingMap.Scan;
@@ -60,6 +61,16 @@ final class MergePlanner {
         whole = null;
         merger = null;
         remaining = Collections.emptySet();
+        final Set<Point> buildChunks = new HashSet<>();
+        for (Build build: Builds.get(dimension).list) {
+            final Set<Point> chunks = build.getChangedChunks();
+            if (chunks.stream().allMatch(coords -> filter.test(coords.x, coords.y))) {
+                builds.add(build);
+                buildChunks.addAll(chunks);
+            } else {
+                otherBuilds.add(build);
+            }
+        }
         final List<TileEdits> allEdits = dimension.getTiles().parallelStream().map(tile -> findEdits(tile, existingMap)).filter(Objects::nonNull).collect(toList());
         for (TileEdits edits: allEdits) {
             voidSkipped |= edits.voidSkipped;
@@ -70,12 +81,22 @@ final class MergePlanner {
                     otherChunks.add(coords);
                 }
             });
-            for (Point coords: edits.lockedChunks) {
+            edits.lockedChunks.forEach((coords, chunkEdits) -> {
                 if (filter.test(coords.x, coords.y)) {
                     lockedChunks.add(coords);
+                    if (buildChunks.contains(coords)) {
+                        // Something in it will change, but not what was edited
+                        final BitSet columns = new BitSet();
+                        for (int column = 0; column < 256; column++) {
+                            columns.set(column, chunkEdits[column] != 0);
+                        }
+                        lockedColumns.put(coords, columns);
+                    }
                 }
-            }
+            });
         }
+        // What was built always stands in a locked chunk. That protects it against changes to the ground, but not against this
+        buildChunks.forEach(coords -> editedChunks.putIfAbsent(coords, new byte[256]));
     }
 
     /**
@@ -95,6 +116,12 @@ final class MergePlanner {
         this.remaining = remaining;
         existingMap = merger.getExistingMap();
         chunks.forEach(coords -> editedChunks.put(coords, getPendingEdits(coords)));
+        for (Build build: whole.builds) {
+            if ((! merger.isFinished(build)) && chunks.containsAll(build.getChangedChunks())) {
+                builds.add(build);
+                sourceChunks.addAll(build.blocks.chunkCoords);
+            }
+        }
         findArea();
     }
 
@@ -173,7 +200,7 @@ final class MergePlanner {
                 }
                 final Point coords = new Point((tile.getX() << 3) | (i & 7), (tile.getY() << 3) | (i >> 3));
                 if (tile.getBitLayerValue(ReadOnly.INSTANCE, chunkX, chunkY)) {
-                    result.lockedChunks.add(coords);
+                    result.lockedChunks.put(coords, edits);
                 } else {
                     result.editedChunks.put(coords, edits);
                 }
@@ -190,6 +217,45 @@ final class MergePlanner {
                 }
             }
         }
+        area.addAll(sourceChunks);
+    }
+
+    /**
+     * Get the parts in which the merge should be done: first what has to be moved, and then everything else.
+     */
+    List<Set<Point>> getParts() {
+        final List<Set<Point>> parts = getBuildParts();
+        final Set<Point> chunks = new HashSet<>(editedChunks.keySet());
+        parts.forEach(chunks::removeAll);
+        parts.addAll(divide(chunks, 0));
+        return parts;
+    }
+
+    /**
+     * Get the chunks that have to be changed at the same time, so that nothing can get lost halfway. Everything that is
+     * moved from or to the same place, or next to it, is done together.
+     */
+    private List<Set<Point>> getBuildParts() {
+        final List<Set<Point>> parts = new ArrayList<>(), surroundings = new ArrayList<>();
+        for (Build build: builds) {
+            final Set<Point> part = build.getChangedChunks(), surrounding = new HashSet<>();
+            for (Point coords: build.getChunks()) {
+                for (int dx = -1; dx <= 1; dx++) {
+                    for (int dy = -1; dy <= 1; dy++) {
+                        surrounding.add(new Point(coords.x + dx, coords.y + dy));
+                    }
+                }
+            }
+            for (int i = parts.size() - 1; i >= 0; i--) {
+                if (! Collections.disjoint(surroundings.get(i), surrounding)) {
+                    part.addAll(parts.remove(i));
+                    surrounding.addAll(surroundings.remove(i));
+                }
+            }
+            parts.add(part);
+            surroundings.add(surrounding);
+        }
+        return parts;
     }
 
     /**
@@ -253,6 +319,49 @@ final class MergePlanner {
         return lockedChunks;
     }
 
+    /**
+     * Whether nothing was edited in a chunk, apart from moving, copying or deleting something in it.
+     */
+    boolean isUnedited(Point coords) {
+        final byte[] edits = editedChunks.get(coords);
+        if (edits != null) {
+            for (byte columnEdits: edits) {
+                if (columnEdits != 0) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Whether there is something that has to be changed on the server.
+     */
+    boolean hasChanges() {
+        return (chunkCount > 0) || ((buildPlan != null) && buildPlan.hasChanges());
+    }
+
+    /**
+     * Get what was moved, copied or deleted and can be merged.
+     */
+    List<Build> getBuilds() {
+        return builds;
+    }
+
+    /**
+     * Get what was moved, copied or deleted, but is (partly) outside the area that should be merged.
+     */
+    List<Build> getOtherBuilds() {
+        return otherBuilds;
+    }
+
+    /**
+     * Get why some of the builds can't be merged.
+     */
+    Map<Build, String> getBuildProblems() {
+        return (buildPlan != null) ? buildPlan.problems : Collections.emptyMap();
+    }
+
     boolean isVoidSkipped() {
         return voidSkipped;
     }
@@ -261,8 +370,10 @@ final class MergePlanner {
      * Get the query that describes which part of the map is needed. It always consists of whole tiles.
      */
     String getDownloadQuery() {
-        final MapArea rectangle = MapArea.around(editedChunks.keySet(), 2);
-        final Set<Point> regions = getRegions(editedChunks.keySet(), 2);
+        final Set<Point> chunks = new HashSet<>(editedChunks.keySet());
+        chunks.addAll(sourceChunks);
+        final MapArea rectangle = MapArea.around(chunks, 2);
+        final Set<Point> regions = getRegions(chunks, 2);
         return (rectangle.getChunkCount() <= regions.size() * 1024L)
                 ? ("area=" + rectangle)
                 : regions.stream().map(coords -> coords.x + "." + coords.y).sorted().collect(joining(";"));
@@ -296,10 +407,11 @@ final class MergePlanner {
             throw new SyncClient.SyncException("There is not enough memory to merge this.");
         }
         findConflicts();
-        protect();
-        shifts = new int[scan.groups.size()];
-        for (int i = 0; i < shifts.length; i++) {
-            shifts[i] = frozen.get(i) ? 0 : scan.groups.get(i).getShift(this::getGroundShift);
+        if (builds.isEmpty()) {
+            protect();
+            findShifts();
+        } else {
+            planBuilds(currentStore);
         }
 
         final Path chunksFile = file.resolveSibling(file.getFileName() + ".chunks");
@@ -309,16 +421,18 @@ final class MergePlanner {
             int done = 0;
             for (Point coords: chunks) {
                 progressReceiver.setProgress(0.3f + 0.7f * done++ / chunks.size());
-                if (isFixed(coords)) {
+                final boolean fixed = isFixed(coords);
+                if (fixed && ((buildPlan == null) || (! buildPlan.contains(coords)))) {
                     continue;
                 }
-                final ChunkPlan plan = new ChunkPlan(coords, currentStore.getChunk(coords.x, coords.y, true), exportStore.getChunk(coords.x, coords.y, true));
+                final ChunkPlan plan = new ChunkPlan(coords, currentStore.getChunk(coords.x, coords.y, true), exportStore.getChunk(coords.x, coords.y, true), fixed);
                 plan.create();
                 plan.write(out);
             }
         }
         try (DataOutputStream out = new DataOutputStream(new BufferedOutputStream(new GZIPOutputStream(Files.newOutputStream(file), 65536), 65536))) {
-            out.writeInt(MAGIC);
+            // The old format if possible, for servers with an older version of the plugin
+            out.writeInt((buildPlan != null) ? MAGIC_BUILDS : MAGIC);
             out.writeInt(minHeight);
             out.writeInt(maxHeight);
             for (List<String> names: Arrays.asList(blockNames, biomeNames)) {
@@ -327,9 +441,90 @@ final class MergePlanner {
                     out.writeUTF(name);
                 }
             }
+            if (buildPlan != null) {
+                buildPlan.writeHeader(out);
+            }
             out.writeInt(chunkCount);
             Files.copy(chunksFile, out);
+            if (buildPlan != null) {
+                buildPlan.writeSources(out);
+            }
         }
+    }
+
+    private void findShifts() {
+        shifts = new int[scan.groups.size()];
+        for (int i = 0; i < shifts.length; i++) {
+            shifts[i] = frozen.get(i) ? 0 : scan.groups.get(i).getShift(this::getGroundShift);
+        }
+    }
+
+    /**
+     * Work out what to do with everything that has been moved, copied or deleted. If one of those is not possible after
+     * all, the ground it stands on has to be protected too, so it takes several attempts.
+     */
+    private void planBuilds(JavaChunkStore currentStore) {
+        final Map<Point, byte[]> originalEdits = new HashMap<>();
+        editedChunks.forEach((coords, edits) -> originalEdits.put(coords, edits.clone()));
+        buildPlan = new BuildPlan(builds, scan, existingMap, currentStore, minHeight, maxHeight);
+        final Set<Point> unavailableChunks = new HashSet<>();
+        for (Point coords: editedChunks.keySet()) {
+            if (builtChunks.contains(coords)) {
+                unavailableChunks.add(coords);
+            }
+        }
+        buildPlan.checkSources(unavailableChunks);
+        do {
+            originalEdits.forEach((coords, edits) -> editedChunks.put(coords, edits.clone()));
+            frozen.clear();
+            skippedColumns.clear();
+            waitingColumns.clear();
+            buildPlan.takeAway();
+            protect();
+            findShifts();
+        } while (! buildPlan.place(this::getFinalHeight, (x, z) -> dimension.isTilePresent(x >> TILE_SIZE_BITS, z >> TILE_SIZE_BITS) ? dimension.getWaterLevelAt(x, z) : Integer.MIN_VALUE, this::isNew));
+        whole.lockedColumns.forEach((coords, columns) -> {
+            if (editedChunks.containsKey(coords) && (! columns.isEmpty())) {
+                skippedColumns.computeIfAbsent(coords, key -> new BitSet()).or(columns);
+            }
+        });
+    }
+
+    /**
+     * Whether a chunk is not on the server yet and will be created.
+     */
+    private boolean isNew(Point coords) {
+        final byte[] edits = editedChunks.get(coords);
+        if ((edits == null) || isFixed(coords)) {
+            return false;
+        }
+        for (byte columnEdits: edits) {
+            if ((columnEdits & Edits.ALL) != 0) {
+                return isEntirelyNew(edits);
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Get how high the ground will be on the server.
+     */
+    private int getFinalHeight(int x, int z) {
+        final Point coords = new Point(x >> 4, z >> 4);
+        final ChunkObjects chunk = scan.chunks.get(ObjectGroups.getKey(coords.x, coords.y));
+        if (chunk == null) {
+            return dimension.isTilePresent(x >> TILE_SIZE_BITS, z >> TILE_SIZE_BITS) ? dimension.getIntHeightAt(x, z) : Integer.MIN_VALUE;
+        }
+        return chunk.ground[(x & 0xf) | ((z & 0xf) << 4)] + (isFixed(coords) ? 0 : getGroundShift(x, z));
+    }
+
+    private static boolean isEntirelyNew(byte[] edits) {
+        for (byte columnEdits: edits) {
+            if ((columnEdits != 0) && ((columnEdits & Edits.ALL) == 0)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
@@ -518,6 +713,14 @@ final class MergePlanner {
     final Map<Point, BitSet> waitingColumns = new HashMap<>();
     long changeCount;
     int chunkCount;
+    /** What was moved, copied or deleted. */
+    private final List<Build> builds = new ArrayList<>(), otherBuilds = new ArrayList<>();
+    /** The columns that were edited in locked chunks in which something is moved. */
+    private final Map<Point, BitSet> lockedColumns = new HashMap<>();
+    /** The chunks from which something is moved or copied. */
+    private final Set<Point> sourceChunks = new HashSet<>();
+    /** What to do with the {@link #builds}, or {@code null} if there aren't any. */
+    private BuildPlan buildPlan;
     private final Dimension dimension;
     private final ExistingMap existingMap;
     /** All of the edits, or {@code null} if that is this one. */
@@ -545,7 +748,7 @@ final class MergePlanner {
     private final Map<String, Integer> blockNumbers = new HashMap<>(), biomeNumbers = new HashMap<>();
     private final Map<Material, Integer> materialNumbers = new HashMap<>();
 
-    private static final int MAGIC = 0x57504d31;
+    private static final int MAGIC = 0x57504d31, MAGIC_BUILDS = 0x57504d32;
     static final int MAX_ROUNDS = 3;
     /** The size of the parts in which a large merge is divided, in chunks. Only modified by tests. */
     static int partSize = 64;
@@ -557,7 +760,7 @@ final class MergePlanner {
 
     private static final class TileEdits {
         final Map<Point, byte[]> editedChunks = new HashMap<>();
-        final Set<Point> lockedChunks = new HashSet<>();
+        final Map<Point, byte[]> lockedChunks = new HashMap<>();
         boolean voidSkipped;
     }
 
@@ -565,8 +768,12 @@ final class MergePlanner {
      * Determines the changes to one chunk.
      */
     private final class ChunkPlan {
-        ChunkPlan(Point coords, Chunk existing, Chunk exported) {
+        /**
+         * @param fixed Whether nothing may be changed except what was moved, copied or deleted by the user.
+         */
+        ChunkPlan(Point coords, Chunk existing, Chunk exported, boolean fixed) {
             this.coords = coords;
+            this.fixed = fixed;
             this.exported = exported;
             objects = scan.chunks.get(ObjectGroups.getKey(coords.x, coords.y));
             // Chunks that have not been completely generated will be when the server loads them
@@ -574,10 +781,20 @@ final class MergePlanner {
             edits = editedChunks.get(coords);
             tile = dimension.getTile(coords.x >> 3, coords.y >> 3);
             forLater = isForLater(coords);
+            buildChanges = (buildPlan != null) ? buildPlan.getChanges(coords) : null;
         }
 
         void create() {
-            if ((edits != null) && ((exported == null) || ((existing == null) && (! isEntirelyNew())))) {
+            if (fixed) {
+                // It has been checked that it exists
+                for (int column = 0; (buildChanges != null) && (existing != null) && (column < 256); column++) {
+                    if (buildChanges.hasColumn(column)) {
+                        createBuildColumn(column);
+                    }
+                }
+                return;
+            }
+            if ((edits != null) && ((exported == null) || ((existing == null) && (! isEntirelyNew(edits))))) {
                 // The server has only partially generated it, or it no longer exists. The trees, etc. will still be added
                 missingChunks.add(coords);
                 return;
@@ -597,21 +814,12 @@ final class MergePlanner {
                         break;
                     }
                 }
-                if (blocksEdited || moved || hasSpill(column)) {
+                if (blocksEdited || moved || hasSpill(column) || ((buildChanges != null) && buildChanges.hasColumn(column))) {
                     createColumn(column, columnEdits, moved);
                 }
             }
             findBlockEntities();
             findBiomes();
-        }
-
-        private boolean isEntirelyNew() {
-            for (byte columnEdits: edits) {
-                if ((columnEdits != 0) && ((columnEdits & Edits.ALL) == 0)) {
-                    return false;
-                }
-            }
-            return true;
         }
 
         /**
@@ -632,6 +840,13 @@ final class MergePlanner {
                     if (BlockKind.of(material) != BlockKind.AIR) {
                         add(column, y, null, material);
                     }
+                }
+            }
+            if (buildChanges != null) {
+                // These come last, so they replace what is there
+                for (int column = 0; column < 256; column++) {
+                    final int currentColumn = column;
+                    buildChanges.visitPlaced(column, (level, material, kind, tree, foot) -> add(currentColumn, level + minHeight, null, material));
                 }
             }
             findBiomes();
@@ -656,6 +871,9 @@ final class MergePlanner {
 
         private int getShift(int object, int column, int columnEdits) {
             final int group = objects.groups[object];
+            if (group == BuildPlan.TAKEN_AWAY) {
+                return 0;
+            }
             return (group >= 0) ? shifts[group] : ((columnEdits == 0) ? 0 : (getTargetHeight(objects, column, columnEdits) - objects.ground[column]));
         }
 
@@ -699,6 +917,7 @@ final class MergePlanner {
                 for (int y = minHeight; y < maxHeight; y++) {
                     set(y, getExported(y));
                 }
+                placeBuilds(column, height);
                 store(column);
                 return;
             }
@@ -719,6 +938,7 @@ final class MergePlanner {
                     set(y, (y <= oldWaterLevel) ? WATER : AIR);
                 }
             }
+            takeBuildsAway(column, oldWaterLevel);
 
             if (columnEdits != 0) {
                 createGround(column, columnEdits, oldHeight, height);
@@ -729,6 +949,9 @@ final class MergePlanner {
             final boolean plantsSurvive = ((columnEdits & Edits.TERRAIN) == 0) || SOIL.contains(get(height).simpleName) || (! SOIL.contains(oldBlocks[oldHeight - minHeight].simpleName));
             for (int i = firstObjects[column]; i < firstObjects[column + 1]; i++) {
                 final int object = sortedObjects[i], shift = getShift(object, column, columnEdits), y = objects.getHeight(object) + shift;
+                if (objects.groups[object] == BuildPlan.TAKEN_AWAY) {
+                    continue;
+                }
                 final Material material = scan.materials.get(objects.materials[object]);
                 final BlockKind kind = objects.getKind(object);
                 final boolean standsAlone = objects.groups[object] < 0;
@@ -760,6 +983,7 @@ final class MergePlanner {
             }
 
             addFeatures(column, columnEdits, height);
+            placeBuilds(column, height);
             store(column);
             if (heightEdited || moved) {
                 entityShifts[column] = (short) (height - oldHeight);
@@ -772,6 +996,61 @@ final class MergePlanner {
                 }
                 entitiesMoved |= entityShifts[column] != 0;
             }
+        }
+
+        /**
+         * Create a column in which nothing else may be changed.
+         */
+        private void createBuildColumn(int column) {
+            x = column & 0xf;
+            z = column >> 4;
+            for (int y = minHeight; y < maxHeight; y++) {
+                oldBlocks[y - minHeight] = newBlocks[y - minHeight] = existing.getMaterial(x, y, z);
+            }
+            final int height = objects.ground[column];
+            int waterLevel = height;
+            while ((waterLevel + 1 < maxHeight) && (isWater(get(waterLevel + 1)) || BlockKind.isAquatic(get(waterLevel + 1)))) {
+                waterLevel++;
+            }
+            takeBuildsAway(column, waterLevel);
+            placeBuilds(column, height);
+            store(column);
+        }
+
+        /**
+         * Take away everything that was moved or deleted by the user.
+         */
+        private void takeBuildsAway(int column, int waterLevel) {
+            if (buildChanges != null) {
+                Arrays.fill(takenBy, -1);
+                buildChanges.visitTaken(column, (level, build) -> {
+                    newBlocks[level] = (level + minHeight <= waterLevel) ? WATER : AIR;
+                    takenBy[level] = build;
+                });
+            }
+        }
+
+        /**
+         * Put down everything that was moved or copied by the user.
+         */
+        private void placeBuilds(int column, int height) {
+            if (buildChanges == null) {
+                return;
+            }
+            buildChanges.visitPlaced(column, (level, material, kind, tree, foot) -> {
+                final int y = level + minHeight;
+                final boolean solid = (kind == BUILDING) || (kind == LOG);
+                if (((y <= height) && (! solid)) || (tree && (y <= height)) || ((! solid) && (kind != FLUID) && (! canReplace(BlockKind.of(get(y)), kind)))) {
+                    return;
+                }
+                set(y, material);
+                if (foot) {
+                    // Don't let trunks float above ground that is uneven
+                    for (int below = y - 1; (below > height) && (BlockKind.of(get(below)) != LOG) && (BlockKind.of(get(below)) != BUILDING); below--) {
+                        set(below, material);
+                    }
+                }
+            });
         }
 
         private void createGround(int column, int columnEdits, int oldHeight, int height) {
@@ -915,6 +1194,7 @@ final class MergePlanner {
 
         private void set(int y, Material material) {
             newBlocks[y - minHeight] = material;
+            takenBy[y - minHeight] = -1;
         }
 
         private Material getExported(int y) {
@@ -926,7 +1206,13 @@ final class MergePlanner {
             for (int y = minHeight; y < maxHeight; y++) {
                 final Material oldBlock = oldBlocks[y - minHeight], newBlock = newBlocks[y - minHeight];
                 if ((oldBlock != newBlock) && (getNumber(oldBlock) != getNumber(newBlock)) && (! (oldBlock.air && newBlock.air))) {
-                    add(column, y, oldBlock, newBlock);
+                    if ((buildChanges != null) && (takenBy[y - minHeight] >= 0) && buildPlan.isMoved(takenBy[y - minHeight])) {
+                        // Only once it is in its new location, so that it can't get lost
+                        buildPlan.addLater(takenBy[y - minHeight], coords, ((y - minHeight) << 8) | column, getNumber(oldBlock) + 1, getNumber(newBlock));
+                        changeCount++;
+                    } else {
+                        add(column, y, oldBlock, newBlock);
+                    }
                 }
             }
         }
@@ -949,7 +1235,7 @@ final class MergePlanner {
             for (TileEntity entity: existing.getTileEntities()) {
                 final int column = (entity.getX() & 0xf) | ((entity.getZ() & 0xf) << 4), level = entity.getY() - minHeight;
                 final int object = (level >= 0) ? objects.find(column, level) : -1;
-                if (object >= 0) {
+                if ((object >= 0) && (objects.groups[object] != BuildPlan.TAKEN_AWAY)) {
                     final int shift = getShift(object, column, (edits != null) ? edits[column] : 0);
                     if ((shift != 0) && (level + shift >= 0) && (level + shift < maxHeight - minHeight)) {
                         blockEntities.add(new int[] {(level << 8) | column, ((level + shift) << 8) | column});
@@ -979,7 +1265,8 @@ final class MergePlanner {
         }
 
         void write(DataOutputStream out) throws IOException {
-            if ((changes == 0) && (! biomesChanged) && (! entitiesMoved)) {
+            final List<int[]> copies = (buildChanges != null) ? buildChanges.copies : Collections.emptyList();
+            if ((changes == 0) && (! biomesChanged) && (! entitiesMoved) && copies.isEmpty()) {
                 return;
             }
             chunkCount++;
@@ -1015,6 +1302,18 @@ final class MergePlanner {
                     out.writeShort(objects.ground[column]);
                 }
             }
+            if (buildPlan != null) {
+                out.writeInt(copies.size());
+                for (int[] copy: copies) {
+                    out.writeInt(copy[0]);
+                    out.writeInt(copy[1]);
+                }
+                final List<Integer> placedBuilds = (buildChanges != null) ? buildChanges.getPlacedBuilds() : Collections.emptyList();
+                out.writeInt(placedBuilds.size());
+                for (int build: placedBuilds) {
+                    out.writeInt(build);
+                }
+            }
         }
 
         private final Point coords;
@@ -1026,10 +1325,15 @@ final class MergePlanner {
         private int[] sortedObjects;
         /** Whether this chunk will be changed later, so that for now only what stands in others should be moved. */
         private final boolean forLater;
+        /** Whether nothing may be changed, except for the {@link #buildChanges}. */
+        private final boolean fixed;
+        private final BuildPlan.ChunkChanges buildChanges;
         private boolean isNew;
 
         // The current column
         private final Material[] oldBlocks = new Material[maxHeight - minHeight], newBlocks = new Material[maxHeight - minHeight];
+        /** The number of the build that was in a location and has been taken away, or -1. */
+        private final int[] takenBy = new int[maxHeight - minHeight];
         private int x, z, exportShift, exportedTop;
 
         // The results

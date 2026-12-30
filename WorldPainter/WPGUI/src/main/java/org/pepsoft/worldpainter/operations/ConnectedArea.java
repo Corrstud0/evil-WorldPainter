@@ -135,6 +135,13 @@ class ConnectedArea {
     }
 
     /**
+     * Indicate that this is only a part of the area, because it is too large.
+     */
+    final void setIncomplete() {
+        complete = false;
+    }
+
+    /**
      * Get the number of columns.
      */
     int getCount() {
@@ -160,6 +167,8 @@ class ConnectedArea {
     private int count;
     private boolean complete = true;
 
+    /** Locked chunks, and where there is no ground. */
+    static final List<Layer> BLOCKING_LAYERS = Arrays.asList(ReadOnly.INSTANCE, NotPresent.INSTANCE, NotPresentBlock.INSTANCE, Void.INSTANCE);
     private static final int COLUMNS_PER_TILE = TILE_SIZE * TILE_SIZE;
     /** In tiles. */
     private static final int HIGHLIGHT_RADIUS = 20;
@@ -314,8 +323,5 @@ class ConnectedArea {
         private final Terrain terrain;
         private final Filter filter;
         private Part lastPart;
-
-        /** Locked chunks, and where there is no ground. */
-        private static final List<Layer> BLOCKING_LAYERS = Arrays.asList(ReadOnly.INSTANCE, NotPresent.INSTANCE, NotPresentBlock.INSTANCE, Void.INSTANCE);
     }
 }

@@ -7,6 +7,7 @@ import org.pepsoft.worldpainter.*;
 import org.pepsoft.worldpainter.biomeschemes.CustomBiomeManager;
 import org.pepsoft.worldpainter.layers.*;
 import org.pepsoft.worldpainter.layers.exporters.AnnotationsExporter;
+import org.pepsoft.worldpainter.sync.Builds;
 import org.pepsoft.worldpainter.sync.ExistingMap;
 import org.pepsoft.worldpainter.threedeeview.Tile3DRenderer.LayerVisibilityMode;
 
@@ -57,23 +58,23 @@ final class TerrainTile {
         topMaterials = null;
     }
 
-    private TerrainTile(TerrainTile terrain, int[] colours, boolean hasObjects) {
+    private TerrainTile(TerrainTile terrain, int[] colours, boolean hasObjects, boolean hasOpenings) {
         lod = 0;
         sideColours = null;
-        tops = terrain.tops;
-        water = terrain.water;
+        tops = hasOpenings ? terrain.tops.clone() : terrain.tops;
+        water = hasOpenings ? terrain.water.clone() : terrain.water;
         this.colours = colours;
         columnMax = hasObjects ? terrain.columnMax.clone() : terrain.columnMax;
         cellMax = hasObjects ? terrain.cellMax.clone() : terrain.cellMax;
         max = terrain.max;
-        stripOffsets = terrain.stripOffsets;
+        stripOffsets = hasOpenings ? terrain.stripOffsets.clone() : terrain.stripOffsets;
         strips = terrain.strips;
         stripMaterials = terrain.stripMaterials;
         stoneColour = terrain.stoneColour;
         stoneMaterial = terrain.stoneMaterial;
         deepColour = terrain.deepColour;
         deepMaterial = terrain.deepMaterial;
-        topMaterials = hasObjects ? terrain.topMaterials.clone() : terrain.topMaterials;
+        topMaterials = (hasObjects || hasOpenings) ? terrain.topMaterials.clone() : terrain.topMaterials;
     }
 
     static TerrainTile createEmpty(int minHeight, int lod) {
@@ -101,7 +102,21 @@ final class TerrainTile {
     TerrainTile withObjects(BlockPalette palette, List<long[]> blocks, TileObjects ownObjects, int minHeight) {
         final boolean hidePatterns = ownObjects != null;
         final int[] baseColours = (hidePatterns && (coloursWithoutPatterns != null)) ? coloursWithoutPatterns : colours;
-        final TerrainTile result = new TerrainTile(this, blocks.isEmpty() ? baseColours : baseColours.clone(), ! blocks.isEmpty());
+        final TileObjects.Openings openings = (ownObjects != null) ? ownObjects.openings : null;
+        final TerrainTile result = new TerrainTile(this, (blocks.isEmpty() && (openings == null)) ? baseColours : baseColours.clone(), ! blocks.isEmpty(), openings != null);
+        if (openings != null) {
+            for (int index = openings.columns.nextSetBit(0); index >= 0; index = openings.columns.nextSetBit(index + 1)) {
+                final int material = openings.materials[index] & 0xffff;
+                result.tops[index] = openings.tops[index];
+                result.colours[index] = (material != 0) ? (palette.getBlock(material) & 0xffffff) : stoneColour;
+                result.topMaterials[index] = (short) material;
+                // These were for the blocks that are gone
+                result.stripOffsets[index] = -1;
+                if (openings.dry.get(index)) {
+                    result.water[index] = Short.MIN_VALUE;
+                }
+            }
+        }
         if (ownObjects != null) {
             result.caveOffsets = ownObjects.caveOffsets;
             result.caves = ownObjects.caves;
@@ -130,7 +145,7 @@ final class TerrainTile {
             }
             // Below the bottom of the world if there is no ground here, for instance because of the Void layer. There can
             // still be something above that
-            final int surface = tops[index];
+            final int surface = result.tops[index];
             int first = start;
             while ((first < end) && (TileObjects.getLevel(merged[first]) + minHeight <= surface)) {
                 if (TileObjects.getLevel(merged[first]) + minHeight == surface) {
@@ -316,7 +331,9 @@ final class TerrainTile {
      * Creates {@link TerrainTile}s. Not thread safe.
      */
     static final class Builder {
-        Builder(Dimension dimension, ColourScheme colourScheme, BlockPalette palette, CustomBiomeManager customBiomeManager, LayerVisibilityMode layerVisibility, Set<Layer> hiddenLayers) {
+        Builder(Dimension dimension, Builds builds, CavePreview cavePreview, ColourScheme colourScheme, BlockPalette palette, CustomBiomeManager customBiomeManager, LayerVisibilityMode layerVisibility, Set<Layer> hiddenLayers) {
+            this.builds = builds;
+            this.cavePreview = cavePreview;
             this.dimension = dimension;
             this.colourScheme = colourScheme;
             this.palette = palette;
@@ -367,7 +384,7 @@ final class TerrainTile {
          * shown.
          */
         boolean hasBuildings(int tileX, int tileY) {
-            return (existingBuildings != null) && existingBuildings.hasBuildings(tileX, tileY);
+            return (existingBuildings != null) && existingBuildings.hasBuildings(builds, tileX, tileY);
         }
 
         private static TileRenderer createTileRenderer(Dimension dimension, ColourScheme colourScheme, CustomBiomeManager customBiomeManager, LayerVisibilityMode layerVisibility, Set<Layer> hiddenLayers, int zoom) {
@@ -425,6 +442,8 @@ final class TerrainTile {
                 }
             }
 
+            // Caves may be made on it, from which the blocks just below the surface can be seen
+            final boolean hasCavePreview = (cavePreview != null) && cavePreview.hasCaves(tile.getX(), tile.getY());
             final ExistingMap.Landscape existingLandscape = (existingMap != null) ? existingMap.getLandscape(tile.getX(), tile.getY()) : null;
             final long seed = dimension.getSeed();
             final boolean coverSteepTerrain = dimension.isCoverSteepTerrain(), topLayersRelativeToTerrain = dimension.getTopLayerAnchor() == Dimension.LayerAnchor.TERRAIN;
@@ -480,7 +499,7 @@ final class TerrainTile {
                     int lowestNeighbour = Math.min(
                             Math.min(tops[edgeIndex - 1], tops[edgeIndex + 1]),
                             Math.min(tops[edgeIndex - EDGE_SIZE], tops[edgeIndex + EDGE_SIZE]));
-                    if ((existingLandscape != null) && isNextToCave(existingLandscape, x, y)) {
+                    if (hasCavePreview || ((existingLandscape != null) && isNextToCave(existingLandscape, x, y))) {
                         lowestNeighbour = Math.min(lowestNeighbour, top - 1 - CAVE_WALL_DEPTH);
                     }
                     lowestNeighbour = Math.max(lowestNeighbour, minHeight - 1);
@@ -594,7 +613,7 @@ final class TerrainTile {
             final int lod = result.lod, size = TILE_SIZE >> lod, scale = 1 << lod;
             // Per column and range of levels the number of blocks, the sums of their colours and the lowest and highest levels
             final TreeMap<Integer, long[]> cells = new TreeMap<>();
-            existingBuildings.visitObjects(dimension, tile.getX(), tile.getY(), false, true, (x, y, z, material) -> {
+            existingBuildings.visitObjects(dimension, builds, tile.getX(), tile.getY(), false, true, (x, y, z, material) -> {
                 final int block = palette.getBlock(getId(material) & 0xffff);
                 if (((block >>> 24) == 0) || (z < minHeight)) {
                     return;
@@ -789,7 +808,9 @@ final class TerrainTile {
         private final Set<Layer> hiddenLayers;
         private final Platform platform;
         private final ExistingMap existingMap, existingBuildings;
+        private final Builds builds;
         private final boolean hideFrost, hideFluids, markCaves;
+        private final CavePreview cavePreview;
         private final int minHeight, stoneColour, deepColour, waterColour, lavaColour, iceColour;
         private final BufferedImage image = new BufferedImage(TILE_SIZE, TILE_SIZE, BufferedImage.TYPE_INT_RGB);
         private final int[] tops = new int[EDGE_SIZE * EDGE_SIZE], terrainHeights = new int[EDGE_SIZE * EDGE_SIZE];

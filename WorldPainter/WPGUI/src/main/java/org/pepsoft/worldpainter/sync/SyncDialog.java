@@ -142,18 +142,21 @@ public class SyncDialog extends ServerDialog {
         if ((planner == null) || (planner.value == null)) {
             return;
         }
-        final int editedCount = planner.value.getEditedChunks().size(), lockedCount = planner.value.getLockedChunks().size();
+        final int editedCount = planner.value.getEditedChunks().size(), lockedCount = planner.value.getLockedChunks().size(), buildCount = planner.value.getBuilds().size();
+        final int partCount = planner.value.getParts().size();
         if (editedCount == 0) {
-            throw new SyncException((! planner.value.otherChunks.isEmpty())
+            throw new SyncException(((! planner.value.otherChunks.isEmpty()) || (! planner.value.getOtherBuilds().isEmpty()))
                     ? ("You have not changed anything that can be merged in the area that is selected\non the server, only in other parts of the map.")
                     : (lockedCount == 0)
                     ? ("There is nothing to merge: you have not changed anything since\nthis world was pulled or last merged.")
                     : ("Everything you changed is in locked areas.\nTo merge it anyway, remove the Read Only layer there first."));
         }
         if (showOptionDialog(this, "You changed " + String.format("%,d", editedCount) + ((editedCount == 1) ? " chunk" : " chunks") + " (areas of 16 by 16 blocks), which will be merged into " + serverWorld + "."
+                        + ((buildCount > 0) ? ("\nThat includes " + ((buildCount == 1) ? "1 build that was" : (String.format("%,d", buildCount) + " builds that were")) + " moved, copied or deleted. Those are changed even in locked chunks.") : "")
                         + ((lockedCount > 0) ? ("\n" + String.format("%,d", lockedCount) + " more " + ((lockedCount == 1) ? "chunk is" : "chunks are") + " locked and will not be changed.") : "")
                         + (planner.value.otherChunks.isEmpty() ? "" : ("\n" + String.format("%,d", planner.value.otherChunks.size()) + " more outside the area that is selected on the server will not be changed."))
-                        + ((MergePlanner.divide(planner.value.getEditedChunks(), 0).size() > 1) ? ("\n\nThat is a lot, so it will be done in " + MergePlanner.divide(planner.value.getEditedChunks(), 0).size() + " parts. If you cancel it, the parts that are done remain.") : "")
+                        + (planner.value.getOtherBuilds().isEmpty() ? "" : ("\nBuilds that are (partly) outside that area will not be changed either."))
+                        + ((partCount > 1) ? ("\n\nIt will be done in " + partCount + " parts. If you cancel it, the parts that are done remain.") : "")
                         + "\n\nThis can't be undone from WorldPainter.",
                 getTitle(), YES_NO_OPTION, QUESTION_MESSAGE, null, new Object[] {"Merge", "Cancel"}, "Merge") != 0) {
             return;

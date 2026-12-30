@@ -30,6 +30,16 @@ not changed; remove the Read Only layer from an area to unlock it. Players can s
 built since you pulled the world are not changed, but locked and reported. Holes to the void can't be merged. Replacing the
 whole world, on the other hand, does remove everything that was built there.
 
+Moving, copying and deleting builds: in the 3D view of WorldPainter, press T and select the Builds tool to move, copy or
+delete buildings and trees of a world that was pulled. The next merge does the same on the server, also in locked areas:
+- What is in chests, on signs, in item frames, etc. moves along, and so do villagers, animals and armor stands that are
+  inside. If a build is copied everything is copied except for what lives.
+- Only what is above the ground is moved. Cellars and other things below it stay behind.
+- If someone has changed the build since you pulled the world, or has built something in its new location, that build is
+  left alone and WorldPainter reports it.
+- A build is only taken away once it is complete in its new location. If the server stops halfway, merge again.
+This needs version 1.8.0 or later of this plugin.
+
 Areas: to sync only part of a large map, select it on the server first, as an operator:
 - /wpsync wand gives you a golden axe: left-click a block for the first corner and right-click one for the second. Or stand
   in the corners and type /wpsync pos1 and /wpsync pos2. On the console: wpsync pos1 <x> <z> <world>.
@@ -57,12 +67,28 @@ use File > Sync to server for that. Good to know:
 Camera: tick Options > Show my camera on the server in the 3D view of WorldPainter, and players see a camera where you are,
 looking the same way. It works for worlds that were pulled from the server or sent to it. The camera is never saved in the
 world, and disappears when you turn it off or close the 3D view.
-- If several people do this, choose a name in Options > Name of my camera. It is shown above the camera, and each camera has
+- If several people do this, choose a name in Options > My name on the server. It is shown above the camera, and each camera has
   its own colour. There can be ten cameras at the same time.
 - /wpcamera <name> takes a player to that camera, and /wpcamera without a name to the one that moved last. Who can fly arrives right behind the camera, and everyone else on the ground below it.
 - Only operators can use /wpcamera. To allow others, give them the permission worldpaintersync.camera, for example with
   LuckPerms: /lp group default permission set worldpaintersync.camera true
 - Everyone who is near enough sees the camera.
+
+Players and chat: the 3D view of WorldPainter shows where the players are in a world that was pulled, the cameras of others
+who use WorldPainter with their camera turned on, and what is said in the chat. Press Enter in the 3D view to say something.
+All of it can be turned off in the Options of the 3D view. To turn it off for everyone, add the lines show-players: false
+and chat: false to config.yml and type wpsync reload.
+- What is said from WorldPainter is marked with [WorldPainter], with the name from Options > My name on the server. Commands
+  can't be used.
+- Only the chat that the console sees is shown, and joining, leaving, deaths and advancements. Messages between two players
+  are not, and neither is what is only shown to some players or hidden by another plugin.
+- Players who are hidden with a vanish plugin are not shown.
+- Like the map, the locations and the chat are not encrypted on their way to and from the server.
+- If the plugin DiscordSRV is installed, the chat works with Discord too: what is said in WorldPainter goes to the Discord
+  channel of the chat, and what is said there is shown in WorldPainter. The settings of DiscordSRV (filters, mentions,
+  webhooks) apply to that as well. There is nothing to set up. To turn it off, add the line discord: false to config.yml and
+  type wpsync reload. To see whether it is connected, type wpsync status.
+This needs version 1.9.0 or later of this plugin, and for Discord 1.10.0. Tested with DiscordSRV 1.30.6.
 
 Backups: the last three replaced maps, merges and replaced areas are kept in plugins/WorldPainterSync/backups. Stop the
 server before you put one back. The folder of the world is world/dimensions/minecraft/<name of the world>.

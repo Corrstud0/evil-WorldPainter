@@ -24,6 +24,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Properties;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
@@ -75,7 +76,7 @@ final class Cameras {
     /**
      * Leave out everything that does not belong in a name. WorldPainter does the same.
      */
-    private static String cleanName(String name) {
+    static String cleanName(String name) {
         name = name.replaceAll("[^\\p{L}\\p{M}\\p{N} _.-]", "").trim().replaceAll(" +", " ");
         return (name.codePointCount(0, name.length()) > MAX_NAME_LENGTH) ? name.substring(0, name.offsetByCodePoints(0, MAX_NAME_LENGTH)).trim() : name;
     }
@@ -96,10 +97,10 @@ final class Cameras {
     /**
      * Choose a colour that is not used yet, and that is the same every time for the same name if possible.
      */
-    private Colour chooseColour(String client, String name) {
+    private int chooseColour(String client, String name) {
         final int first = Math.floorMod((name.isEmpty() ? client : name.toLowerCase(Locale.ROOT)).hashCode(), COLOURS.size());
         for (int i = 0; i < COLOURS.size(); i++) {
-            final Colour colour = COLOURS.get((first + i) % COLOURS.size());
+            final int colour = COLOURS.get((first + i) % COLOURS.size());
             if (cameras.values().stream().noneMatch(camera -> camera.colour == colour)) {
                 return colour;
             }
@@ -112,6 +113,60 @@ final class Cameras {
      */
     List<String> getLabels() {
         return cameras.values().stream().map(Camera::label).sorted(String.CASE_INSENSITIVE_ORDER).toList();
+    }
+
+    /**
+     * Report where the cameras in a world are. May be invoked on any thread.
+     *
+     * @param client The 3D view that asks for them, of which the own camera is left out.
+     */
+    void describe(String world, String client, Properties response) {
+        int count = 0;
+        for (Map.Entry<String, Camera> entry: cameras.entrySet()) {
+            final Camera camera = entry.getValue();
+            if (camera.world.equals(world) && (! entry.getKey().equals(client))) {
+                response.setProperty("camera." + count++, Players.round(camera.x) + " " + Players.round(camera.y) + " " + Players.round(camera.z) + " " + Players.round(camera.yaw) + " " + Players.round(camera.pitch) + " " + Integer.toHexString(camera.colour) + " " + camera.label);
+            }
+        }
+        response.setProperty("cameras", Integer.toString(count));
+    }
+
+    /**
+     * Find a camera for a player, who is told if there is none.
+     *
+     * @param label The name of the camera, or an empty string for the one that was moved last.
+     * @return The 3D view that it belongs to, or {@code null}.
+     */
+    String findClient(Player player, String label) {
+        final Camera camera = label.isEmpty() ? cameras.values().stream().max(Comparator.comparingLong(Camera::moved)).orElse(null) : find(label);
+        if ((camera == null) && (! cameras.isEmpty())) {
+            player.sendMessage("There is no camera named " + label + ". These are shown now: " + String.join(", ", getLabels()));
+            return null;
+        }
+        final String client = (camera != null) ? cameras.entrySet().stream().filter(entry -> entry.getValue().label.equals(camera.label)).map(Map.Entry::getKey).findFirst().orElse(null) : null;
+        if ((client == null) || (Bukkit.getWorld(camera.world) == null)) {
+            player.sendMessage("No WorldPainter camera is shown now. It is turned on in the 3D view, with Options > Show my camera on the server");
+            return null;
+        }
+        return client;
+    }
+
+    /** Get where a camera is, or {@code null} if it is not shown any more. */
+    Location getLocation(String client) {
+        final Camera camera = cameras.get(client);
+        final World world = (camera != null) ? Bukkit.getWorld(camera.world) : null;
+        return (world != null) ? camera.getLocation(world) : null;
+    }
+
+    String getLabel(String client) {
+        final Camera camera = cameras.get(client);
+        return (camera != null) ? camera.label : DEFAULT_NAME;
+    }
+
+    /** Get the entities that represent a camera. Has to be invoked on the main thread. */
+    List<Entity> getMarker(String client) {
+        final Marker marker = markers.get(client);
+        return (marker != null) ? marker.entities : List.of();
     }
 
     /**
@@ -163,14 +218,10 @@ final class Cameras {
      * @param label The name of the camera, or an empty string for the one that was moved last.
      */
     void teleport(Player player, String label) {
-        final Camera camera = label.isEmpty() ? cameras.values().stream().max(Comparator.comparingLong(Camera::moved)).orElse(null) : find(label);
-        if ((camera == null) && (! cameras.isEmpty())) {
-            player.sendMessage("There is no camera named " + label + ". These are shown now: " + String.join(", ", getLabels()));
-            return;
-        }
+        final String client = findClient(player, label);
+        final Camera camera = (client != null) ? cameras.get(client) : null;
         final World world = (camera != null) ? Bukkit.getWorld(camera.world) : null;
         if (world == null) {
-            player.sendMessage("No WorldPainter camera is shown now. It is turned on in the 3D view, with Options > Show my camera on the server");
             return;
         }
         final Location location = camera.getLocation(world);
@@ -295,31 +346,30 @@ final class Cameras {
     /** In nanoseconds. WorldPainter reports every camera at least every five seconds, also if it doesn't move. */
     private static final long MAX_AGE = TimeUnit.SECONDS.toNanos(20), RETRY_INTERVAL = TimeUnit.SECONDS.toNanos(5);
     /** How many ticks to take for each movement, so that it looks smooth. */
-    private static final int MOVE_TICKS = 6;
+    static final int MOVE_TICKS = 6;
     /** In blocks. */
     private static final double DISTANCE = 4.0;
     private static final List<Material> DANGEROUS = List.of(Material.LAVA, Material.FIRE, Material.SOUL_FIRE, Material.MAGMA_BLOCK, Material.CAMPFIRE, Material.SOUL_CAMPFIRE, Material.CACTUS, Material.SWEET_BERRY_BUSH, Material.WITHER_ROSE, Material.POWDER_SNOW, Material.NETHER_PORTAL, Material.END_PORTAL);
     /** As many as there can be cameras. */
-    private static final List<Colour> COLOURS = List.of(
-            new Colour(Material.RED_CONCRETE, 0xff5555),
-            new Colour(Material.LIGHT_BLUE_CONCRETE, 0x55c8ff),
-            new Colour(Material.YELLOW_CONCRETE, 0xffee55),
-            new Colour(Material.LIME_CONCRETE, 0x80ff20),
-            new Colour(Material.MAGENTA_CONCRETE, 0xff66ee),
-            new Colour(Material.ORANGE_CONCRETE, 0xffaa33),
-            new Colour(Material.WHITE_CONCRETE, 0xffffff),
-            new Colour(Material.CYAN_CONCRETE, 0x33cccc),
-            new Colour(Material.PURPLE_CONCRETE, 0xbb88ff),
-            new Colour(Material.PINK_CONCRETE, 0xffb6d0));
-    /** The camera: the material, or null for the colour of the camera, and the position and size of each part. It looks towards positive z, and the lens is near the middle. */
-    private static final List<Part> PARTS = List.of(
-            new Part(Material.BLACK_CONCRETE, -0.35f, -0.35f, -1.0f, 0.7f, 0.7f, 1.0f),
-            new Part(Material.GRAY_CONCRETE, -0.22f, -0.22f, 0.0f, 0.44f, 0.44f, 0.3f),
-            new Part(Material.LIGHT_BLUE_CONCRETE, -0.16f, -0.16f, 0.3f, 0.32f, 0.32f, 0.02f),
-            new Part(null, -0.08f, 0.35f, -0.95f, 0.16f, 0.42f, 0.42f),
-            new Part(null, -0.08f, 0.35f, -0.47f, 0.16f, 0.42f, 0.42f));
-
-    private record Colour(Material material, int textColour) {}
+    private static final List<Integer> COLOURS = List.of(0xff5555, 0x55c8ff, 0xffee55, 0x80ff20, 0xff66ee, 0xffaa33, 0xffffff, 0x33cccc, 0xbb88ff, 0xffb6d0);
+    /**
+     * The camera: the material, position and size of each part, in pixels, and how far it is turned around the lens. It looks
+     * towards positive z, and the lens is in the middle. The same shape as in WorldPainter.
+     */
+    private static final List<Part> PARTS;
+    static {
+        final List<Part> parts = new ArrayList<>();
+        parts.add(new Part(Material.CYAN_TERRACOTTA, -4.0f, -4.0f, -12.0f, 8.0f, 8.0f, 12.0f, 0));
+        parts.add(new Part(Material.BLACK_CONCRETE, -2.0f, -2.0f, 0.0f, 4.0f, 4.0f, 0.15f, 0));
+        parts.add(new Part(Material.REDSTONE_BLOCK, -3.0f, 2.0f, 0.0f, 1.0f, 1.0f, 0.15f, 0));
+        for (int angle = 0; angle < 360; angle += 45) {
+            parts.add(new Part(Material.CYAN_TERRACOTTA, -1.245f, 2.0f, 0.0f, 2.49f, 1.0f, 3.0f, angle));
+        }
+        parts.add(new Part(Material.GLASS, -2.05f, -2.05f, 1.9f, 4.1f, 4.1f, 0.1f, 0));
+        PARTS = List.copyOf(parts);
+    }
+    /** The size of a pixel of the camera, in blocks. */
+    private static final float PIXEL = 1.4f / 16;
 
     /**
      * @param name  The name that the user has chosen, or an empty string.
@@ -327,7 +377,7 @@ final class Cameras {
      * @param time  When it was last reported.
      * @param moved When it last moved.
      */
-    private record Camera(String name, String label, Colour colour, String world, double x, double y, double z, float yaw, float pitch, long time, long moved) {
+    private record Camera(String name, String label, int colour, String world, double x, double y, double z, float yaw, float pitch, long time, long moved) {
         boolean isAt(String world, double x, double y, double z, float yaw, float pitch) {
             return this.world.equals(world) && (this.x == x) && (this.y == y) && (this.z == z) && (this.yaw == yaw) && (this.pitch == pitch);
         }
@@ -337,7 +387,12 @@ final class Cameras {
         }
     }
 
-    private record Part(Material material, float x, float y, float z, float width, float height, float depth) {}
+    private record Part(Material material, float x, float y, float z, float width, float height, float depth, int angle) {
+        Transformation getTransformation() {
+            final Quaternionf rotation = new Quaternionf().rotateZ((float) Math.toRadians(angle));
+            return new Transformation(new Vector3f(x, y, z).mul(PIXEL).rotate(rotation), rotation, new Vector3f(width, height, depth).mul(PIXEL), new Quaternionf());
+        }
+    }
 
     /**
      * The entities that represent one camera.
@@ -370,26 +425,26 @@ final class Cameras {
             lastAttempt = now;
             for (Part part: PARTS) {
                 entities.add(world.spawn(location, BlockDisplay.class, display -> {
-                    display.setBlock(((part.material != null) ? part.material : camera.colour.material).createBlockData());
-                    prepare(display, new Vector3f(part.x, part.y, part.z), new Vector3f(part.width, part.height, part.depth));
+                    display.setBlock(part.material.createBlockData());
+                    prepare(display, part.getTransformation());
                 }));
             }
             entities.add(world.spawn(location, TextDisplay.class, display -> {
                 display.text(getText(camera));
                 display.setBillboard(Display.Billboard.CENTER);
                 display.setSeeThrough(true);
-                prepare(display, new Vector3f(0.0f, 1.1f, 0.0f), new Vector3f(1.0f, 1.0f, 1.0f));
+                prepare(display, new Transformation(new Vector3f(0.0f, 0.6f, 0.0f), new Quaternionf(), new Vector3f(1.0f, 1.0f, 1.0f), new Quaternionf()));
             }));
             this.location = location;
             label = camera.label;
         }
 
         private static Component getText(Camera camera) {
-            return Component.text(camera.label, TextColor.color(camera.colour.textColour));
+            return Component.text(camera.label, TextColor.color(camera.colour));
         }
 
-        private static void prepare(Display display, Vector3f translation, Vector3f scale) {
-            display.setTransformation(new Transformation(translation, new Quaternionf(), scale, new Quaternionf()));
+        private static void prepare(Display display, Transformation transformation) {
+            display.setTransformation(transformation);
             display.setTeleportDuration(MOVE_TICKS);
             display.setBrightness(new Display.Brightness(15, 15));
             display.setViewRange(4.0f);

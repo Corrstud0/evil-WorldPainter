@@ -223,7 +223,7 @@ final class BlockTextures {
         final String overlay = material.name.equals("minecraft:grass_block") ? resolve("#overlay", variables) : null;
         final String plant = resolve("#cross", variables);
         return new BlockTextures(getTexture(eastWest, overlay, false), getTexture(northSouth, overlay, false), getTexture(top, null, false),
-                getTexture(bottom, null, false), getTexture((plant != null) ? plant : any, null, true), material.getProperty("axis"));
+                getTexture(bottom, null, false), getTexture((plant != null) ? plant : any, null, true), getProperty(material, "axis"));
     }
 
     /** Find the description of a block that matches the properties of a material best. */
@@ -235,7 +235,7 @@ final class BlockTextures {
                 int mismatches = 0;
                 for (String condition: ((String) ((Map.Entry<?, ?>) entry).getKey()).split(",")) {
                     final int p = condition.indexOf('=');
-                    if ((p > 0) && (! condition.substring(p + 1).equals(material.getProperty(condition.substring(0, p))))) {
+                    if ((p > 0) && (! condition.substring(p + 1).equals(getProperty(material, condition.substring(0, p))))) {
                         mismatches++;
                     }
                 }
@@ -251,6 +251,39 @@ final class BlockTextures {
             result = ((JSONArray) result).get(0);
         }
         return (result instanceof JSONObject) ? (JSONObject) result : null;
+    }
+
+    /**
+     * Get a property of a material. Minecraft versions after 26.1 leave out the properties of blocks of which they all
+     * have their default value, such as logs that stand upright.
+     */
+    private static String getProperty(Material material, String property) {
+        final String value = material.getProperty(property);
+        if (value != null) {
+            return value;
+        }
+        final String defaultValue = DEFAULT_PROPERTIES.getOrDefault(material.name, Collections.emptyMap()).get(property);
+        // For blocks from later versions
+        return ((defaultValue == null) && property.equals("axis")) ? "y" : defaultValue;
+    }
+
+    /** Read the default properties of all blocks, which come from the reports of Minecraft's data generator. */
+    private static Map<String, Map<String, String>> loadDefaultProperties() {
+        final Map<String, Map<String, String>> result = new HashMap<>();
+        try (BufferedReader in = new BufferedReader(new InputStreamReader(Objects.requireNonNull(BlockTextures.class.getResourceAsStream("default-properties.txt")), StandardCharsets.UTF_8))) {
+            for (String line = in.readLine(); line != null; line = in.readLine()) {
+                final int space = line.indexOf(' ');
+                final Map<String, String> properties = new HashMap<>();
+                for (String property: line.substring(space + 1).split(",")) {
+                    final int equals = property.indexOf('=');
+                    properties.put(property.substring(0, equals), property.substring(equals + 1));
+                }
+                result.put(PREFIX + line.substring(0, space), properties);
+            }
+        } catch (IOException | RuntimeException e) {
+            logger.error("Could not read the default properties of blocks", e);
+        }
+        return result;
     }
 
     private static int getInt(JSONObject object, String key) {
@@ -353,6 +386,7 @@ final class BlockTextures {
     private static final String PREFIX = "minecraft:", ASSETS = "assets/minecraft/";
     private static final Logger logger = LoggerFactory.getLogger(BlockTextures.class);
 
+    private static final Map<String, Map<String, String>> DEFAULT_PROPERTIES = loadDefaultProperties();
     /** The contents of the relevant files. Empty if there are no textures. */
     private static final Map<String, byte[]> files = new HashMap<>();
     private static final Map<String, Texture> textures = new HashMap<>();

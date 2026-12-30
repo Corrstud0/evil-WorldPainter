@@ -50,7 +50,6 @@ public class CavesExporter extends AbstractCavesExporter<Caves> implements Secon
                 maxZForWorld = Math.min(settings.getMaximumLevel(), minecraftWorld.getMaxHeight() - 1),
                 minimumLevel = settings.getCavesEverywhereLevel();
         final boolean surfaceBreaking = settings.isSurfaceBreaking();
-        final Random random = new Random();
         final CaveSettings caveSettings = new CaveSettings();
         caveSettings.minZ = minZ;
         caveSettings.waterLevel = settings.waterLevel;
@@ -70,23 +69,16 @@ public class CavesExporter extends AbstractCavesExporter<Caves> implements Secon
                 if ((tile == null) || ((minimumLevel == 0) && (! tile.hasLayer(Caves.INSTANCE)))) {
                     continue;
                 }
-                for (int xInTile = 0; xInTile < TILE_SIZE; xInTile++) {
-                    for (int yInTile = 0; yInTile < TILE_SIZE; yInTile++) {
-                        final int x = (tileX << TILE_SIZE_BITS) | xInTile, y = (tileY << TILE_SIZE_BITS) | yInTile;
-                        final int cavesValue = Math.max(minimumLevel, tile.getLayerValue(Caves.INSTANCE, xInTile, yInTile));
-                        if (cavesValue > 0) {
-                            final int height = tile.getIntHeight(xInTile, yInTile);
-                            final int maxZ = Math.min(maxZForWorld, height - (surfaceBreaking ? 0 : dimension.getTopLayerDepth(x, y, height)));
-                            random.setSeed(dimension.getSeed() + x * 65537L + y);
-                            for (int z = minZ; z <= maxZ; z++) {
-                                if (cavesValue > random.nextInt(CAVE_CHANCE)) {
-                                    caveSettings.start = new Point3i(x, y, z);
-                                    caveSettings.length = MathUtils.clamp(0, (int) Math.round((random.nextGaussian() + 2.0) * (MAX_CAVE_LENGTH / 3.0)), MAX_CAVE_LENGTH);
-                                    createTunnel(minecraftWorld, area, exportedArea, dimension, new Random(random.nextLong()), caveSettings, surfaceBreaking, minimumLevel);
-                                }
-                            }
-                        }
+                for (CaveStart start: getCaveStarts(tile, minZ, maxZForWorld)) {
+                    // Each step is one block long, so skip the ones that can't reach the exported area
+                    final double reach = start.length + caveSettings.maxRadius + 3;
+                    if ((start.x + reach < exportedArea.x) || (start.x - reach > exportedArea.x + exportedArea.width)
+                            || (start.y + reach < exportedArea.y) || (start.y - reach > exportedArea.y + exportedArea.height)) {
+                        continue;
                     }
+                    caveSettings.start = new Point3i(start.x, start.y, start.z);
+                    caveSettings.length = start.length;
+                    createTunnel(minecraftWorld, area, exportedArea, dimension, new Random(start.seed), caveSettings, surfaceBreaking, minimumLevel);
                 }
             }
         }
@@ -103,6 +95,35 @@ public class CavesExporter extends AbstractCavesExporter<Caves> implements Secon
             decorateBlock(minecraftWorld, random, x, y, z);
         });
         return null;
+    }
+
+    /**
+     * Get the places on a tile where caves start. This only depends on the tile, the settings and the seed.
+     */
+    protected List<CaveStart> getCaveStarts(Tile tile, int minZ, int maxZForWorld) {
+        final CavesSettings settings = (CavesSettings) super.settings;
+        final int minimumLevel = settings.getCavesEverywhereLevel();
+        final boolean surfaceBreaking = settings.isSurfaceBreaking();
+        final Random random = new Random();
+        final List<CaveStart> starts = new ArrayList<>();
+        for (int xInTile = 0; xInTile < TILE_SIZE; xInTile++) {
+            for (int yInTile = 0; yInTile < TILE_SIZE; yInTile++) {
+                final int x = (tile.getX() << TILE_SIZE_BITS) | xInTile, y = (tile.getY() << TILE_SIZE_BITS) | yInTile;
+                final int cavesValue = Math.max(minimumLevel, tile.getLayerValue(Caves.INSTANCE, xInTile, yInTile));
+                if (cavesValue > 0) {
+                    final int height = tile.getIntHeight(xInTile, yInTile);
+                    final int maxZ = Math.min(maxZForWorld, height - (surfaceBreaking ? 0 : dimension.getTopLayerDepth(x, y, height)));
+                    random.setSeed(dimension.getSeed() + x * 65537L + y);
+                    for (int z = minZ; z <= maxZ; z++) {
+                        if (cavesValue > random.nextInt(CAVE_CHANCE)) {
+                            final int length = MathUtils.clamp(0, (int) Math.round((random.nextGaussian() + 2.0) * (MAX_CAVE_LENGTH / 3.0)), MAX_CAVE_LENGTH);
+                            starts.add(new CaveStart(x, y, z, length, random.nextLong()));
+                        }
+                    }
+                }
+            }
+        }
+        return starts;
     }
 
     private void createTunnel(MinecraftWorld world, Rectangle area, Rectangle exportedArea, Dimension dimension, Random random, CaveSettings tunnelSettings, boolean surfaceBreaking, int minimumLevel) {
@@ -273,6 +294,22 @@ public class CavesExporter extends AbstractCavesExporter<Caves> implements Secon
     private static final int CAVE_CHANCE = 131072;
 
     private static final Logger logger = LoggerFactory.getLogger(CavesExporter.class);
+
+    /**
+     * Where a cave starts, and what determines its shape.
+     */
+    protected static final class CaveStart {
+        CaveStart(int x, int y, int z, int length, long seed) {
+            this.x = x;
+            this.y = y;
+            this.z = z;
+            this.length = length;
+            this.seed = seed;
+        }
+
+        final int x, y, z, length;
+        final long seed;
+    }
 
     /**
      * Settings for an individual cave.

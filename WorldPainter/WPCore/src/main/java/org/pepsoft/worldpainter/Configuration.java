@@ -882,7 +882,28 @@ public final class Configuration implements Serializable, EventLogger, Minecraft
         this.threeDeeCameraShared = threeDeeCameraShared;
     }
 
-    /** The name that is shown with the camera of the 3D view on the server, or null if the user has not chosen one. */
+    /** Whether to show the players and the other cameras on the server in the 3D view. */
+    public synchronized boolean isThreeDeePlayers() {
+        return (threeDeePlayers == null) || threeDeePlayers;
+    }
+
+    public synchronized void setThreeDeePlayers(boolean threeDeePlayers) {
+        this.threeDeePlayers = threeDeePlayers;
+    }
+
+    /** Whether to show the chat of the server in the 3D view. */
+    public synchronized boolean isThreeDeeChat() {
+        return (threeDeeChat == null) || threeDeeChat;
+    }
+
+    public synchronized void setThreeDeeChat(boolean threeDeeChat) {
+        this.threeDeeChat = threeDeeChat;
+    }
+
+    /**
+     * The name that is shown on the server with the camera of the 3D view, and with what the user says in the chat, or null if
+     * they have not chosen one.
+     */
     public synchronized String getThreeDeeCameraName() {
         return threeDeeCameraName;
     }
@@ -907,6 +928,15 @@ public final class Configuration implements Serializable, EventLogger, Minecraft
 
     public synchronized void setThreeDeeExistingCaveShapes(boolean threeDeeExistingCaveShapes) {
         this.threeDeeExistingCaveShapes = threeDeeExistingCaveShapes;
+    }
+
+    /** Whether to show the caves that WorldPainter will make when the world is exported. */
+    public synchronized boolean isThreeDeeCavePreview() {
+        return (threeDeeCavePreview != null) && threeDeeCavePreview;
+    }
+
+    public synchronized void setThreeDeeCavePreview(boolean threeDeeCavePreview) {
+        this.threeDeeCavePreview = threeDeeCavePreview;
     }
 
     public synchronized boolean isThreeDeeExistingCaves() {
@@ -1541,7 +1571,7 @@ public final class Configuration implements Serializable, EventLogger, Minecraft
     private int viewDistance = 192; // 12 chunks (default of Minecraft 1.18.2)
     // Settings of the 3D view, or null for the defaults
     private Integer threeDeeViewDistance, threeDeeQuality;
-    private Boolean threeDeeTextures, threeDeeShadows, threeDeeGraphicsCard, threeDeeExistingPlants, threeDeeExistingBuildings, threeDeeExistingCaves, threeDeeExistingCaveShapes, threeDeeOrbiting, threeDeeCameraShared, syncLive;
+    private Boolean threeDeeTextures, threeDeeShadows, threeDeeGraphicsCard, threeDeeExistingPlants, threeDeeExistingBuildings, threeDeeExistingCaves, threeDeeExistingCaveShapes, threeDeeCavePreview, threeDeeOrbiting, threeDeeCameraShared, threeDeePlayers, threeDeeChat, syncLive;
     private String syncServerAddress, syncServerKey, syncServerWorld, syncPulledWorld, syncPulledArea, threeDeeCameraName;
     /** Only contains standard classes, so that older versions can still read the configuration. */
     private List<Map<String, String>> syncRecentWorlds;

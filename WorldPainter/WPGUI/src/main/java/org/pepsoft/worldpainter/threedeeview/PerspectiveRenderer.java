@@ -622,6 +622,8 @@ final class PerspectiveRenderer {
 
     /** To find the block that was hit, instead of the one in front of it. */
     static final double HIGHLIGHT_OFFSET = 0.002;
+    /** The feet of a player are on the ground, and not behind it. */
+    private static final double SIGHT_MARGIN = 0.02;
     static final double FIELD_OF_VIEW = Math.toRadians(60);
 
     private static final double WATER_SURFACE = 0.875, OCCLUSION_DISTANCE = 200;
@@ -647,6 +649,55 @@ final class PerspectiveRenderer {
         boolean waterFromAbove;
         /** For tracing shadows. */
         Hit shadow;
+    }
+
+    /**
+     * Determines what is between the camera and something that is not part of the scene. For use by one thread.
+     */
+    final class Sight {
+        /**
+         * @param pixelSize The size of a pixel at a distance of one block.
+         */
+        Sight(Scene scene, Camera camera, double pixelSize) {
+            this.scene = scene;
+            this.camera = camera;
+            hit.textures = textures;
+            hit.pixelSize = pixelSize;
+        }
+
+        /**
+         * Check whether there is something solid in front of a location.
+         *
+         * @param distance The distance from the camera to the location, in the specified direction.
+         */
+        boolean isBlocked(double dx, double dy, double dz, double distance) {
+            march(scene, camera.x, camera.y, camera.z, dx, dy, dz, distance, hit);
+            waterLength = (hit.waterStart >= 0) ? Math.max(Math.min(hit.waterLength, distance - hit.waterStart), 0.0) : 0.0;
+            return hit.distance < distance - SIGHT_MARGIN;
+        }
+
+        /**
+         * Get the amount of water in front of the last location.
+         */
+        double getWaterLength() {
+            return waterLength;
+        }
+
+        /**
+         * Apply the water and fog in front of a location to its colour.
+         */
+        int applyAir(int colour, double dz, double distance, double waterLength) {
+            if (waterLength > 0) {
+                colour = mix(colour, waterColour, 1.0 - 0.6 * Math.exp(-waterLength * 0.15));
+            }
+            final int sky = (dz > 0) ? mix(horizonColour, skyColour, Math.min(dz * 2.0, 1.0)) : horizonColour;
+            return mix(colour, sky, getFog(distance, scene.viewDistance));
+        }
+
+        private final Scene scene;
+        private final Camera camera;
+        private final Hit hit = new Hit();
+        private double waterLength;
     }
 
     /**

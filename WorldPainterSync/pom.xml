@@ -4,7 +4,7 @@
     <modelVersion>4.0.0</modelVersion>
     <groupId>org.pepsoft.worldpainter</groupId>
     <artifactId>WorldPainterSync</artifactId>
-    <version>1.7.0</version>
+    <version>1.11.0</version>
     <properties>
         <maven.compiler.release>25</maven.compiler.release>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
@@ -17,6 +17,10 @@
         <repository>
             <id>multiverse</id>
             <url>https://repo.onarandombox.com/content/groups/public/</url>
+        </repository>
+        <repository>
+            <id>discordsrv</id>
+            <url>https://nexus.scarsz.me/content/groups/public/</url>
         </repository>
     </repositories>
     <dependencies>
@@ -31,6 +35,19 @@
             <artifactId>multiverse-core</artifactId>
             <version>5.9.0</version>
             <scope>provided</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.discordsrv</groupId>
+            <artifactId>discordsrv</artifactId>
+            <version>1.30.6</version>
+            <scope>provided</scope>
+            <exclusions>
+                <!-- What is needed is in it, with other package names -->
+                <exclusion>
+                    <groupId>*</groupId>
+                    <artifactId>*</artifactId>
+                </exclusion>
+            </exclusions>
         </dependency>
     </dependencies>
     <build>

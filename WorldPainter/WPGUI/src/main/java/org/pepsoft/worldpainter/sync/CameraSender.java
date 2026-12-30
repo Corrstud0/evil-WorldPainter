@@ -35,7 +35,15 @@ public final class CameraSender {
         return (world != null) && (config != null) && (config.getSyncServerAddress() != null) && (config.getSyncServerKey() != null) && (getServerWorld(world) != null);
     }
 
-    private static String getServerWorld(World2 world) {
+    /**
+     * Get the id with which the camera is shown on the server, or {@code null} if it isn't. May be invoked on any thread.
+     */
+    public String getId() {
+        final Sender sender = this.sender;
+        return (sender != null) ? sender.id : null;
+    }
+
+    static String getServerWorld(World2 world) {
         final Map<String, String> origin = world.getAttribute(SyncClient.ATTRIBUTE_ORIGIN).orElse(null);
         return (origin != null) ? origin.get("world") : null;
     }
@@ -67,7 +75,7 @@ public final class CameraSender {
 
     private final Supplier<Camera> cameraSupplier;
     private final Consumer<String> statusListener;
-    private Sender sender;
+    private volatile Sender sender;
 
     /** In milliseconds. The server hides a camera after twenty seconds without a message. */
     private static final int SEND_INTERVAL = 200, KEEP_ALIVE_INTERVAL = 5000, RETRY_INTERVAL = 15000;

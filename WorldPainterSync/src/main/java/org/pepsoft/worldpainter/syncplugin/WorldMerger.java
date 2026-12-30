@@ -1,14 +1,21 @@
 package org.pepsoft.worldpainter.syncplugin;
 
+import io.papermc.paper.entity.TeleportFlag;
 import io.papermc.paper.registry.RegistryAccess;
 import io.papermc.paper.registry.RegistryKey;
 import org.bukkit.*;
 import org.bukkit.block.Biome;
 import org.bukkit.block.Block;
+import org.bukkit.block.BlockFace;
 import org.bukkit.block.BlockState;
+import org.bukkit.block.Container;
 import org.bukkit.block.data.BlockData;
-import org.bukkit.entity.Entity;
-import org.bukkit.entity.Player;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.Listener;
+import org.bukkit.event.hanging.HangingBreakEvent;
+import org.bukkit.entity.*;
+import org.bukkit.potion.PotionEffect;
+import org.bukkit.potion.PotionEffectType;
 import org.bukkit.scheduler.BukkitTask;
 
 import java.io.*;
@@ -25,7 +32,7 @@ import java.util.zip.GZIPInputStream;
  * Applies changes from WorldPainter to a world while it is in use, block by block. A chunk is skipped if someone has
  * changed something in it at the same time.
  */
-final class WorldMerger {
+final class WorldMerger implements Listener {
     WorldMerger(SyncPlugin plugin, WorldSwapper swapper) {
         this.plugin = plugin;
         this.swapper = swapper;
@@ -53,6 +60,20 @@ final class WorldMerger {
             for (int i = 0; i < merge.chunkCount; i++) {
                 final Changes changes = merge.read(in);
                 regions.add("r." + (changes.x >> 5) + "." + (changes.z >> 5) + ".mca");
+                merge.findCopies(changes);
+                if (changes.shifts != null) {
+                    merge.heights.put(getKey(changes.x, changes.z), new Heights(changes.shifts, changes.ground));
+                    // What hangs on something in this chunk may be in the next one
+                    changes.getNeighbours().forEach(face -> regions.add("r." + ((changes.x + face.getModX()) >> 5) + "." + ((changes.z + face.getModZ()) >> 5) + ".mca"));
+                }
+            }
+            if (merge.builds != null) {
+                merge.sourceCount = merge.readCount(in, MAX_SOURCES);
+                for (int i = 0; i < merge.sourceCount; i++) {
+                    final Changes changes = merge.readSource(in);
+                    regions.add("r." + (changes.x >> 5) + "." + (changes.z >> 5) + ".mca");
+                    merge.sources.computeIfAbsent(getKey(changes.x, changes.z), key -> new ArrayList<>()).add(new Source(changes.build, changes.bottom, changes.top));
+                }
             }
             if (in.read() != -1) {
                 throw new IOException("Unexpected data after the changes");
@@ -77,8 +98,51 @@ final class WorldMerger {
             throw new InterruptedIOException("The plugin is being disabled");
         }
         merge.in = merge.open();
+        if (merge.builds != null) {
+            merge.checkIn = merge.open();
+        }
+        protectHangings(merge, queue);
+        merge.startPhase((merge.builds != null) ? Phase.CHECK : Phase.APPLY);
         swapper.setBusy(id, "Merging: 0%");
         merge.task = Bukkit.getScheduler().runTaskTimer(plugin, merge::run, 1, 1);
+    }
+
+    /**
+     * Make sure that nothing falls off a wall during a merge. The ground and what stands on it do not always move at the
+     * same time: if something stands on the edge between two parts of a merge it has to wait until the end.
+     */
+    private synchronized void protectHangings(Merge merge, String queue) {
+        if (queue.isEmpty() || (! queue.equals(protectedQueue))) {
+            protectedChunks.clear();
+            protectedQueue = queue;
+        }
+        protectedWorld = merge.world.getUID();
+        final Set<Long> chunks = new HashSet<>(merge.heights.keySet());
+        chunks.addAll(merge.sources.keySet());
+        for (long key: chunks) {
+            for (int dx = -1; dx <= 1; dx++) {
+                for (int dz = -1; dz <= 1; dz++) {
+                    protectedChunks.add(getKey((int) (key >> 32) + dx, (int) key + dz));
+                }
+            }
+        }
+        protectedUntil = System.nanoTime() + PROTECTION_TIME;
+    }
+
+    @EventHandler(ignoreCancelled = true)
+    public synchronized void onHangingBreak(HangingBreakEvent event) {
+        if ((event.getCause() != HangingBreakEvent.RemoveCause.PHYSICS) && (event.getCause() != HangingBreakEvent.RemoveCause.OBSTRUCTION)) {
+            return;
+        } else if (protectedChunks.isEmpty() || (! event.getEntity().getWorld().getUID().equals(protectedWorld))) {
+            return;
+        } else if (System.nanoTime() - protectedUntil > 0) {
+            protectedChunks.clear();
+            return;
+        }
+        final Location location = event.getEntity().getLocation();
+        if (protectedChunks.contains(getKey(location.getBlockX() >> 4, location.getBlockZ() >> 4))) {
+            event.setCancelled(true);
+        }
     }
 
     private void backUp(String worldName, Path worldFolder, Set<String> regions, String queue) throws IOException, InterruptedException {
@@ -110,10 +174,22 @@ final class WorldMerger {
     private volatile String skippedChunks = "";
     private volatile String lastQueue = "";
     private volatile Path lastBackup;
+    /** The chunks in which nothing may fall off a wall for now. */
+    private final Set<Long> protectedChunks = new HashSet<>();
+    private String protectedQueue = "";
+    private UUID protectedWorld;
+    private long protectedUntil;
 
-    private static final int MAGIC = 0x57504d31;
+    private static long getKey(int x, int z) {
+        return ((long) x << 32) | (z & 0xffffffffL);
+    }
+
+    private static final int MAGIC = 0x57504d31, MAGIC_BUILDS = 0x57504d32;
+    private static final int MAX_BUILDS = 100_000, MAX_SOURCES = 1_000_000, MAX_CAPTURES = 1_000_000;
     /** In milliseconds. A tick should not take more than 50, or the server becomes slow. */
     private static final int TARGET_TICK_TIME = 45, MIN_TIME_PER_TICK = 5;
+    /** In nanoseconds. This starts again with every part of a merge. */
+    private static final long PROTECTION_TIME = 10 * 60 * 1_000_000_000L;
     private static final int MAX_LOADING_CHUNKS = 16, MAX_WAIT_TICKS = 200;
     /** Blocks that come and go by themselves. */
     private static final Set<Material> CHANGEABLE = EnumSet.of(Material.AIR, Material.CAVE_AIR, Material.VOID_AIR, Material.WATER, Material.LAVA, Material.BUBBLE_COLUMN, Material.SNOW, Material.ICE,
@@ -135,13 +211,17 @@ final class WorldMerger {
         DataInputStream open() throws IOException {
             final DataInputStream in = new DataInputStream(new BufferedInputStream(new GZIPInputStream(Files.newInputStream(file), 65536), 65536));
             try {
-                if (in.readInt() != MAGIC) {
+                final int magic = in.readInt();
+                if ((magic != MAGIC) && (magic != MAGIC_BUILDS)) {
                     throw new IOException("Not a file with changes");
                 }
                 minHeight = in.readInt();
                 maxHeight = in.readInt();
                 blockNames = readNames(in);
                 biomeNames = readNames(in);
+                if (magic == MAGIC_BUILDS) {
+                    readBuilds(in);
+                }
                 chunkCount = in.readInt();
                 if ((chunkCount < 0) || (maxHeight <= minHeight) || (maxHeight - minHeight > 4096)) {
                     throw new IOException("Invalid header");
@@ -151,6 +231,43 @@ final class WorldMerger {
                 in.close();
                 throw e;
             }
+        }
+
+        /**
+         * Read what has to be moved, copied and deleted.
+         */
+        private void readBuilds(DataInputStream in) throws IOException {
+            captures = new int[readCount(in, MAX_CAPTURES)][];
+            for (int i = 0; i < captures.length; i++) {
+                captures[i] = new int[] {in.readInt(), in.readInt(), in.readInt()};
+                if ((captures[i][1] < minHeight) || (captures[i][1] >= maxHeight) || (! isValid(captures[i][0] >> 4, captures[i][2] >> 4))) {
+                    throw new IOException("Invalid block");
+                }
+            }
+            builds = new Build[readCount(in, MAX_BUILDS)];
+            for (int i = 0; i < builds.length; i++) {
+                final boolean removed = in.readBoolean();
+                final int[][] offsets = new int[readCount(in, 10000)][];
+                for (int j = 0; j < offsets.length; j++) {
+                    offsets[j] = new int[] {in.readInt(), in.readInt(), in.readInt()};
+                    if ((Math.abs((long) offsets[j][0]) > 60_000_000) || (Math.abs((long) offsets[j][1]) > 8192) || (Math.abs((long) offsets[j][2]) > 60_000_000)) {
+                        throw new IOException("Invalid distance");
+                    }
+                }
+                builds[i] = new Build(removed, offsets);
+            }
+        }
+
+        private int readCount(DataInputStream in, int max) throws IOException {
+            final int count = in.readInt();
+            if ((count < 0) || (count > max)) {
+                throw new IOException("Invalid count");
+            }
+            return count;
+        }
+
+        private static boolean isValid(int chunkX, int chunkZ) {
+            return (Math.abs((long) chunkX) <= 1875000) && (Math.abs((long) chunkZ) <= 1875000);
         }
 
         private String[] readNames(DataInputStream in) throws IOException {
@@ -170,24 +287,8 @@ final class WorldMerger {
             changes.x = in.readInt();
             changes.z = in.readInt();
             changes.isNew = in.readBoolean();
-            final int count = in.readInt(), positionCount = (maxHeight - minHeight) << 8;
-            if ((count < 0) || (count > positionCount) || (Math.abs((long) changes.x) > 1875000) || (Math.abs((long) changes.z) > 1875000)) {
-                throw new IOException("Invalid chunk");
-            }
-            changes.positions = new int[count];
-            changes.oldBlocks = new int[count];
-            changes.newBlocks = new int[count];
-            int position = 0;
-            for (int i = 0; i < count; i++) {
-                final int difference = readNumber(in);
-                position += (difference >>> 1) ^ -(difference & 1);
-                changes.positions[i] = position;
-                changes.oldBlocks[i] = readNumber(in) - 1;
-                changes.newBlocks[i] = readNumber(in);
-                if ((position < 0) || (position >= positionCount) || (changes.oldBlocks[i] < -1) || (changes.oldBlocks[i] >= blockNames.length) || (changes.newBlocks[i] < 0) || (changes.newBlocks[i] >= blockNames.length)) {
-                    throw new IOException("Invalid change");
-                }
-            }
+            readBlocks(in, changes);
+            final int positionCount = (maxHeight - minHeight) << 8;
             final int moveCount = in.readInt();
             if ((moveCount < 0) || (moveCount > positionCount)) {
                 throw new IOException("Invalid number of block entities");
@@ -218,7 +319,67 @@ final class WorldMerger {
                     changes.ground[i] = in.readShort();
                 }
             }
+            if (builds != null) {
+                changes.copies = new int[readCount(in, positionCount * 2)][];
+                for (int i = 0; i < changes.copies.length; i++) {
+                    changes.copies[i] = new int[] {in.readInt(), in.readInt()};
+                    if ((changes.copies[i][0] < 0) || (changes.copies[i][0] >= captures.length) || (changes.copies[i][1] < 0) || (changes.copies[i][1] >= positionCount)) {
+                        throw new IOException("Invalid copy");
+                    }
+                }
+                changes.placedBuilds = new int[readCount(in, builds.length)];
+                for (int i = 0; i < changes.placedBuilds.length; i++) {
+                    changes.placedBuilds[i] = in.readInt();
+                    if ((changes.placedBuilds[i] < 0) || (changes.placedBuilds[i] >= builds.length)) {
+                        throw new IOException("Invalid build");
+                    }
+                }
+            }
             return changes;
+        }
+
+        /**
+         * Read where something that is moved, copied or deleted comes from, and what has to be done there once it is in its
+         * new location.
+         */
+        Changes readSource(DataInputStream in) throws IOException {
+            final Changes changes = new Changes();
+            changes.build = in.readInt();
+            if ((changes.build < 0) || (changes.build >= builds.length)) {
+                throw new IOException("Invalid build");
+            }
+            changes.x = in.readInt();
+            changes.z = in.readInt();
+            changes.bottom = new short[256];
+            changes.top = new short[256];
+            for (int i = 0; i < 256; i++) {
+                changes.bottom[i] = in.readShort();
+                changes.top[i] = in.readShort();
+            }
+            readBlocks(in, changes);
+            return changes;
+        }
+
+        private void readBlocks(DataInputStream in, Changes changes) throws IOException {
+            final int count = in.readInt(), positionCount = (maxHeight - minHeight) << 8;
+            // If something is put in a new chunk, some blocks occur more than once
+            if ((count < 0) || (count > positionCount * 2) || (! isValid(changes.x, changes.z))) {
+                throw new IOException("Invalid chunk");
+            }
+            changes.positions = new int[count];
+            changes.oldBlocks = new int[count];
+            changes.newBlocks = new int[count];
+            int position = 0;
+            for (int i = 0; i < count; i++) {
+                final int difference = readNumber(in);
+                position += (difference >>> 1) ^ -(difference & 1);
+                changes.positions[i] = position;
+                changes.oldBlocks[i] = readNumber(in) - 1;
+                changes.newBlocks[i] = readNumber(in);
+                if ((position < 0) || (position >= positionCount) || (changes.oldBlocks[i] < -1) || (changes.oldBlocks[i] >= blockNames.length) || (changes.newBlocks[i] < 0) || (changes.newBlocks[i] >= blockNames.length)) {
+                    throw new IOException("Invalid change");
+                }
+            }
         }
 
         private int readNumber(DataInputStream in) throws IOException {
@@ -243,6 +404,7 @@ final class WorldMerger {
             } else if ((world.getMinHeight() != minHeight) || (world.getMaxHeight() != maxHeight)) {
                 throw new SyncException("The world " + worldName + " does not have the same height on the server.");
             }
+            capturedStates = new BlockState[(captures != null) ? captures.length : 0];
             blocks = new BlockData[blockNames.length];
             for (int i = 0; i < blocks.length; i++) {
                 blocks[i] = createBlock(blockNames[i]);
@@ -284,40 +446,45 @@ final class WorldMerger {
                     throw new SyncException("The world " + worldName + " was closed during the merge. Load it and merge again to finish it.");
                 }
                 final long start = System.nanoTime(), end = start + (long) (getTimePerTick() * 1_000_000);
-                while ((loading.size() < MAX_LOADING_CHUNKS) && (readCount < chunkCount)) {
-                    load(read(in));
-                }
-                while ((! loading.isEmpty()) && (System.nanoTime() < end)) {
+                while (System.nanoTime() < end) {
+                    while ((loading.size() < MAX_LOADING_CHUNKS) && (startedCount < getPhaseCount())) {
+                        loading.add(startNext());
+                        startedCount++;
+                    }
+                    if (loading.isEmpty()) {
+                        if (! nextPhase()) {
+                            finish();
+                            return;
+                        }
+                        continue;
+                    }
                     final Changes changes = loading.peek();
-                    if (! changes.chunk.isDone()) {
+                    if (! (changes.chunk.isDone() && ((changes.targetChunk == null) || changes.targetChunk.isDone()) && changes.neighbours.values().stream().allMatch(CompletableFuture::isDone))) {
                         if (++waitTicks > MAX_WAIT_TICKS * 5) {
                             throw new SyncException("The server could not load part of the world. See the server log.");
                         }
                         break;
                     }
                     final Chunk chunk = changes.chunk.get();
-                    if ((changes.shifts != null) && (! chunk.isEntitiesLoaded()) && (++waitTicks < MAX_WAIT_TICKS)) {
+                    if ((chunk != null) && changes.needsEntities && (! chunk.isEntitiesLoaded()) && (++waitTicks < MAX_WAIT_TICKS)) {
+                        break;
+                    }
+                    if (changes.neighbours.values().stream().map(CompletableFuture::join).anyMatch(neighbour -> (neighbour != null) && (! neighbour.isEntitiesLoaded())) && (++waitTicks < MAX_WAIT_TICKS)) {
                         break;
                     }
                     waitTicks = 0;
                     loading.remove();
-                    if (changes.isSkipped || (! isUnchanged(chunk, changes))) {
-                        skipped.add(changes.x + "," + changes.z);
-                    } else {
-                        plugin.getTracker().beforeMerge(world, changes.x, changes.z);
-                        apply(chunk, changes);
-                        plugin.getTracker().afterMerge(world, changes.x, changes.z, client);
+                    process(chunk, changes);
+                    removeTicket(changes.x, changes.z);
+                    if (changes.targetChunk != null) {
+                        removeTicket(changes.targetX, changes.targetZ);
                     }
-                    world.removePluginChunkTicket(changes.x, changes.z, plugin);
+                    changes.neighbours.keySet().forEach(face -> removeTicket(changes.x + face.getModX(), changes.z + face.getModZ()));
                     doneCount++;
                 }
                 // The average over about as many ticks as the server does for its own duration
                 timeUsed += ((System.nanoTime() - start) / 1_000_000.0 - timeUsed) / 100;
-                if (doneCount == chunkCount) {
-                    finish();
-                } else {
-                    swapper.setBusy(id, "Merging: " + (100 * doneCount / chunkCount) + "%");
-                }
+                swapper.setBusy(id, "Merging: " + (int) (100L * doneCount / Math.max(getTotalCount(), 1)) + "%");
             } catch (SyncException e) {
                 stop();
                 swapper.fail(id, e.getMessage());
@@ -337,26 +504,381 @@ final class WorldMerger {
             return Math.clamp(TARGET_TICK_TIME - serverTime, MIN_TIME_PER_TICK, maxTimePerTick);
         }
 
-        private void load(Changes changes) {
-            readCount++;
-            // If it exists by now, someone has been there in the meantime
-            changes.isSkipped = changes.isNew && world.isChunkGenerated(changes.x, changes.z);
-            changes.chunk = world.getChunkAtAsync(changes.x, changes.z, true).thenApply(chunk -> {
-                if (! task.isCancelled()) {
+        void startPhase(Phase phase) {
+            this.phase = phase;
+            startedCount = 0;
+            jobs.clear();
+            if (phase == Phase.CAPTURE) {
+                // Something can hang on a block in the next chunk
+                final Set<Long> chunks = new LinkedHashSet<>();
+                for (long key: sources.keySet()) {
+                    final int x = (int) (key >> 32), z = (int) key;
+                    chunks.addAll(List.of(key, getKey(x - 1, z), getKey(x + 1, z), getKey(x, z - 1), getKey(x, z + 1)));
+                }
+                for (int i = 0; i < captures.length; i++) {
+                    final long key = getKey(captures[i][0] >> 4, captures[i][2] >> 4);
+                    capturesByChunk.computeIfAbsent(key, k -> new ArrayList<>()).add(i);
+                    chunks.add(key);
+                }
+                jobs.addAll(chunks);
+            } else if (phase == Phase.ENTITIES) {
+                capturedEntities.removeIf(entity -> failedBuilds.contains(entity.build));
+            } else if ((phase == Phase.REMOVE) && (sourceCount > 0)) {
+                // If the server crashes now, everything must exist at least once
+                world.save(true);
+            }
+        }
+
+        private int getPhaseCount() {
+            return switch (phase) {
+                case CHECK -> chunkCount + sourceCount;
+                case CAPTURE -> jobs.size();
+                case APPLY -> chunkCount;
+                case ENTITIES -> capturedEntities.size();
+                case REMOVE -> sourceCount;
+            };
+        }
+
+        private int getTotalCount() {
+            return (builds == null) ? chunkCount : (2 * (chunkCount + sourceCount) + sources.size() * 3 + capturedEntities.size());
+        }
+
+        /**
+         * @return Whether there is another phase.
+         */
+        private boolean nextPhase() {
+            if ((builds == null) || (phase == Phase.REMOVE)) {
+                return false;
+            } else if ((phase == Phase.CHECK) && isRefused) {
+                // Something that is moved could end up being incomplete, so don't do anything at all
+                skipped.addAll(allChunks);
+                return false;
+            }
+            startPhase(Phase.values()[phase.ordinal() + 1]);
+            return true;
+        }
+
+        /**
+         * Start loading the next chunk for the current phase.
+         */
+        private Changes startNext() throws IOException {
+            Changes changes = null;
+            switch (phase) {
+                case CHECK -> {
+                    if (startedCount == chunkCount) {
+                        // The number of sources
+                        checkIn.readInt();
+                    }
+                    changes = (startedCount < chunkCount) ? read(checkIn) : readSource(checkIn);
+                    if (changes.isNew) {
+                        // Don't generate it yet
+                        changes.chunk = CompletableFuture.completedFuture(null);
+                        return changes;
+                    }
+                }
+                case CAPTURE -> {
+                    final long key = jobs.get(startedCount);
+                    changes = new Changes();
+                    changes.x = (int) (key >> 32);
+                    changes.z = (int) key;
+                    changes.needsEntities = true;
+                }
+                case APPLY -> {
+                    changes = read(in);
+                    // If it exists by now, someone has been there in the meantime
+                    changes.isSkipped = changes.isNew && world.isChunkGenerated(changes.x, changes.z);
+                    changes.needsEntities = changes.shifts != null;
+                    for (BlockFace face: changes.getNeighbours()) {
+                        changes.neighbours.put(face, load(changes.x + face.getModX(), changes.z + face.getModZ(), false));
+                    }
+                }
+                case ENTITIES -> {
+                    changes = new Changes();
+                    changes.entity = capturedEntities.get(startedCount);
+                    changes.x = changes.entity.chunkX;
+                    changes.z = changes.entity.chunkZ;
+                    changes.needsEntities = true;
+                    if (changes.entity.target != null) {
+                        changes.targetX = changes.entity.target.getBlockX() >> 4;
+                        changes.targetZ = changes.entity.target.getBlockZ() >> 4;
+                        changes.targetChunk = load(changes.targetX, changes.targetZ, true);
+                    }
+                }
+                case REMOVE -> {
+                    if (startedCount == 0) {
+                        // The number of sources
+                        in.readInt();
+                    }
+                    changes = readSource(in);
+                }
+            }
+            changes.chunk = load(changes.x, changes.z, phase == Phase.APPLY);
+            return changes;
+        }
+
+        private CompletableFuture<Chunk> load(int x, int z, boolean generate) {
+            tickets.merge(getKey(x, z), 1, Integer::sum);
+            return world.getChunkAtAsync(x, z, generate).thenApply(chunk -> {
+                if ((chunk != null) && (! task.isCancelled())) {
                     // Keep it loaded until it has been changed
-                    world.addPluginChunkTicket(changes.x, changes.z, plugin);
+                    world.addPluginChunkTicket(x, z, plugin);
                 }
                 return chunk;
             });
-            loading.add(changes);
+        }
+
+        private void removeTicket(int x, int z) {
+            // It may be needed for something else that is already waiting
+            if (tickets.merge(getKey(x, z), -1, (a, b) -> (a + b > 0) ? (a + b) : null) == null) {
+                world.removePluginChunkTicket(x, z, plugin);
+            }
+        }
+
+        private void process(Chunk chunk, Changes changes) {
+            switch (phase) {
+                case CHECK -> {
+                    if (changes.isNew ? world.isChunkGenerated(changes.x, changes.z) : ((changes.positions.length > 0) && ((chunk == null) || (! isUnchanged(chunk, changes))))) {
+                        isRefused = true;
+                    }
+                }
+                case CAPTURE -> {
+                    if (chunk != null) {
+                        capture(chunk);
+                    }
+                }
+                case APPLY -> {
+                    if (changes.isSkipped || (! isUnchanged(chunk, changes))) {
+                        skipped.add(changes.x + "," + changes.z);
+                        if (changes.placedBuilds != null) {
+                            // Leave the original where it is
+                            Arrays.stream(changes.placedBuilds).forEach(failedBuilds::add);
+                        }
+                    } else {
+                        plugin.getTracker().beforeMerge(world, changes.x, changes.z);
+                        apply(chunk, changes);
+                        plugin.getTracker().afterMerge(world, changes.x, changes.z, client);
+                    }
+                }
+                case ENTITIES -> placeEntity(changes.entity);
+                case REMOVE -> {
+                    if ((changes.positions.length == 0) || (! builds[changes.build].removed)) {
+                        return;
+                    } else if (failedBuilds.contains(changes.build) || (chunk == null) || (! isUnchanged(chunk, changes))) {
+                        skipped.add(changes.x + "," + changes.z);
+                    } else {
+                        plugin.getTracker().beforeMerge(world, changes.x, changes.z);
+                        takeAway(chunk, changes);
+                        plugin.getTracker().afterMerge(world, changes.x, changes.z, client);
+                    }
+                }
+            }
+        }
+
+        /**
+         * Remember where the contents of blocks have to be copied to, in case they are changed while this is busy.
+         */
+        void findCopies(Changes changes) {
+            allChunks.add(changes.x + "," + changes.z);
+            for (int i = 0; (changes.copies != null) && (i < changes.copies.length); i++) {
+                final int position = changes.copies[i][1];
+                copyTargets.computeIfAbsent(changes.copies[i][0], key -> new ArrayList<>()).add(new int[] {(changes.x << 4) | (position & 0xf), (position >> 8) + minHeight, (changes.z << 4) | ((position >> 4) & 0xf)});
+            }
+        }
+
+        /**
+         * Remember the contents of the blocks that are moved or copied from a chunk, and everything that hangs on or stands
+         * in what is moved, copied or deleted.
+         */
+        private void capture(Chunk chunk) {
+            for (int i: capturesByChunk.getOrDefault(getKey(chunk.getX(), chunk.getZ()), List.of())) {
+                capturedStates[i] = world.getBlockAt(captures[i][0], captures[i][1], captures[i][2]).getState();
+            }
+            for (Entity entity: chunk.getEntities()) {
+                if ((entity instanceof Player) || (entity instanceof LeashHitch) || entity.isInsideVehicle() || entity.getPassengers().stream().anyMatch(passenger -> passenger instanceof Player)) {
+                    continue;
+                }
+                final Location location = entity.getLocation();
+                int x = location.getBlockX(), z = location.getBlockZ();
+                double y = location.getY();
+                final boolean hanging = entity instanceof Hanging;
+                if (hanging) {
+                    // It belongs to the block behind it
+                    final BlockFace face = ((Hanging) entity).getAttachedFace();
+                    x += face.getModX();
+                    z += face.getModZ();
+                    y = location.getBlockY() + face.getModY();
+                }
+                final boolean decoration = hanging || (entity instanceof ArmorStand) || (entity instanceof Display) || (entity instanceof Interaction);
+                final int column = (x & 0xf) | ((z & 0xf) << 4);
+                for (Source source: sources.getOrDefault(getKey(x >> 4, z >> 4), List.of())) {
+                    // Something can stand on top of it
+                    if ((source.top[column] < 0) || (y < source.bottom[column] + minHeight - 0.01) || (y > source.top[column] + minHeight + (hanging ? 0 : (((entity instanceof Display) || (entity instanceof Interaction)) ? 4 : 1.6)))) {
+                        continue;
+                    }
+                    final Build build = builds[source.build];
+                    for (int i = 0; i < build.offsets.length; i++) {
+                        final boolean move = build.removed && (i == build.offsets.length - 1);
+                        if (move) {
+                            movedEntities.add(entity.getUniqueId());
+                        }
+                        if (move || decoration) {
+                            capturedEntities.add(new CapturedEntity(entity, source.build, location.clone().add(build.offsets[i][0], build.offsets[i][1], build.offsets[i][2]), move));
+                        }
+                    }
+                    if (build.removed && (build.offsets.length == 0) && decoration) {
+                        capturedEntities.add(new CapturedEntity(entity, source.build, null, true));
+                        deletedEntities.computeIfAbsent(getKey(x >> 4, z >> 4), key -> new ArrayList<>()).add(entity.getUniqueId());
+                    }
+                    break;
+                }
+            }
+        }
+
+        /**
+         * Put something that was in, on or attached to a build in its new location.
+         */
+        private void placeEntity(CapturedEntity captured) {
+            final Entity entity = world.getEntity(captured.id);
+            if ((entity == null) || (! entity.isValid())) {
+                return;
+            } else if (captured.target == null) {
+                entity.remove();
+                return;
+            }
+            for (Entity present: world.getNearbyEntities(captured.target, 0.05, 0.05, 0.05)) {
+                if ((present != entity) && ((! captured.move) || (entity instanceof Hanging)) && (present.getType() == entity.getType()) && (present.getLocation().distanceSquared(captured.target) < 0.0001)) {
+                    // It was already copied by a merge that was interrupted
+                    if (captured.move) {
+                        entity.remove();
+                    }
+                    return;
+                }
+            }
+            if (! captured.move) {
+                copy(entity, captured.target);
+            } else if (entity instanceof Hanging) {
+                // Teleporting these does not always work
+                if (copy(entity, captured.target) != null) {
+                    entity.remove();
+                }
+            } else {
+                entity.teleport(captured.target, TeleportFlag.EntityState.RETAIN_PASSENGERS);
+            }
+        }
+
+        /**
+         * Copy something that does not live. {@link Entity#copy(Location)} loses what is in an item frame and on a
+         * painting, and to which side of a block they are attached.
+         */
+        private Entity copy(Entity entity, Location target) {
+            if (! isAttached(entity)) {
+                return entity.copy(target);
+            }
+            final Hanging original = (Hanging) entity;
+            final Location block = target.clone();
+            if (original instanceof Painting painting) {
+                // The location is its centre, which is on the edge of a block if the size is even
+                final BlockFace right = switch (painting.getFacing()) {
+                    case NORTH -> BlockFace.WEST;
+                    case WEST -> BlockFace.SOUTH;
+                    case SOUTH -> BlockFace.EAST;
+                    default -> BlockFace.NORTH;
+                };
+                final double offset = (painting.getArt().getBlockWidth() % 2 == 0) ? 0.5 : 0.0;
+                block.subtract(right.getModX() * offset, (painting.getArt().getBlockHeight() % 2 == 0) ? 0.5 : 0.0, right.getModZ() * offset);
+            }
+            try {
+                return world.spawn(block, original.getType().getEntityClass().asSubclass(Hanging.class), copy -> {
+                    copy.setFacingDirection(original.getFacing(), true);
+                    if ((copy instanceof ItemFrame frame) && (original instanceof ItemFrame originalFrame)) {
+                        frame.setItem(originalFrame.getItem(), false);
+                        frame.setItemDropChance(originalFrame.getItemDropChance());
+                        frame.setRotation(originalFrame.getRotation());
+                        frame.setVisible(originalFrame.isVisible());
+                        frame.setFixed(originalFrame.isFixed());
+                    } else if ((copy instanceof Painting painting) && (original instanceof Painting originalPainting)) {
+                        painting.setArt(originalPainting.getArt(), true);
+                    }
+                    copy.customName(original.customName());
+                    copy.setCustomNameVisible(original.isCustomNameVisible());
+                    copy.setInvulnerable(original.isInvulnerable());
+                    copy.setGlowing(original.isGlowing());
+                    copy.setSilent(original.isSilent());
+                    original.getScoreboardTags().forEach(copy::addScoreboardTag);
+                    original.getPersistentDataContainer().copyTo(copy.getPersistentDataContainer(), true);
+                });
+            } catch (IllegalArgumentException e) {
+                plugin.getLogger().warning("Could not put " + original.getType().getKey() + " at " + target.getBlockX() + "," + target.getBlockY() + "," + target.getBlockZ() + ": " + e.getMessage());
+                return null;
+            }
+        }
+
+        /**
+         * Take something away that has been put in its new location.
+         */
+        private void takeAway(Chunk chunk, Changes changes) {
+            for (int i: capturesByChunk.getOrDefault(getKey(chunk.getX(), chunk.getZ()), List.of())) {
+                // Someone may have put something in a chest or taken it out in the meantime
+                if ((capturedStates[i] instanceof Container before) && (world.getBlockAt(captures[i][0], captures[i][1], captures[i][2]).getState() instanceof Container now)
+                        && (! Arrays.equals(before.getSnapshotInventory().getContents(), now.getSnapshotInventory().getContents()))) {
+                    for (int[] target: copyTargets.getOrDefault(i, List.of())) {
+                        copyState(now, world.getBlockAt(target[0], target[1], target[2]));
+                    }
+                    capturedStates[i] = now;
+                }
+            }
+            for (Entity entity: chunk.getEntities()) {
+                if ((entity instanceof Player player) && (player.getLocation().getY() >= changes.bottom[(player.getLocation().getBlockX() & 0xf) | ((player.getLocation().getBlockZ() & 0xf) << 4)] + minHeight)) {
+                    // The floor might disappear
+                    player.addPotionEffect(new PotionEffect(PotionEffectType.SLOW_FALLING, 400, 0));
+                }
+            }
+            empty(chunk, changes);
+            for (int i = 0; i < changes.positions.length; i++) {
+                getBlock(chunk, changes.positions[i]).setBlockData(blocks[changes.newBlocks[i]], false);
+            }
+        }
+
+        /**
+         * Empty the chests, etc. that will be replaced by something else. Otherwise the server drops what is in them, so
+         * that everything would exist twice if they are moved.
+         *
+         * @param changes The changes that will be made, or {@code null} if everything will be replaced.
+         */
+        private void empty(Chunk chunk, Changes changes) {
+            final BlockState[] states = chunk.getTileEntities(false);
+            if (states.length == 0) {
+                return;
+            }
+            final Map<Integer, Material> newMaterials = new HashMap<>();
+            for (int i = 0; (changes != null) && (i < changes.positions.length); i++) {
+                newMaterials.put(changes.positions[i], blocks[changes.newBlocks[i]].getMaterial());
+            }
+            for (BlockState state: states) {
+                final int position = ((state.getY() - minHeight) << 8) | ((state.getZ() & 0xf) << 4) | (state.getX() & 0xf);
+                final Material newMaterial = (changes != null) ? newMaterials.get(position) : Material.AIR;
+                if ((newMaterial != null) && (newMaterial != state.getType())) {
+                    state.getBlockData().createBlockState().copy(state.getLocation()).update(true, false);
+                }
+            }
+        }
+
+        private static void copyState(BlockState state, Block block) {
+            if (block.getType() == state.getType()) {
+                state.copy(block.getLocation()).update(true, false);
+            }
         }
 
         private void stop() {
             task.cancel();
-            try {
-                in.close();
-            } catch (IOException e) {
-                plugin.getLogger().log(Level.WARNING, "Could not close the changes", e);
+            for (DataInputStream stream: new DataInputStream[] {in, checkIn}) {
+                try {
+                    if (stream != null) {
+                        stream.close();
+                    }
+                } catch (IOException e) {
+                    plugin.getLogger().log(Level.WARNING, "Could not close the changes", e);
+                }
             }
             world.removePluginChunkTickets(plugin);
         }
@@ -365,7 +887,7 @@ final class WorldMerger {
             stop();
             world.save();
             skippedChunks = String.join(";", skipped);
-            plugin.getLogger().info("Merged changes from WorldPainter into " + (chunkCount - skipped.size()) + " chunks of " + worldName + "; skipped " + skipped.size());
+            plugin.getLogger().info("Merged changes from WorldPainter into " + (isRefused ? 0 : chunkCount) + " chunks of " + worldName + "; skipped " + skipped.size());
             swapper.succeed(id, "changes were merged into " + worldName + " at " + DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm").format(LocalDateTime.now()));
         }
 
@@ -399,14 +921,24 @@ final class WorldMerger {
             for (int i = 0; i < states.length; i++) {
                 states[i] = getBlock(chunk, changes.moves[i][0]).getState();
             }
+            for (UUID id: deletedEntities.getOrDefault(getKey(changes.x, changes.z), List.of())) {
+                // Before it notices that there is nothing behind it anymore, and drops
+                final Entity entity = world.getEntity(id);
+                if (entity != null) {
+                    entity.remove();
+                }
+            }
+            empty(chunk, changes);
             for (int i = 0; i < changes.positions.length; i++) {
                 // Without physics, so that nothing falls down, pops off or flows away halfway through
                 getBlock(chunk, changes.positions[i]).setBlockData(blocks[changes.newBlocks[i]], false);
             }
             for (int i = 0; i < states.length; i++) {
-                final Block block = getBlock(chunk, changes.moves[i][1]);
-                if (block.getType() == states[i].getType()) {
-                    states[i].copy(block.getLocation()).update(true, false);
+                copyState(states[i], getBlock(chunk, changes.moves[i][1]));
+            }
+            for (int i = 0; (changes.copies != null) && (i < changes.copies.length); i++) {
+                if (capturedStates[changes.copies[i][0]] != null) {
+                    copyState(capturedStates[changes.copies[i][0]], getBlock(chunk, changes.copies[i][1]));
                 }
             }
             if (changes.biomes != null) {
@@ -422,6 +954,26 @@ final class WorldMerger {
             if (changes.shifts != null) {
                 moveEntities(chunk, changes);
             }
+            if ((changes.placedBuilds != null) && (changes.placedBuilds.length > 0)) {
+                for (Entity entity: chunk.getEntities()) {
+                    if ((entity instanceof Player player) && (! isFree(player.getLocation()))) {
+                        // Something was put there
+                        player.teleport(findRoom(player.getLocation()));
+                        player.setFallDistance(0);
+                    }
+                }
+            }
+        }
+
+        private boolean isFree(Location location) {
+            return location.getBlock().isPassable() && location.clone().add(0, 1, 0).getBlock().isPassable();
+        }
+
+        private Location findRoom(Location location) {
+            while ((location.getY() < maxHeight) && (! isFree(location))) {
+                location.add(0, 1, 0);
+            }
+            return location;
         }
 
         /**
@@ -446,6 +998,7 @@ final class WorldMerger {
         }
 
         private void clear(Chunk chunk) {
+            empty(chunk, null);
             final BlockData air = Material.AIR.createBlockData();
             for (int position = 0; position < (maxHeight - minHeight) << 8; position++) {
                 final Block block = getBlock(chunk, position);
@@ -456,12 +1009,52 @@ final class WorldMerger {
         }
 
         /**
+         * Move what hangs on something in a chunk along with that. It may be in the next chunk itself.
+         */
+        private void moveHangings(Chunk chunk, Changes changes) {
+            if (chunk == null) {
+                return;
+            }
+            for (Entity entity: chunk.getEntities()) {
+                if ((! isAttached(entity)) || movedEntities.contains(entity.getUniqueId())) {
+                    continue;
+                }
+                final Location location = entity.getLocation();
+                final Block support = location.getBlock().getRelative(((Hanging) entity).getAttachedFace());
+                if (((support.getX() >> 4) != changes.x) || ((support.getZ() >> 4) != changes.z)) {
+                    // That happens together with the other chunk, if at all
+                    continue;
+                }
+                final int column = (support.getX() & 0xf) | ((support.getZ() & 0xf) << 4);
+                int shift = changes.shifts[column];
+                if ((shift != 0) && (support.getY() <= changes.ground[column])) {
+                    // It is attached to the ground itself, for instance to a cliff
+                    final Heights own = heights.get(getKey(chunk.getX(), chunk.getZ()));
+                    shift = (own != null) ? own.shifts[(location.getBlockX() & 0xf) | ((location.getBlockZ() & 0xf) << 4)] : 0;
+                }
+                if (shift != 0) {
+                    final Entity copy = copy(entity, location.add(0, shift, 0));
+                    if (copy != null) {
+                        movedEntities.add(copy.getUniqueId());
+                        entity.remove();
+                    }
+                }
+            }
+        }
+
+        private static boolean isAttached(Entity entity) {
+            return (entity instanceof ItemFrame) || (entity instanceof Painting);
+        }
+
+        /**
          * Move everything that is on the ground along with it.
          */
         private void moveEntities(Chunk chunk, Changes changes) {
+            moveHangings(chunk, changes);
+            changes.neighbours.values().forEach(neighbour -> moveHangings(neighbour.join(), changes));
             for (Entity entity: chunk.getEntities()) {
-                if (entity.isInsideVehicle()) {
-                    // Moves along with the vehicle
+                if (entity.isInsideVehicle() || isAttached(entity) || movedEntities.contains(entity.getUniqueId())) {
+                    // Moves along with the vehicle, was in the next chunk before, or belongs to something that will be moved
                     continue;
                 }
                 final Location location = entity.getLocation();
@@ -471,12 +1064,11 @@ final class WorldMerger {
                 }
                 location.add(0, changes.shifts[column], 0);
                 if (entity instanceof Player player) {
-                    while ((location.getY() < maxHeight) && (! (location.getBlock().isPassable() && location.clone().add(0, 1, 0).getBlock().isPassable()))) {
-                        location.add(0, 1, 0);
-                    }
+                    findRoom(location);
                     player.setFallDistance(0);
                 }
                 entity.teleport(location);
+                movedEntities.add(entity.getUniqueId());
             }
         }
 
@@ -485,18 +1077,44 @@ final class WorldMerger {
         /** The average number of milliseconds per tick that this has used. */
         private double timeUsed;
         private final Path file;
-        private int minHeight, maxHeight, chunkCount, readCount, doneCount, waitTicks;
+        private int minHeight, maxHeight, chunkCount, sourceCount, startedCount, doneCount, waitTicks;
+        private Phase phase;
+        /** The coordinates of the blocks of which the contents have to be copied. */
+        private int[][] captures;
+        /** What has to be moved, copied or deleted, or {@code null} if there is nothing. */
+        private Build[] builds;
+        private BlockState[] capturedStates;
+        /** Per chunk what comes from there. */
+        private final Map<Long, List<Source>> sources = new LinkedHashMap<>();
+        private final Map<Long, List<Integer>> capturesByChunk = new HashMap<>();
+        private final Map<Integer, List<int[]>> copyTargets = new HashMap<>();
+        private final List<CapturedEntity> capturedEntities = new ArrayList<>();
+        private final Map<Long, List<UUID>> deletedEntities = new HashMap<>();
+        /** What has been moved up or down along with the ground, or should not be because it belongs to something that is moved. */
+        private final Set<UUID> movedEntities = new HashSet<>();
+        /** How far everything goes up, for all chunks in which something does. */
+        private final Map<Long, Heights> heights = new HashMap<>();
+        private final Set<Integer> failedBuilds = new HashSet<>();
+        /** The chunks that have to be loaded for the current phase. */
+        private final List<Long> jobs = new ArrayList<>();
+        private final Map<Long, Integer> tickets = new HashMap<>();
+        private final Set<String> allChunks = new LinkedHashSet<>();
+        /** Whether nothing should be changed because someone else is changing something. */
+        private boolean isRefused;
         private String[] blockNames, biomeNames;
         private BlockData[] blocks;
         private Biome[] biomes;
         /** Whether every block has its own biome on this server, or {@code null} if that is not known yet. */
         private Boolean biomePerBlock;
         private World world;
-        private DataInputStream in;
+        private DataInputStream in, checkIn;
         private BukkitTask task;
         private final Queue<Changes> loading = new ArrayDeque<>();
-        private final List<String> skipped = new ArrayList<>();
+        private final Set<String> skipped = new LinkedHashSet<>();
     }
+
+    /** Per column of a chunk how far things have to be moved up, and the original height of the ground. */
+    private record Heights(short[] shifts, short[] ground) {}
 
     /**
      * The changes to one chunk. A position is the level above the bottom times 256, plus z times 16, plus x.
@@ -513,5 +1131,89 @@ final class WorldMerger {
         /** Per column how far entities have to be moved up, and the original height of the ground. {@code null} if there is nothing to move. */
         private short[] shifts, ground;
         private CompletableFuture<Chunk> chunk;
+        /** The chunks next to it that may contain something that hangs on something in this one. */
+        private final Map<BlockFace, CompletableFuture<Chunk>> neighbours = new EnumMap<>(BlockFace.class);
+
+        /**
+         * Get on which sides something on the edge of this chunk goes up or down.
+         */
+        private Set<BlockFace> getNeighbours() {
+            final Set<BlockFace> faces = EnumSet.noneOf(BlockFace.class);
+            for (int i = 0; (shifts != null) && (i < 16); i++) {
+                if (shifts[i] != 0) {
+                    faces.add(BlockFace.NORTH);
+                }
+                if (shifts[(15 << 4) | i] != 0) {
+                    faces.add(BlockFace.SOUTH);
+                }
+                if (shifts[i << 4] != 0) {
+                    faces.add(BlockFace.WEST);
+                }
+                if (shifts[(i << 4) | 15] != 0) {
+                    faces.add(BlockFace.EAST);
+                }
+            }
+            return faces;
+        }
+
+        /** Whether the entities in the chunk have to be loaded too. */
+        private boolean needsEntities;
+        /** The numbers of blocks of which the contents have to be copied, and the positions where they go. */
+        private int[][] copies;
+        /** The numbers of what has been moved or copied to here. */
+        private int[] placedBuilds;
+        /** The number of what is moved, copied or deleted from here. */
+        private int build;
+        /** Per column the lowest and highest level that belong to {@link #build}, or -1. */
+        private short[] bottom, top;
+        private CapturedEntity entity;
+        private int targetX, targetZ;
+        private CompletableFuture<Chunk> targetChunk;
+    }
+
+    private enum Phase {
+        /** Check whether nobody has changed anything. */
+        CHECK,
+        /** Remember the contents of everything that is moved or copied. */
+        CAPTURE,
+        /** Change the chunks, including putting everything in its new location. */
+        APPLY,
+        /** Move everything that is in what was moved. */
+        ENTITIES,
+        /** Take away what was moved from its original location. */
+        REMOVE
+    }
+
+    /**
+     * Something that is moved, copied or deleted.
+     *
+     * @param removed Whether it does not stay in its original location.
+     * @param offsets How far away its new locations are.
+     */
+    private record Build(boolean removed, int[][] offsets) {}
+
+    /**
+     * The part of a build that is in one chunk.
+     */
+    private record Source(int build, short[] bottom, short[] top) {}
+
+    /**
+     * Something that is in, on or attached to a build.
+     */
+    private static final class CapturedEntity {
+        private CapturedEntity(Entity entity, int build, Location target, boolean move) {
+            id = entity.getUniqueId();
+            chunkX = entity.getLocation().getBlockX() >> 4;
+            chunkZ = entity.getLocation().getBlockZ() >> 4;
+            this.build = build;
+            this.target = target;
+            this.move = move;
+        }
+
+        private final UUID id;
+        private final int chunkX, chunkZ, build;
+        /** Where it should go, or {@code null} if it should be removed. */
+        private final Location target;
+        private final boolean move;
     }
 }

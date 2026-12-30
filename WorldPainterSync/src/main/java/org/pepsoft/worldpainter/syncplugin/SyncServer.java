@@ -2,6 +2,7 @@ package org.pepsoft.worldpainter.syncplugin;
 
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import org.bukkit.event.HandlerList;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.World;
@@ -16,6 +17,7 @@ import java.io.InterruptedIOException;
 import java.io.OutputStream;
 import java.io.StringWriter;
 import java.net.InetSocketAddress;
+import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
@@ -46,6 +48,7 @@ final class SyncServer {
         this.plugin = plugin;
         this.swapper = swapper;
         merger = new WorldMerger(plugin, swapper);
+        plugin.getServer().getPluginManager().registerEvents(merger, plugin);
         chunkReader = new ChunkReader(plugin);
         this.key = new SecretKeySpec(key.getBytes(StandardCharsets.UTF_8), "HmacSHA256");
         maxUploadSize = plugin.getConfig().getLong("max-upload-mb") * 1024 * 1024;
@@ -71,6 +74,8 @@ final class SyncServer {
         server.createContext("/wpsync/world", exchange -> handle(exchange, "POST", true, this::receiveWorld));
         server.createContext("/wpsync/merge", exchange -> handle(exchange, "POST", true, this::receiveChanges));
         server.createContext(CAMERA_PATH, exchange -> handle(exchange, "POST", true, this::camera));
+        server.createContext(LIVE_PATH, exchange -> handle(exchange, "GET", true, this::live));
+        server.createContext("/wpsync/say", exchange -> handle(exchange, "POST", true, this::say));
         server.createContext(CHUNKS_PATH, exchange -> handle(exchange, "GET", true, this::sendChunks));
         server.createContext(DOWNLOAD_PATH, exchange -> handle(exchange, "GET", true, this::sendWorld));
         server.start();
@@ -79,6 +84,7 @@ final class SyncServer {
     void close() {
         server.stop(0);
         executor.shutdownNow();
+        HandlerList.unregisterAll(merger);
     }
 
     private void handle(HttpExchange exchange, String method, boolean signed, Handler handler) {
@@ -217,6 +223,31 @@ final class SyncServer {
         }
     }
 
+    /**
+     * Report where the players and the other cameras are, and what has been said since the last time.
+     */
+    private void live(HttpExchange exchange, Properties response) throws SyncException {
+        final Map<String, String> query = getQuery(exchange);
+        final String world = getName(exchange, LIVE_PATH);
+        if (query.containsKey("players")) {
+            plugin.getPlayers().describe(world, response);
+            plugin.getCameras().describe(world, getClient(query), response);
+        }
+        if (query.containsKey("chat")) {
+            plugin.getChat().describe(query.get("chat"), response);
+        }
+        // For the next request, which will follow soon
+        challenge(exchange, response);
+    }
+
+    /**
+     * Say something in the chat.
+     */
+    private void say(HttpExchange exchange, Properties response) throws SyncException {
+        final Map<String, String> query = getQuery(exchange);
+        plugin.getChat().say(query.getOrDefault("name", ""), query.getOrDefault("text", ""));
+    }
+
     private void cancel(HttpExchange exchange, Properties response) {
         swapper.cancel(getQuery(exchange).getOrDefault("id", ""));
     }
@@ -228,12 +259,13 @@ final class SyncServer {
 
     private static Map<String, String> getQuery(HttpExchange exchange) {
         final Map<String, String> result = new HashMap<>();
-        final String query = exchange.getRequestURI().getQuery();
+        final String query = exchange.getRequestURI().getRawQuery();
         if (query != null) {
             for (String parameter: query.split("&")) {
                 final int p = parameter.indexOf('=');
                 if (p != -1) {
-                    result.put(parameter.substring(0, p), parameter.substring(p + 1));
+                    // Only now, because a value may contain the same characters. A plus is not a space here
+                    result.put(parameter.substring(0, p), URLDecoder.decode(parameter.substring(p + 1).replace("+", "%2B"), StandardCharsets.UTF_8));
                 }
             }
         }
@@ -624,7 +656,7 @@ final class SyncServer {
     private final Map<String, Long> challenges = new ConcurrentHashMap<>();
     private final SecureRandom random = new SecureRandom();
 
-    private static final String WORLD_PATH = "/wpsync/world/", MERGE_PATH = "/wpsync/merge/", DOWNLOAD_PATH = "/wpsync/download/", CHANGES_PATH = "/wpsync/changes/", CHUNKS_PATH = "/wpsync/chunks/", CAMERA_PATH = "/wpsync/camera/";
+    private static final String WORLD_PATH = "/wpsync/world/", MERGE_PATH = "/wpsync/merge/", DOWNLOAD_PATH = "/wpsync/download/", CHANGES_PATH = "/wpsync/changes/", CHUNKS_PATH = "/wpsync/chunks/", CAMERA_PATH = "/wpsync/camera/", LIVE_PATH = "/wpsync/live/";
     private static final int MAX_CHALLENGES = 1000, MAX_CHUNKS = 512;
 
     @FunctionalInterface

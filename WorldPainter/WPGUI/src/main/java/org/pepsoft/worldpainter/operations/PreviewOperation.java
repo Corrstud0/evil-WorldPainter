@@ -15,6 +15,17 @@ public interface PreviewOperation extends Operation {
     void hover(Point location);
 
     /**
+     * Tell the operation that the mouse is over a location in a view in which things can be seen that are above each
+     * other.
+     *
+     * @param location The location in world coordinates, or {@code null} if the mouse has left the view.
+     * @param height   The height of what the mouse is over, or {@code null} if that is not known.
+     */
+    default void hover(Point location, Integer height) {
+        hover(location);
+    }
+
+    /**
      * Set what should be told about the area that will be changed.
      *
      * @param listener Will be invoked with {@code null} if there is no such area. May itself be {@code null}.

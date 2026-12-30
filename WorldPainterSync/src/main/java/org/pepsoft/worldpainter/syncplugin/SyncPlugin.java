@@ -37,10 +37,18 @@ public final class SyncPlugin extends JavaPlugin {
         selections = new Selections(this);
         tracker = new ChangeTracker(this);
         cameras = new Cameras(this);
+        spectators = new Spectators(this, cameras);
+        players = new Players(this);
+        chat = new Chat(this);
         getServer().getPluginManager().registerEvents(selections, this);
         getServer().getPluginManager().registerEvents(tracker, this);
+        getServer().getPluginManager().registerEvents(chat, this);
+        getServer().getPluginManager().registerEvents(spectators, this);
+        chat.connectDiscord();
         getServer().getScheduler().runTaskTimer(this, tracker::tick, 1, 1);
         getServer().getScheduler().runTaskTimer(this, cameras::tick, 2, 2);
+        getServer().getScheduler().runTaskTimer(this, spectators::tick, 1, 1);
+        getServer().getScheduler().runTaskTimer(this, players::tick, 2, 2);
         getServer().getScheduler().runTaskTimerAsynchronously(this, tracker::save, 6000, 6000);
         start();
     }
@@ -48,11 +56,17 @@ public final class SyncPlugin extends JavaPlugin {
     @Override
     public void onDisable() {
         stop();
+        if (spectators != null) {
+            spectators.clear();
+        }
         if (cameras != null) {
             cameras.clear();
         }
         if (tracker != null) {
             tracker.save();
+        }
+        if (chat != null) {
+            chat.disconnectDiscord();
         }
     }
 
@@ -63,8 +77,8 @@ public final class SyncPlugin extends JavaPlugin {
 
     @Override
     public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
-        // This has a command of its own because it has its own permission
-        final String action = command.getName().equals("wpcamera") ? "camera" : ((args.length > 0) ? args[0] : "status");
+        // These have commands of their own because they have their own permission
+        final String action = command.getName().equals("wpcamera") ? "camera" : command.getName().equals("wpspectate") ? "spectate" : ((args.length > 0) ? args[0] : "status");
         switch (action) {
             case "status":
                 sender.sendMessage((syncServer != null) ? ("Listening for WorldPainter on port " + getConfig().getInt("port")) : "Not listening for WorldPainter; see the server log");
@@ -73,6 +87,10 @@ public final class SyncPlugin extends JavaPlugin {
                 final String missingWorlds = getWorlds().stream().filter(name -> Bukkit.getWorld(name) == null).collect(Collectors.joining(", "));
                 if (! missingWorlds.isEmpty()) {
                     sender.sendMessage("In config.yml, but not loaded on the server: " + missingWorlds + ". Check the name, or load it with /mv load <name>");
+                }
+                final String discordStatus = chat.getDiscordStatus();
+                if (discordStatus != null) {
+                    sender.sendMessage("Chat with Discord: " + discordStatus);
                 }
                 sender.sendMessage("Last sync: " + swapper.getStatus().message());
                 return true;
@@ -98,6 +116,13 @@ public final class SyncPlugin extends JavaPlugin {
                     cameras.teleport(player, getCameraName(command, args));
                 } else {
                     sender.sendMessage(cameras.getLabels().isEmpty() ? "No WorldPainter camera is shown now" : ("Only players can be teleported to a camera. These are shown now: " + String.join(", ", cameras.getLabels())));
+                }
+                return true;
+            case "spectate":
+                if (sender instanceof Player player) {
+                    spectators.toggle(player, getCameraName(command, args));
+                } else {
+                    sender.sendMessage("Only players can look through a camera");
                 }
                 return true;
             case "wand":
@@ -156,16 +181,16 @@ public final class SyncPlugin extends JavaPlugin {
     }
 
     /**
-     * Get what was typed after /wpcamera or /wpsync camera. A name may contain spaces.
+     * Get what was typed after /wpcamera, /wpspectate, /wpsync camera or /wpsync spectate. A name may contain spaces.
      */
     private static String getCameraName(Command command, String[] args) {
-        final int start = command.getName().equals("wpcamera") ? 0 : 1;
+        final int start = command.getName().equals("wpsync") ? 1 : 0;
         return (args.length > start) ? String.join(" ", Arrays.copyOfRange(args, start, args.length)) : "";
     }
 
     @Override
     public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
-        if (command.getName().equals("wpcamera") || ((args.length > 1) && args[0].equals("camera"))) {
+        if ((! command.getName().equals("wpsync")) || ((args.length > 1) && (args[0].equals("camera") || args[0].equals("spectate")))) {
             // Only the last word can be completed, also if the name consists of several
             final String typed = getCameraName(command, args);
             final int start = typed.lastIndexOf(' ') + 1;
@@ -180,6 +205,18 @@ public final class SyncPlugin extends JavaPlugin {
 
     Cameras getCameras() {
         return cameras;
+    }
+
+    Spectators getSpectators() {
+        return spectators;
+    }
+
+    Players getPlayers() {
+        return players;
+    }
+
+    Chat getChat() {
+        return chat;
     }
 
     ChangeTracker getTracker() {
@@ -222,9 +259,12 @@ public final class SyncPlugin extends JavaPlugin {
     private Selections selections;
     private ChangeTracker tracker;
     private Cameras cameras;
+    private Spectators spectators;
+    private Players players;
+    private Chat chat;
     private SyncServer syncServer;
 
-    private static final List<String> ACTIONS = List.of("status", "wand", "pos1", "pos2", "area", "clear", "camera", "key", "reload");
+    private static final List<String> ACTIONS = List.of("status", "wand", "pos1", "pos2", "area", "clear", "camera", "spectate", "key", "reload");
 
     /**
      * Generates nothing, so that the map is surrounded by void.

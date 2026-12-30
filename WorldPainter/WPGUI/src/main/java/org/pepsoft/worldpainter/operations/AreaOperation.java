@@ -36,14 +36,6 @@ abstract class AreaOperation extends MouseOrTabletOperation implements FilteredO
     AreaOperation(String name, String description, WorldPainter view, String statisticsKey, String iconName, String hint) {
         super(name, description, view, statisticsKey, iconName);
         this.hint = hint;
-        // Has a fixed size, so that the panel does not change size when the text does
-        statusText.setEditable(false);
-        statusText.setFocusable(false);
-        statusText.setOpaque(false);
-        statusText.setBorder(null);
-        statusText.setLineWrap(true);
-        statusText.setWrapStyleWord(true);
-        statusText.setFont(new JCheckBox().getFont());
     }
 
     /**
@@ -60,6 +52,13 @@ abstract class AreaOperation extends MouseOrTabletOperation implements FilteredO
      * Explain why there is no area at a location for which there is a tile.
      */
     abstract String getReason(Dimension dimension, int x, int y);
+
+    /**
+     * Whether the area is different for every location, as opposed to being the same for all locations in it.
+     */
+    boolean isDifferentPerColumn() {
+        return false;
+    }
 
     interface Finder {
         /**
@@ -150,7 +149,7 @@ abstract class AreaOperation extends MouseOrTabletOperation implements FilteredO
         if ((dimension == null) || (location == null)) {
             clearPreview();
             return;
-        } else if ((preview != null) && (! previewStale) && (previewDimension == dimension) && preview.contains(location.x, location.y)) {
+        } else if ((preview != null) && (! previewStale) && (previewDimension == dimension) && (isDifferentPerColumn() ? location.equals(previewLocation) : preview.contains(location.x, location.y))) {
             // Still the same area
             return;
         }
@@ -192,6 +191,7 @@ abstract class AreaOperation extends MouseOrTabletOperation implements FilteredO
             previewListener.accept(highlight);
         }
         preview = area;
+        previewLocation = location;
         previewDimension = dimension;
         if (area == null) {
             mapView.setHighlight(null);
@@ -225,7 +225,7 @@ abstract class AreaOperation extends MouseOrTabletOperation implements FilteredO
         listenedTiles.clear();
     }
 
-    final JTextArea statusText = new JTextArea(3, 1);
+    final JTextArea statusText = new StatusText(3);
     private final String hint;
     private WorldPainter mapView;
     private Filter filter;
@@ -233,6 +233,7 @@ abstract class AreaOperation extends MouseOrTabletOperation implements FilteredO
     /** The location of the mouse on the map, or {@code null} if it isn't there. */
     private Point location;
     private ConnectedArea preview;
+    private Point previewLocation;
     private Dimension previewDimension;
     private boolean previewStale;
     private volatile int search;

@@ -86,18 +86,27 @@ public final class ExistingMap {
 
     /**
      * Record that something has been built in some chunks, possibly deeper than would normally be noticed, so that they
-     * can be merged once the user has unlocked them.
+     * can be merged once the user has unlocked them. Or that nothing is left of it.
      */
     @SuppressWarnings("unchecked") // Guaranteed by the code
-    void setBuilt(Set<Point> chunks) {
+    void setBuilt(Set<Point> chunks, boolean built) {
         final Map<Point, byte[]> landscapes = (Map<Point, byte[]>) data.get("landscape");
         for (Point coords: chunks) {
             final Landscape landscape = getLandscape(coords.x >> 3, coords.y >> 3);
             if (landscape != null) {
-                landscape.built[(coords.x & 7) | ((coords.y & 7) << 3)] = true;
+                landscape.built[(coords.x & 7) | ((coords.y & 7) << 3)] = built;
                 landscapes.put(new Point(coords.x >> 3, coords.y >> 3), landscape.toBytes());
             }
         }
+    }
+
+    /**
+     * Record that it is not known what stands on some tiles.
+     */
+    @SuppressWarnings("unchecked") // Guaranteed by the code
+    void forgetObjects(Set<Point> tiles) {
+        ((Map<Point, byte[]>) data.get("objects")).keySet().removeAll(tiles);
+        ((Set<Point>) data.computeIfAbsent("missingObjects", key -> new HashSet<Point>())).addAll(tiles);
     }
 
     /** Whether this is still what is stored in a world. */
@@ -701,79 +710,71 @@ public final class ExistingMap {
      * server.
      *
      * @param dimension The current landscape.
+     * @param builds    What has been moved, copied or deleted.
      */
     @SuppressWarnings("unchecked") // Guaranteed by the code
-    public void visitObjects(Dimension dimension, int tileX, int tileY, boolean showPlants, boolean showBuildings, ObjectVisitor visitor) {
-        final byte[] bytes = ((Map<Point, byte[]>) data.get("objects")).get(new Point(tileX, tileY));
+    public void visitObjects(Dimension dimension, Builds builds, int tileX, int tileY, boolean showPlants, boolean showBuildings, ObjectVisitor visitor) {
+        final StandingObjects objects = getObjects(tileX, tileY);
         final Landscape landscape = getLandscape(tileX, tileY);
         final Tile tile = dimension.getTile(tileX, tileY);
-        if ((bytes == null) || (landscape == null) || (tile == null)) {
-            return;
-        }
-        final List<String> palette = (List<String>) data.get("palette");
-        final int minHeight = (int) data.get("minHeight");
-        try (DataInputStream in = decompress(bytes)) {
-            final int groupCount = in.readInt();
-            final int[] shifts = new int[groupCount];
-            final boolean[] buildings = new boolean[groupCount];
-            for (int i = 0; i < groupCount; i++) {
-                buildings[i] = in.readBoolean();
-                final int[] contacts = new int[in.readUnsignedByte() * 2];
-                final Map<Point, Integer> heights = new HashMap<>();
-                for (int j = 0; j < contacts.length; j += 2) {
-                    contacts[j] = in.readInt();
-                    contacts[j + 1] = in.readInt();
-                    heights.put(new Point(contacts[j], contacts[j + 1]), (int) in.readShort());
-                }
-                shifts[i] = new ObjectGroups.Group(buildings[i], contacts).getShift((x, z) -> {
-                    final Tile contactTile = dimension.getTile(x >> TILE_SIZE_BITS, z >> TILE_SIZE_BITS);
-                    return (contactTile != null) ? (contactTile.getIntHeight(x & TILE_SIZE_MASK, z & TILE_SIZE_MASK) - heights.get(new Point(x, z))) : 0;
-                });
-            }
-            final int[][] positions = new int[64][], materials = new int[64][];
-            final byte[][] kinds = new byte[64][];
-            for (int property = 0; property < 4; property++) {
-                for (int i = 0; i < 64; i++) {
-                    if (property == 0) {
-                        final int size = in.readInt();
-                        positions[i] = new int[size];
-                        materials[i] = new int[size];
-                        kinds[i] = new byte[size];
-                    }
-                    final int size = positions[i].length;
-                    if (property == 2) {
-                        in.readFully(kinds[i]);
+        if ((objects != null) && (landscape != null) && (tile != null)) {
+            final List<String> palette = (List<String>) data.get("palette");
+            final int minHeight = (int) data.get("minHeight");
+            final int[] shifts = objects.getShifts(dimension);
+            for (int i = 0; i < 64; i++) {
+                final Builds.Removed removed = builds.getRemoved((tileX << 3) | (i & 7), (tileY << 3) | (i >> 3));
+                final int[] positions = objects.positions[i], materials = objects.materials[i], groups = objects.groups[i];
+                final byte[] kinds = objects.kinds[i];
+                for (int j = 0; j < positions.length; j++) {
+                    final int group = groups[j];
+                    final boolean building = (kinds[j] == BlockKind.BUILDING.ordinal()) || ((kinds[j] == BlockKind.LOG.ordinal()) && (group > 0) && objects.buildings[group - 1]);
+                    if ((building ? (! showBuildings) : (! showPlants)) || ((removed != null) && removed.contains(positions[j], palette.get(materials[j])))) {
                         continue;
                     }
-                    for (int j = 0; j < size; j++) {
-                        final int number = readNumber(in);
-                        if (property == 0) {
-                            positions[i][j] = number + ((j > 0) ? positions[i][j - 1] : 0);
-                        } else if (property == 1) {
-                            materials[i][j] = number;
-                        } else {
-                            final boolean building = (kinds[i][j] == BlockKind.BUILDING.ordinal()) || ((kinds[i][j] == BlockKind.LOG.ordinal()) && (number > 0) && buildings[number - 1]);
-                            if (building ? (! showBuildings) : (! showPlants)) {
-                                continue;
-                            }
-                            final int column = positions[i][j] & 0xff, index = getIndex(i, column);
-                            final int shift = (number > 0) ? shifts[number - 1] : (tile.getIntHeight(index & TILE_SIZE_MASK, index >> TILE_SIZE_BITS) - landscape.heights[index]);
-                            visitor.visit((tileX << TILE_SIZE_BITS) | (index & TILE_SIZE_MASK), (tileY << TILE_SIZE_BITS) | (index >> TILE_SIZE_BITS),
-                                    (positions[i][j] >> 8) + minHeight + shift, parseMaterial(palette.get(materials[i][j])));
-                        }
-                    }
+                    final int index = getIndex(i, positions[j] & 0xff);
+                    final int shift = (group > 0) ? shifts[group - 1] : (tile.getIntHeight(index & TILE_SIZE_MASK, index >> TILE_SIZE_BITS) - landscape.heights[index]);
+                    visitor.visit((tileX << TILE_SIZE_BITS) | (index & TILE_SIZE_MASK), (tileY << TILE_SIZE_BITS) | (index >> TILE_SIZE_BITS),
+                            (positions[j] >> 8) + minHeight + shift, parseMaterial(palette.get(materials[j])));
                 }
             }
+        }
+        builds.visit(dimension, tileX, tileY, showPlants, showBuildings, visitor);
+    }
+
+    /**
+     * Get everything that is known about what stands on a tile.
+     *
+     * @return {@code null} if there is nothing there.
+     */
+    @SuppressWarnings("unchecked") // Guaranteed by the code
+    StandingObjects getObjects(int tileX, int tileY) {
+        final byte[] bytes = ((Map<Point, byte[]>) data.get("objects")).get(new Point(tileX, tileY));
+        if (bytes == null) {
+            return null;
+        }
+        try (DataInputStream in = decompress(bytes)) {
+            return new StandingObjects(tileX, tileY, in);
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
     }
 
     /**
+     * Get the name, with the properties, of a block from {@link StandingObjects#materials}.
+     */
+    @SuppressWarnings("unchecked") // Guaranteed by the code
+    String getName(int material) {
+        return ((List<String>) data.get("palette")).get(material);
+    }
+
+    /**
      * Whether something that was built stands on a tile. This is much faster than looking at all of it.
      */
     @SuppressWarnings("unchecked") // Guaranteed by the code
-    public boolean hasBuildings(int tileX, int tileY) {
+    public boolean hasBuildings(Builds builds, int tileX, int tileY) {
+        if (builds.isPlacedOn(tileX, tileY)) {
+            return true;
+        }
         final byte[] bytes = ((Map<Point, byte[]>) data.get("objects")).get(new Point(tileX, tileY));
         if (bytes == null) {
             return false;
@@ -861,7 +862,7 @@ public final class ExistingMap {
         out.writeByte(number);
     }
 
-    private static int readNumber(DataInputStream in) throws IOException {
+    static int readNumber(DataInputStream in) throws IOException {
         int result = 0;
         for (int shift = 0; ; shift += 7) {
             final int b = in.readUnsignedByte();
@@ -884,6 +885,87 @@ public final class ExistingMap {
     private static final int SCAN_SIZE = 16;
     /** How many chunks to look around that, to recognise what is partly outside it. */
     static final int SCAN_MARGIN = 3;
+
+    /**
+     * What stands on one tile.
+     */
+    static final class StandingObjects {
+        private StandingObjects(int x, int y, DataInputStream in) throws IOException {
+            this.x = x;
+            this.y = y;
+            final int groupCount = in.readInt();
+            buildings = new boolean[groupCount];
+            contacts = new int[groupCount][];
+            heights = new short[groupCount][];
+            for (int i = 0; i < groupCount; i++) {
+                buildings[i] = in.readBoolean();
+                heights[i] = new short[in.readUnsignedByte()];
+                contacts[i] = new int[heights[i].length * 2];
+                for (int j = 0; j < heights[i].length; j++) {
+                    contacts[i][j * 2] = in.readInt();
+                    contacts[i][j * 2 + 1] = in.readInt();
+                    heights[i][j] = in.readShort();
+                }
+            }
+            for (int property = 0; property < 4; property++) {
+                for (int i = 0; i < 64; i++) {
+                    if (property == 0) {
+                        final int size = in.readInt();
+                        positions[i] = new int[size];
+                        materials[i] = new int[size];
+                        kinds[i] = new byte[size];
+                        groups[i] = new int[size];
+                    } else if (property == 2) {
+                        in.readFully(kinds[i]);
+                        continue;
+                    }
+                    final int[] values = (property == 0) ? positions[i] : ((property == 1) ? materials[i] : groups[i]);
+                    int previous = 0;
+                    for (int j = 0; j < values.length; j++) {
+                        values[j] = readNumber(in) + previous;
+                        if (property == 0) {
+                            previous = values[j];
+                        }
+                    }
+                }
+            }
+        }
+
+        /**
+         * Get how far each group goes up because of how the ground has been changed.
+         */
+        int[] getShifts(Dimension dimension) {
+            final int[] result = new int[buildings.length];
+            for (int i = 0; i < result.length; i++) {
+                final int[] shifts = new int[heights[i].length];
+                for (int j = 0; j < shifts.length; j++) {
+                    final int contactX = contacts[i][j * 2], contactZ = contacts[i][j * 2 + 1];
+                    final Tile contactTile = dimension.getTile(contactX >> TILE_SIZE_BITS, contactZ >> TILE_SIZE_BITS);
+                    shifts[j] = (contactTile != null) ? (contactTile.getIntHeight(contactX & TILE_SIZE_MASK, contactZ & TILE_SIZE_MASK) - heights[i][j]) : 0;
+                }
+                Arrays.sort(shifts);
+                result[i] = shifts[shifts.length / 2];
+            }
+            return result;
+        }
+
+        /** The coordinates of the tile. */
+        final int x, y;
+        /** Per group whether it was built, or only consists of trees. */
+        final boolean[] buildings;
+        /** Per group the alternating x and z coordinates of (a sample of) the columns in which it touches the ground. */
+        final int[][] contacts;
+        /** Per group how high the ground is there on the server. */
+        final short[][] heights;
+        /** Per chunk and block the level above the bottom of the world, times 256, plus the column. Ascending. */
+        final int[][] positions = new int[64][];
+        /** Per chunk and block the number of the material, for {@link #getName(int)}. */
+        final int[][] materials = new int[64][];
+        /** Per chunk and block the {@link BlockKind}. */
+        final byte[][] kinds = new byte[64][];
+        /** Per chunk and block the number of the group plus one, or zero if it does not belong to one. */
+        final int[][] groups = new int[64][];
+    }
 
     /**
      * The landscape of one tile.
@@ -996,6 +1078,10 @@ public final class ExistingMap {
 
         int getBiome(int index) {
             return biomes[index];
+        }
+
+        int getWaterLevel(int index) {
+            return waterLevels[index];
         }
 
         boolean isPresent(int index) {

@@ -15,6 +15,7 @@ import org.pepsoft.worldpainter.layers.*;
 import org.pepsoft.worldpainter.layers.groundcover.GroundCoverLayer;
 import org.pepsoft.worldpainter.layers.plants.PlantLayer;
 import org.pepsoft.worldpainter.objects.WPObject;
+import org.pepsoft.worldpainter.sync.Builds;
 import org.pepsoft.worldpainter.sync.ExistingMap;
 import org.pepsoft.worldpainter.threedeeview.Tile3DRenderer.LayerVisibilityMode;
 import org.slf4j.Logger;
@@ -36,11 +37,12 @@ import static org.pepsoft.worldpainter.threedeeview.Tile3DRenderer.DEFAULT_HIDDE
  */
 final class TileObjects {
     private TileObjects(long[][] parts) {
-        this(parts, null, null);
+        this(parts, null, null, null);
     }
 
-    private TileObjects(long[][] parts, int[] caveOffsets, int[] caves) {
+    private TileObjects(long[][] parts, int[] caveOffsets, int[] caves, Openings openings) {
         this.parts = parts;
+        this.openings = openings;
         this.caveOffsets = caveOffsets;
         this.caves = caves;
     }
@@ -106,7 +108,7 @@ final class TileObjects {
             }
         }
         // Includes the version in TerrainTile, in which there may be gaps between the blocks
-        return blockCount * 18 + TILE_SIZE * TILE_SIZE * 10 + ((caves != null) ? ((caveOffsets.length + caves.length) * 4L) : 0);
+        return blockCount * 18 + TILE_SIZE * TILE_SIZE * 10 + ((caves != null) ? ((caveOffsets.length + caves.length) * 4L) : 0) + ((openings != null) ? (TILE_SIZE * TILE_SIZE * 4L) : 0);
     }
 
     private final long[][] parts;
@@ -119,6 +121,20 @@ final class TileObjects {
      */
     final int[] caves;
 
+    /** Where caves reach the surface, or {@code null} if there are no such places. */
+    final Openings openings;
+
+    /**
+     * The columns of which the surface will be removed by a cave.
+     */
+    static final class Openings {
+        final BitSet columns = new BitSet(TILE_SIZE * TILE_SIZE);
+        /** The columns from which the water above the surface disappears too. */
+        final BitSet dry = new BitSet(TILE_SIZE * TILE_SIZE);
+        /** Per column the level of the highest block that remains, and the number of its material in the palette. */
+        final short[] tops = new short[TILE_SIZE * TILE_SIZE], materials = new short[TILE_SIZE * TILE_SIZE];
+    }
+
     static final TileObjects EMPTY = new TileObjects(new long[9][]);
 
     private static final int LOWEST_BRIGHTNESS = 100;
@@ -128,7 +144,13 @@ final class TileObjects {
      * that will be exported. Not thread safe.
      */
     static final class Builder {
-        Builder(Dimension dimension, BlockPalette palette, LayerVisibilityMode layerVisibility, Set<Layer> hiddenLayers) {
+        /**
+         * @param builds      What has been moved, copied or deleted of what was on the server.
+         * @param cavePreview Makes the caves that will be exported, or {@code null} to not show those.
+         */
+        Builder(Dimension dimension, Builds builds, CavePreview cavePreview, BlockPalette palette, LayerVisibilityMode layerVisibility, Set<Layer> hiddenLayers) {
+            this.builds = builds;
+            this.cavePreview = cavePreview;
             this.dimension = new TileDimension(dimension);
             this.palette = palette;
             this.layerVisibility = layerVisibility;
@@ -147,7 +169,7 @@ final class TileObjects {
         TileObjects build(Tile originalTile) {
             if (layerVisibility == LayerVisibilityMode.NONE) {
                 if (existingMap == null) {
-                    return EMPTY;
+                    return addCaves(originalTile, EMPTY);
                 }
                 final World world = new World(originalTile);
                 placeExistingObjects(originalTile, world);
@@ -190,32 +212,81 @@ final class TileObjects {
         }
 
         /**
-         * Add the caves and overhangs that were on the server from which the world was pulled.
+         * Add the caves and overhangs that were on the server from which the world was pulled, and the ones that will be
+         * made when it is exported.
          */
         private TileObjects addCaves(Tile tile, TileObjects objects) {
-            if ((existingMap == null) || (! showExistingCaves)) {
-                return objects;
+            // Per column, from top to bottom: the lowest and highest level and the materials below and above it
+            final List<int[]>[] spaces = createLists();
+            if ((existingMap != null) && showExistingCaves) {
+                existingMap.visitCaves(dimension, tile.getX(), tile.getY(), (index, low, high, ceiling, floor) -> {
+                    if (! isMissing(tile, index & TILE_SIZE_MASK, index >> TILE_SIZE_BITS)) {
+                        add(spaces, index, new int[] {low, high, (floor != null) ? palette.getId(floor) : 0, (ceiling != null) ? palette.getId(ceiling) : 0});
+                    }
+                });
+            }
+            Openings openings = null;
+            if ((cavePreview != null) && cavePreview.hasCaves(tile.getX(), tile.getY())) {
+                final CavedWorld world = new CavedWorld(dimension.getOriginal().getTile(tile.getX(), tile.getY()));
+                cavePreview.carve(tile.getX(), tile.getY(), world);
+                openings = world.collect(spaces);
             }
             final int[] offsets = new int[TILE_SIZE * TILE_SIZE];
             Arrays.fill(offsets, -1);
-            final int[][] caves = {new int[1024]};
-            final int[] length = {0};
-            existingMap.visitCaves(dimension, tile.getX(), tile.getY(), (index, low, high, ceiling, floor) -> {
-                if (isMissing(tile, index & TILE_SIZE_MASK, index >> TILE_SIZE_BITS)) {
-                    return;
+            int[] caves = new int[1024];
+            int length = 0;
+            for (int index = 0; index < offsets.length; index++) {
+                if (spaces[index] == null) {
+                    continue;
                 }
-                if (length[0] + 3 > caves[0].length) {
-                    caves[0] = Arrays.copyOf(caves[0], caves[0].length * 2);
+                offsets[index] = length;
+                if (length + 1 + spaces[index].size() * 2 > caves.length) {
+                    caves = Arrays.copyOf(caves, Math.max(caves.length * 2, length + 1 + spaces[index].size() * 2));
                 }
-                if (offsets[index] == -1) {
-                    offsets[index] = length[0];
-                    caves[0][length[0]++] = 0;
+                caves[length++] = spaces[index].size();
+                for (int[] space: spaces[index]) {
+                    caves[length++] = (space[0] & 0xffff) | (space[1] << 16);
+                    caves[length++] = space[2] | (space[3] << 16);
                 }
-                caves[0][offsets[index]]++;
-                caves[0][length[0]++] = (low & 0xffff) | (high << 16);
-                caves[0][length[0]++] = ((floor != null) ? palette.getId(floor) : 0) | (((ceiling != null) ? palette.getId(ceiling) : 0) << 16);
-            });
-            return (length[0] > 0) ? new TileObjects(objects.parts, offsets, Arrays.copyOf(caves[0], length[0])) : objects;
+            }
+            if ((length == 0) && (openings == null)) {
+                return objects;
+            }
+            long[][] parts = objects.parts;
+            if ((openings != null) && (parts[4] != null)) {
+                // Plants can't grow where the ground is gone
+                final BitSet columns = openings.columns;
+                parts = parts.clone();
+                parts[4] = Arrays.stream(parts[4]).filter(block -> {
+                    final int shape = palette.getBlock(getMaterialId(block)) >>> 24;
+                    return ! (columns.get(getIndex(block)) && ((shape == BlockShapes.PLANT) || (shape == BlockShapes.FLOWER)));
+                }).toArray();
+            }
+            return new TileObjects(parts, (length > 0) ? offsets : null, (length > 0) ? Arrays.copyOf(caves, length) : null, openings);
+        }
+
+        @SuppressWarnings("unchecked") // Generic arrays can't be created directly
+        private static List<int[]>[] createLists() {
+            return (List<int[]>[]) new List<?>[TILE_SIZE * TILE_SIZE];
+        }
+
+        /**
+         * Add an open space to those of a column, combining it with the ones that it touches.
+         */
+        private static void add(List<int[]>[] spaces, int index, int[] space) {
+            if (spaces[index] == null) {
+                spaces[index] = new ArrayList<>(2);
+            }
+            final List<int[]> column = spaces[index];
+            int i = 0;
+            while ((i < column.size()) && (column.get(i)[0] > space[1] + 1)) {
+                i++;
+            }
+            while ((i < column.size()) && (column.get(i)[1] >= space[0] - 1)) {
+                final int[] other = column.remove(i);
+                space = new int[] {Math.min(space[0], other[0]), Math.max(space[1], other[1]), (other[0] < space[0]) ? other[2] : space[2], (other[1] > space[1]) ? other[3] : space[3]};
+            }
+            column.add(i, space);
         }
 
         /**
@@ -309,7 +380,7 @@ final class TileObjects {
          */
         private void placeExistingObjects(Tile tile, World world) {
             if ((existingMap != null) && (showExistingPlants || showExistingBuildings)) {
-                existingMap.visitObjects(dimension, tile.getX(), tile.getY(), showExistingPlants, showExistingBuildings, world::setMaterialAt);
+                existingMap.visitObjects(dimension, builds, tile.getX(), tile.getY(), showExistingPlants, showExistingBuildings, world::setMaterialAt);
             }
         }
 
@@ -348,6 +419,8 @@ final class TileObjects {
         private final Platform platform;
         private final int minHeight, maxHeight;
         private final ExistingMap existingMap;
+        private final Builds builds;
+        private final CavePreview cavePreview;
         private final boolean showExistingPlants, showExistingBuildings, showExistingCaves;
         private final BlockPalette palette;
         private Material lastMaterial;
@@ -367,6 +440,10 @@ final class TileObjects {
 
             void setTile(Tile tile) {
                 this.tile = tile;
+            }
+
+            Dimension getOriginal() {
+                return dimension;
             }
 
             @Override
@@ -412,7 +489,7 @@ final class TileObjects {
         /**
          * A world which consists of the terrain, and records the blocks that are placed in it.
          */
-        private final class World implements MinecraftWorld {
+        private class World implements MinecraftWorld {
             World(Tile tile) {
                 tileX = tile.getX();
                 tileY = tile.getY();
@@ -494,7 +571,7 @@ final class TileObjects {
                 return new TileObjects(parts);
             }
 
-            private Material[][] getSections(int x, int y, boolean create) {
+            Material[][] getSections(int x, int y, boolean create) {
                 final int chunkX = x >> 4, chunkY = y >> 4;
                 if ((lastSections == null) || (chunkX != lastCoords.x) || (chunkY != lastCoords.y)) {
                     final Point coords = new Point(chunkX, chunkY);
@@ -519,14 +596,14 @@ final class TileObjects {
                         : dimension.getTile(new Point(x >> TILE_SIZE_BITS, y >> TILE_SIZE_BITS));
             }
 
-            private Surface getSurface(int index) {
+            Surface getSurface(int index) {
                 if (surfaces[index] == null) {
                     surfaces[index] = new Surface(tiles[index]);
                 }
                 return surfaces[index];
             }
 
-            private Material getTerrainMaterial(int x, int y, int z) {
+            Material getTerrainMaterial(int x, int y, int z) {
                 final int dx = (x >> TILE_SIZE_BITS) - tileX, dy = (y >> TILE_SIZE_BITS) - tileY;
                 if ((dx >= -1) && (dx <= 1) && (dy >= -1) && (dy <= 1)) {
                     // Most requests are for the air above the surface, so make those fast
@@ -661,12 +738,133 @@ final class TileObjects {
             @Override public void close() {}
 
             private final int tileX, tileY;
-            private final Tile[] tiles = new Tile[9];
+            final Tile[] tiles = new Tile[9];
             private final Surface[] surfaces = new Surface[9];
             private final Map<Point, Material[][]> chunks = new HashMap<>();
             private Point lastCoords;
             private Material[][] lastSections;
             private boolean ignoreSnowOnGround;
+        }
+
+        /**
+         * A world in which caves can be made on one tile.
+         */
+        private final class CavedWorld extends World implements CavePreview.CaveWorld {
+            CavedWorld(Tile tile) {
+                super(tile);
+                this.tile = tile;
+            }
+
+            @Override
+            public void setDetailed(boolean detailed) {
+                this.detailed = detailed;
+            }
+
+            /**
+             * Find the open spaces that were made.
+             *
+             * @param spaces Where to add them.
+             * @return Where they reach the surface, or {@code null} if that is nowhere.
+             */
+            Openings collect(List<int[]>[] spaces) {
+                Openings openings = null;
+                final int[] terrain = getSurface(4).terrain;
+                for (int index = 0; index < TILE_SIZE * TILE_SIZE; index++) {
+                    final int x = (tile.getX() << TILE_SIZE_BITS) | (index & TILE_SIZE_MASK), y = (tile.getY() << TILE_SIZE_BITS) | (index >> TILE_SIZE_BITS);
+                    final Material[][] sections = getSections(x, y, false);
+                    if (sections == null) {
+                        continue;
+                    }
+                    final int column = (x & 0xf) | ((y & 0xf) << 4), surface = terrain[index];
+                    int high = Integer.MIN_VALUE;
+                    for (int z = Math.min(surface, maxHeight - 1); z >= minHeight - 1; z--) {
+                        final int level = z - minHeight;
+                        if ((high == Integer.MIN_VALUE) && (level >= 0) && (sections[level >> 4] == null)) {
+                            // Nothing was changed here
+                            z = ((level >> 4) << 4) + minHeight;
+                            continue;
+                        }
+                        final Material material = ((level >= 0) && (sections[level >> 4] != null)) ? sections[level >> 4][column | ((level & 0xf) << 8)] : null;
+                        final boolean open = (material != null) && (material.air || (material == AIR) || material.isNamed(MC_LIGHT));
+                        if (open && (high == Integer.MIN_VALUE)) {
+                            high = z;
+                        } else if ((! open) && (high != Integer.MIN_VALUE)) {
+                            final int floor = (z >= minHeight) ? palette.getId(getMaterialAt(x, y, z)) : 0;
+                            if (high == surface) {
+                                if (openings == null) {
+                                    openings = new Openings();
+                                }
+                                openings.columns.set(index);
+                                openings.tops[index] = (short) z;
+                                openings.materials[index] = (short) floor;
+                                if ((tile.getWaterLevel(index & TILE_SIZE_MASK, index >> TILE_SIZE_BITS) > surface) && (getMaterialAt(x, y, surface + 1) == AIR)) {
+                                    openings.dry.set(index);
+                                }
+                                // Whatever was on the server above this is part of the opening
+                                if (spaces[index] != null) {
+                                    final int top = z;
+                                    spaces[index].removeIf(space -> space[1] >= top);
+                                    if (spaces[index].isEmpty()) {
+                                        spaces[index] = null;
+                                    }
+                                }
+                            } else {
+                                add(spaces, index, new int[] {z + 1, high, floor, palette.getId(getMaterialAt(x, y, high + 1))});
+                            }
+                            high = Integer.MIN_VALUE;
+                        }
+                    }
+                }
+                return openings;
+            }
+
+            @Override
+            Material getTerrainMaterial(int x, int y, int z) {
+                if (detailed && isOnTile(x, y)) {
+                    final int height = getSurface(4).terrain[(x & TILE_SIZE_MASK) | ((y & TILE_SIZE_MASK) << TILE_SIZE_BITS)];
+                    if (z <= height - dimension.getTopLayerDepth(x, y, height)) {
+                        return isMissing(tile, x & TILE_SIZE_MASK, y & TILE_SIZE_MASK) ? AIR : subsurfaceMaterial.getMaterial(platform, dimension.getSeed(), x, y, isRandom(z) ? 0 : z, height);
+                    }
+                }
+                return super.getTerrainMaterial(x, y, z);
+            }
+
+            @Override
+            public void setMaterialAt(int x, int y, int height, Material material) {
+                if (isOnTile(x, y)) {
+                    super.setMaterialAt(x, y, height, material);
+                }
+            }
+
+            /** What is locked, or not there, will not be changed. */
+            @Override
+            public boolean isChunkPresent(int x, int y) {
+                final int xInTile = (x << 4) & TILE_SIZE_MASK, yInTile = (y << 4) & TILE_SIZE_MASK;
+                return isOnTile(x << 4, y << 4) && (! tile.getBitLayerValue(ReadOnly.INSTANCE, xInTile, yInTile)) && (! tile.getBitLayerValue(NotPresent.INSTANCE, xInTile, yInTile));
+            }
+
+            @Override
+            public Chunk getChunk(int x, int z) {
+                return isChunkPresent(x, z) ? new VirtualChunk(this, x, z) {
+                    @Override
+                    public void setHeight(int x, int z, int height) {
+                        // Only used for light
+                    }
+                } : null;
+            }
+
+            /** Whether there is a random mix of stone and deepslate, which would look different every time. */
+            private boolean isRandom(int z) {
+                return (z < 0) && (z >= -4);
+            }
+
+            private boolean isOnTile(int x, int y) {
+                return ((x >> TILE_SIZE_BITS) == tile.getX()) && ((y >> TILE_SIZE_BITS) == tile.getY());
+            }
+
+            private final Tile tile;
+            private final Terrain subsurfaceMaterial = dimension.getSubsurfaceMaterial();
+            private boolean detailed;
         }
     }
 }
