@@ -27,6 +27,9 @@ import java.awt.geom.AffineTransform;
 import java.awt.geom.Path2D;
 import java.awt.image.BufferedImage;
 import java.awt.image.DataBufferInt;
+import java.lang.management.ManagementFactory;
+import java.lang.management.MemoryPoolMXBean;
+import java.lang.management.MemoryType;
 import java.util.List;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
@@ -265,6 +268,7 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
             editedTiles.clear();
             staleTiles.addAll(loadedTiles.keySet());
             nextTiles.clear();
+            forgetIncompleteObjects(new HashSet<>(incompleteObjects));
             staleObjects.addAll(loadedObjects.keySet());
             staleObjects.addAll(loadingObjects);
             tilesChanged = true;
@@ -281,6 +285,7 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
         synchronized (lock) {
             // What is around it stays valid
             settingsVersion++;
+            forgetIncompleteObjects(tiles);
             for (Point coords: tiles) {
                 buildingTiles.remove(coords);
                 if (loadedTiles.containsKey(coords) || loadingTiles.contains(coords)) {
@@ -505,6 +510,7 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
             loadedObjects.clear();
             staleObjects.clear();
             loadingObjects.clear();
+            incompleteObjects.clear();
             shownTiles.clear();
             unmergedTiles.clear();
             lock.notifyAll();
@@ -863,6 +869,7 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
                 final Point coords = i.next();
                 if (! isInRange(coords, firstX + objectsMargin - 1, firstY + objectsMargin - 1, objectsSize + 2)) {
                     i.remove();
+                    incompleteObjects.remove(coords);
                     addUnmergedTiles(coords);
                 }
             }
@@ -998,33 +1005,60 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
         int terrainVersion = -1, objectsVersion = -1;
         while (true) {
             Point coords;
-            boolean loadTerrain = false, loadObjects = false;
+            boolean loadTerrain = false, loadObjects = false, onlyCaves = false;
             final int version;
             synchronized (lock) {
                 while (true) {
                     if (session != currentSession) {
                         return;
                     }
-                    final long delay = processEdits();
-                    if ((coords = getNextStaleTile()) != null) {
-                        loadTerrain = true;
-                        staleTiles.remove(coords);
-                        loadingTiles.add(coords);
-                        break;
-                    } else if ((coords = getNearestTile(unmergedTiles, loadingTiles)) != null) {
+                    long delay = processEdits();
+                    if ((! (loadingTiles.isEmpty() && loadingObjects.isEmpty())) && (getFreeMemory() < 0)) {
+                        // Loading tiles takes a lot of memory for a short time, so do only one at a time
+                        try {
+                            lock.wait(500);
+                        } catch (InterruptedException e) {
+                            return;
+                        }
+                        continue;
+                    }
+                    final Point terrainCoords = getNextStaleTile();
+                    // Finish what is close by before loading the terrain in the distance
+                    final double maxDistance = (terrainCoords != null) ? (getDistance(terrainCoords) - TILE_SIZE * 1.5) : Double.MAX_VALUE;
+                    if (((coords = getNearestTile(unmergedTiles, loadingTiles)) != null) && (getDistance(coords) < maxDistance)) {
                         unmergedTiles.remove(coords);
                         loadingTiles.add(coords);
                         break;
                     }
                     coords = getNearestTile(staleObjects, loadingObjects);
-                    final boolean room = (coords == null) || makeRoomForObjects(coords);
-                    if ((! room) || staleObjects.isEmpty()) {
-                        setObjectsLeftOut(! room);
+                    if ((coords == null) || (getDistance(coords) < maxDistance)) {
+                        final boolean room = (coords == null) || makeRoomForObjects(coords);
+                        if ((! room) || staleObjects.isEmpty()) {
+                            setObjectsLeftOut(! room);
+                        }
+                        if (! room) {
+                            // There may be room later, without anyone reporting that
+                            delay = (delay > 0) ? Math.min(delay, 3000) : 3000;
+                        }
+                        if ((coords != null) && (! room)) {
+                            // At least don't fill up what is below overhangs. The rest may still follow, so it remains stale
+                            coords = getNearestTile(staleObjects, loadedObjects.keySet());
+                            onlyCaves = (coords != null) && (! loadingObjects.contains(coords)) && (getDistance(coords) < maxDistance);
+                        }
+                        if ((coords != null) && (room || onlyCaves)) {
+                            loadObjects = true;
+                            if (! onlyCaves) {
+                                staleObjects.remove(coords);
+                            }
+                            loadingObjects.add(coords);
+                            break;
+                        }
                     }
-                    if ((coords != null) && room) {
-                        loadObjects = true;
-                        staleObjects.remove(coords);
-                        loadingObjects.add(coords);
+                    if (terrainCoords != null) {
+                        coords = terrainCoords;
+                        loadTerrain = true;
+                        staleTiles.remove(coords);
+                        loadingTiles.add(coords);
                         break;
                     }
                     try {
@@ -1046,7 +1080,7 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
                     }
                     final Tile tile = dimension.getTile(coords);
                     if (tile != null) {
-                        objects = objectsBuilder.build(tile);
+                        objects = onlyCaves ? objectsBuilder.buildCaves(tile) : objectsBuilder.build(tile);
                     }
                 } catch (RuntimeException e) {
                     logger.error("Could not prepare the objects on tile {},{} for the 3D view", coords.x, coords.y, e);
@@ -1057,7 +1091,15 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
                     }
                     loadingObjects.remove(coords);
                     loadedObjects.put(coords, objects);
-                    addUnmergedTiles(coords);
+                    if (onlyCaves) {
+                        incompleteObjects.add(coords);
+                        if (loadedTiles.containsKey(coords) || loadingTiles.contains(coords)) {
+                            unmergedTiles.add(coords);
+                        }
+                    } else {
+                        incompleteObjects.remove(coords);
+                        addUnmergedTiles(coords);
+                    }
                     lock.notifyAll();
                 }
                 continue;
@@ -1167,7 +1209,7 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
      * @return {@code true} if there is room for the objects of the specified tile.
      */
     private boolean makeRoomForObjects(Point coords) {
-        if (loadedObjects.containsKey(coords)) {
+        if (loadedObjects.containsKey(coords) && (! incompleteObjects.contains(coords))) {
             // They are being replaced
             return true;
         }
@@ -1175,12 +1217,13 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
         for (TileObjects objects: loadedObjects.values()) {
             memoryUse += objects.getMemoryUse();
         }
-        while (memoryUse > maxObjectMemory) {
+        final long limit = Math.min(maxObjectMemory, memoryUse + getFreeMemory() / 2);
+        while (memoryUse > limit) {
             Point furthest = null;
             // Only if they are clearly further away, to avoid replacing objects over and over
             double furthestDistance = getDistance(coords) + TILE_SIZE;
             for (Point loadedCoords: loadedObjects.keySet()) {
-                if (getDistance(loadedCoords) > furthestDistance) {
+                if ((getDistance(loadedCoords) > furthestDistance) && (! incompleteObjects.contains(loadedCoords))) {
                     furthest = loadedCoords;
                     furthestDistance = getDistance(loadedCoords);
                 }
@@ -1192,6 +1235,28 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
             addUnmergedTiles(furthest);
         }
         return true;
+    }
+
+    /**
+     * Get how much memory is really left, because the world itself may take up most of it. Some is kept free for everything
+     * else. Negative if there is not even enough for that.
+     */
+    private static long getFreeMemory() {
+        final long max = Runtime.getRuntime().maxMemory();
+        // What was created recently is mostly temporary, so only count what has been in use for longer
+        return (OLD_GENERATION != null) ? (max - max / 6 - OLD_GENERATION.getUsage().getUsed()) : max;
+    }
+
+    /**
+     * Load the caves again on the tiles on which there is no room for anything else.
+     */
+    private void forgetIncompleteObjects(Set<Point> tiles) {
+        for (Point coords: tiles) {
+            if (incompleteObjects.remove(coords)) {
+                loadedObjects.remove(coords);
+                staleObjects.add(coords);
+            }
+        }
     }
 
     private void findMissingObjects() {
@@ -1239,10 +1304,11 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
     private Point getNextStaleTile() {
         while (true) {
             Point coords;
-            while ((coords = nextTiles.poll()) != null) {
+            while ((coords = nextTiles.peek()) != null) {
                 if (staleTiles.contains(coords) && (! loadingTiles.contains(coords))) {
                     return coords;
                 }
+                nextTiles.poll();
             }
             if (staleTiles.isEmpty() || loadingTiles.containsAll(staleTiles)) {
                 return null;
@@ -1327,6 +1393,7 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
             if (untilPause <= 0) {
                 staleTiles.add(coords);
                 nextTiles.addFirst(coords);
+                forgetIncompleteObjects(Collections.singleton(coords));
                 if (loadedObjects.containsKey(coords) || loadingObjects.contains(coords)) {
                     staleObjects.add(coords);
                 }
@@ -1522,6 +1589,7 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
                 loadedTiles.remove(coords);
                 shownTiles.remove(coords);
                 staleObjects.remove(coords);
+                incompleteObjects.remove(coords);
                 if (loadedObjects.remove(coords) != null) {
                     addUnmergedTiles(coords);
                 }
@@ -1619,6 +1687,8 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
     private final Map<Point, TerrainTile> loadedTiles = new HashMap<>(), shownTiles = new HashMap<>();
     private final Map<Point, TileObjects> loadedObjects = new HashMap<>();
     private final Set<Point> staleObjects = new HashSet<>(), loadingObjects = new HashSet<>();
+    /** The tiles of which only the caves have been loaded, because there was no room for the rest. */
+    private final Set<Point> incompleteObjects = new HashSet<>();
     /** Tiles of which the terrain has to be combined with the objects again. */
     private final Set<Point> unmergedTiles = new HashSet<>();
     private final Set<Point> staleTiles = new HashSet<>(), loadingTiles = new HashSet<>();
@@ -1674,6 +1744,8 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
     /** How long to wait for a pause while painting, and how often to show the terrain in the meantime, in milliseconds. */
     private static final int EDIT_PAUSE = 250, EDIT_UPDATE_INTERVAL = 1000, MIN_EDIT_UPDATE_INTERVAL = 80;
     private static final int MAX_FAST_EDITS = 100;
+    private static final MemoryPoolMXBean OLD_GENERATION = ManagementFactory.getMemoryPoolMXBeans().stream()
+            .filter(pool -> (pool.getType() == MemoryType.HEAP) && pool.getName().contains("Old Gen")).findFirst().orElse(null);
     private static final int LOADER_THREADS = Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors() / 2));
     private static final List<Integer> MOVEMENT_KEYS = Arrays.asList(VK_W, VK_A, VK_S, VK_D, VK_Q, VK_E, VK_SPACE, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT);
     private static final Logger logger = LoggerFactory.getLogger(PerspectiveView.class);

@@ -1,9 +1,7 @@
 package org.pepsoft.worldpainter.sync;
 
 import org.pepsoft.minecraft.Chunk;
-import org.pepsoft.minecraft.ChunkStore;
 import org.pepsoft.minecraft.Material;
-import org.pepsoft.minecraft.MinecraftCoords;
 import org.pepsoft.util.AttributeKey;
 import org.pepsoft.util.ProgressReceiver;
 import org.pepsoft.util.ProgressReceiver.OperationCancelled;
@@ -15,6 +13,8 @@ import org.pepsoft.worldpainter.exporting.JavaChunkStore;
 import org.pepsoft.worldpainter.layers.*;
 import org.pepsoft.worldpainter.selection.SelectionBlock;
 import org.pepsoft.worldpainter.selection.SelectionChunk;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.awt.*;
 import java.io.*;
@@ -223,10 +223,17 @@ public final class ExistingMap {
                 }
             }
         }
-        final Scan scan = scan(currentStore, current, area, hasCaves() ? tiles : Collections.emptySet(), false, size > 1, progressReceiver);
-        if ((! scan.complete) && (size > 1)) {
+        // Don't even try it if it would obviously be too much, going by the previous part
+        final Scan scan = ((size > 1) && (density * area.size() > getScanLimit() * 1.5)) ? null
+                : scan(currentStore, current, area, hasCaves() ? tiles : Collections.emptySet(), false, size > 1, progressReceiver);
+        if (scan != null) {
+            density = scan.density;
+        }
+        if ((scan == null) || ((! scan.complete) && (size > 1))) {
             // Try it with less at a time
-            scan.chunks.clear();
+            if (scan != null) {
+                scan.chunks.clear();
+            }
             final int half = size / 2;
             final Map<Point, Set<Point>> parts = tiles.stream().collect(groupingBy(coords -> new Point(Math.floorDiv(coords.x, half), Math.floorDiv(coords.y, half)), toSet()));
             int done = 0;
@@ -473,33 +480,39 @@ public final class ExistingMap {
             }
         };
         final int minHeight = landscape.getMinHeight(), maxHeight = landscape.getMaxHeight();
-        // Leave most of the memory for the rest of the program
-        final long limit = Math.min(Runtime.getRuntime().maxMemory() / 100, 60_000_000L);
+        final long limit = getScanLimit();
         final AtomicLong count = new AtomicLong();
         final AtomicInteger done = new AtomicInteger();
         final AtomicBoolean cancelled = new AtomicBoolean();
-        final Rectangle bounds = new Rectangle(-1, -1);
-        area.forEach(coords -> bounds.add(new Rectangle(coords.x, coords.y, 1, 1)));
-        chunkStore.visitChunks(new ChunkStore.ChunkVisitor() {
-            @Override
-            public boolean visitChunk(Chunk chunk) {
-                final int chunkX = chunk.getxPos(), chunkZ = chunk.getzPos();
-                if (! area.contains(new Point(chunkX, chunkZ))) {
-                    return true;
+        // Per chunk instead of per region, because there may be only a few regions, or even one. Region by region, though
+        final Point[] sortedArea = area.toArray(new Point[0]);
+        Arrays.sort(sortedArea, Comparator.<Point>comparingInt(coords -> coords.y >> 5).thenComparingInt(coords -> coords.x >> 5).thenComparingInt(coords -> coords.y).thenComparingInt(coords -> coords.x));
+        try {
+            Arrays.stream(sortedArea).parallel().forEach(coords -> {
+                if (cancelled.get() || (stopWhenFull && (! scan.complete))) {
+                    return;
                 }
                 try {
                     progressReceiver.setProgress(Math.min((float) done.incrementAndGet() / area.size(), 1.0f));
                 } catch (OperationCancelled e) {
                     cancelled.set(true);
+                    return;
                 }
-                if (cancelled.get() || (stopWhenFull && (! scan.complete))) {
-                    return false;
-                } else if (skipChunk(chunk)) {
-                    return true;
-                }
+                final int chunkX = coords.x, chunkZ = coords.y;
                 final Tile tile = landscape.getTile(chunkX >> 3, chunkZ >> 3);
                 if ((tile == null) || tile.getBitLayerValue(NotPresent.INSTANCE, (chunkX & 7) << 4, (chunkZ & 7) << 4)) {
-                    return true;
+                    return;
+                }
+                final Chunk chunk;
+                try {
+                    chunk = chunkStore.getChunk(chunkX, chunkZ, true);
+                } catch (RuntimeException e) {
+                    // It has been reported by the importer already
+                    logger.error("{} while reading chunk {},{} (message: \"{}\")", e.getClass().getSimpleName(), chunkX, chunkZ, e.getMessage(), e);
+                    return;
+                }
+                if ((chunk == null) || skipChunk(chunk)) {
+                    return;
                 }
                 final short[] ground = new short[256];
                 for (int column = 0; column < 256; column++) {
@@ -513,20 +526,25 @@ public final class ExistingMap {
                     objects.kinds = new byte[0];
                 }
                 scan.chunks.put(ObjectGroups.getKey(chunkX, chunkZ), objects);
-                return true;
-            }
-
-            @Override
-            public boolean chunkError(MinecraftCoords coords, String message) {
-                // It has been reported by the importer already
-                return true;
-            }
-        }, bounds);
+            });
+        } finally {
+            // Don't keep more and more files open
+            chunkStore.flush();
+        }
         if (cancelled.get()) {
             throw new OperationCancelled("Operation cancelled");
         }
+        scan.density = scan.chunks.isEmpty() ? 0.0 : ((double) count.get() / scan.chunks.size());
         scan.groups = scan.complete ? new ObjectGroups(scan.chunks).groups : Collections.emptyList();
         return scan;
+    }
+
+    /**
+     * Get how many blocks on the ground may be in memory at the same time.
+     */
+    private static long getScanLimit() {
+        // Leave most of the memory for the rest of the program
+        return Math.min(Runtime.getRuntime().maxMemory() / 100, 60_000_000L);
     }
 
     private static byte[] createObjects(Point tileCoords, Scan scan, int[] materialIds, ObjectGroups.ShiftProvider heights) {
@@ -752,6 +770,29 @@ public final class ExistingMap {
     }
 
     /**
+     * Whether something that was built stands on a tile. This is much faster than looking at all of it.
+     */
+    @SuppressWarnings("unchecked") // Guaranteed by the code
+    public boolean hasBuildings(int tileX, int tileY) {
+        final byte[] bytes = ((Map<Point, byte[]>) data.get("objects")).get(new Point(tileX, tileY));
+        if (bytes == null) {
+            return false;
+        }
+        // Everything that was built belongs to a group, and those come first
+        try (DataInputStream in = decompress(bytes)) {
+            for (int i = in.readInt(); i > 0; i--) {
+                if (in.readBoolean()) {
+                    return true;
+                }
+                in.skipNBytes(in.readUnsignedByte() * 10L);
+            }
+            return false;
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    /**
      * Get the landscape as it was on the server.
      *
      * @return The landscape, or {@code null} if that part of the map did not exist.
@@ -833,8 +874,11 @@ public final class ExistingMap {
 
     private final HashMap<String, Object> data;
     private final Map<String, Material> materials = new HashMap<>();
+    /** The average number of blocks on the ground per chunk in the part that was last looked at. */
+    private double density;
 
     private static final AttributeKey<HashMap<String, Object>> ATTRIBUTE_EXISTING_MAP = new AttributeKey<>(World2.ATTRIBUTE_NAME_EXISTING_MAP);
+    private static final Logger logger = LoggerFactory.getLogger(ExistingMap.class);
     private static final int VERSION = 1;
     /** The number of tiles in each direction for which to look what stands on the ground at the same time. */
     private static final int SCAN_SIZE = 16;
@@ -1128,6 +1172,8 @@ public final class ExistingMap {
         List<ObjectGroups.Group> groups;
         /** Whether everything fitted in memory. */
         volatile boolean complete = true;
+        /** The average number of blocks on the ground per chunk. */
+        double density;
     }
 
     @FunctionalInterface

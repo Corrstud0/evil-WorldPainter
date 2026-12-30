@@ -22,9 +22,19 @@ enum BlockKind {
     GROUND;
 
     static BlockKind of(Material material) {
-        // This is by far the most common case, and unlike the other method it never has to wait for other threads
-        final BlockKind kind = CACHE.get(material);
-        return (kind != null) ? kind : CACHE.computeIfAbsent(material, BlockKind::determine);
+        // This is by far the most common case. Threads may overwrite each other's entries, but that is harmless
+        final int slot = System.identityHashCode(material) & (RECENT.length - 1);
+        final Entry recent = RECENT[slot];
+        if ((recent != null) && (recent.material == material)) {
+            return recent.kind;
+        }
+        // Unlike the other method this never has to wait for other threads
+        BlockKind kind = CACHE.get(material);
+        if (kind == null) {
+            kind = CACHE.computeIfAbsent(material, BlockKind::determine);
+        }
+        RECENT[slot] = new Entry(material, kind);
+        return kind;
     }
 
     /**
@@ -99,4 +109,15 @@ enum BlockKind {
             "icicle", "ice_crystal", "sulfur_spike", "red_shrub", "shelf_mushroom");
     /** Natural blocks from later versions of Minecraft, which WorldPainter doesn't know. */
     private static final Set<String> NEW_GROUND = Set.of("brittle_ice", "cinnabar", "sulfur", "potent_sulfur");
+    private static final Entry[] RECENT = new Entry[1024];
+
+    private static final class Entry {
+        Entry(Material material, BlockKind kind) {
+            this.material = material;
+            this.kind = kind;
+        }
+
+        final Material material;
+        final BlockKind kind;
+    }
 }

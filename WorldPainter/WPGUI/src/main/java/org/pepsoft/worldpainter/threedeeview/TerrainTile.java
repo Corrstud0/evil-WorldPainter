@@ -287,7 +287,7 @@ final class TerrainTile {
     final short[] cellMax;
     /** The top of the highest block in the tile. */
     int max;
-    /** Offset in {@link #strips} of the exposed side colours per column (first the count, then top to bottom), or -1. */
+    /** Offset in {@link #strips} of the exposed side colours per column (first the count, then top to bottom), or -1. Below those it is stone. */
     final int[] stripOffsets;
     int[] strips;
     /** The materials that go with {@link #strips}. */
@@ -367,12 +367,7 @@ final class TerrainTile {
          * shown.
          */
         boolean hasBuildings(int tileX, int tileY) {
-            if (existingBuildings == null) {
-                return false;
-            }
-            final boolean[] found = {false};
-            existingBuildings.visitObjects(dimension, tileX, tileY, false, true, (x, y, z, material) -> found[0] = true);
-            return found[0];
+            return (existingBuildings != null) && existingBuildings.hasBuildings(tileX, tileY);
         }
 
         private static TileRenderer createTileRenderer(Dimension dimension, ColourScheme colourScheme, CustomBiomeManager customBiomeManager, LayerVisibilityMode layerVisibility, Set<Layer> hiddenLayers, int zoom) {
@@ -496,8 +491,13 @@ final class TerrainTile {
                             strips = Arrays.copyOf(strips, Math.max(strips.length * 2, stripsLength + count + 1));
                             stripMaterials = Arrays.copyOf(stripMaterials, strips.length);
                         }
-                        strips[stripsLength++] = count;
+                        final int start = stripsLength++;
                         addSideColours(tile, x, y, edgeIndex, terrainHeight, top - 1, lowestNeighbour + 1, seed, coverSteepTerrain, topLayersRelativeToTerrain);
+                        strips[start] = stripsLength - start - 1;
+                        if (strips[start] == 0) {
+                            result.stripOffsets[index] = -1;
+                            stripsLength = start;
+                        }
                     }
                 }
             }
@@ -729,14 +729,15 @@ final class TerrainTile {
             final MixedMaterial mixedMaterial = terrain.isCustom() ? Terrain.getCustomMaterial(terrain.getCustomTerrainIndex()) : null;
             final int topLayerOffset = getTopLayerOffset(mixedMaterial, terrainHeight, topLayersRelativeToTerrain);
             for (int z = highest; z >= lowest; z--) {
+                if ((z <= terrainHeight) && (z <= stoneHeight)) {
+                    // From here on it is all stone, which is what is shown if there is nothing here. On worlds with high
+                    // cliffs or floating islands this saves most of the memory
+                    return;
+                }
                 final int colour;
                 short id = 0;
                 if (z > terrainHeight) {
                     colour = tile.getBitLayerValue(FloodWithLava.INSTANCE, x, y) ? lavaColour : waterColour;
-                } else if (z <= stoneHeight) {
-                    final boolean deep = (z < 0) && (deepMaterial != 0);
-                    colour = deep ? deepColour : stoneColour;
-                    id = deep ? deepMaterial : stoneMaterial;
                 } else if ((mixedMaterial != null) && (mixedMaterial.getColour() != null)) {
                     colour = mixedMaterial.getColour();
                 } else if (topLayerOffset != 0) {

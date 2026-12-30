@@ -23,6 +23,7 @@ import org.pepsoft.worldpainter.plugins.WPPluginManager;
 import org.pepsoft.worldpainter.update.Updater;
 import org.pepsoft.worldpainter.util.BetterAction;
 import org.pepsoft.worldpainter.util.ProgressDialogFitter;
+import org.pepsoft.worldpainter.util.MemoryCleaner;
 import org.pepsoft.worldpainter.util.WindowsTaskbar;
 import org.pepsoft.worldpainter.vo.EventVO;
 import org.slf4j.LoggerFactory;
@@ -80,6 +81,8 @@ public class Main {
         }
 
         Thread.setDefaultUncaughtExceptionHandler(new ExceptionHandler());
+
+        MemoryCleaner.returnUnusedMemory();
 
         // Set some hardcoded system properties we always want set:
         if (SystemUtils.isMac()) {

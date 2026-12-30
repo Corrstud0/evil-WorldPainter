@@ -156,7 +156,24 @@ final class ChunkObjects {
      * @return Its index, or a negative number if there is nothing there.
      */
     int find(int column, int level) {
+        final Index index = this.index;
+        if (index != null) {
+            return index.find(column, level);
+        }
         return Arrays.binarySearch(positions, (level << 8) | column);
+    }
+
+    /**
+     * Make {@link #find(int, int)} faster for as long as it is used a lot, if that doesn't take too much memory.
+     */
+    void createIndex() {
+        final int size = size();
+        if (size > 0) {
+            final int lowest = positions[0] >> 8, levels = (positions[size - 1] >> 8) - lowest + 1;
+            if (levels * 48L <= size * 4L + 2048) {
+                index = new Index(positions, lowest, levels);
+            }
+        }
     }
 
     BlockKind getKind(int index) {
@@ -191,10 +208,46 @@ final class ChunkObjects {
     int[] gaps;
     /** The number of the first block of this chunk among all blocks. For {@link ObjectGroups}. */
     int offset;
+    /** This chunk and the ones around it, while the blocks are being grouped. */
+    ChunkObjects[] neighbours;
+    /** Only present while the blocks are being grouped. */
+    Index index;
 
     static final short NONE = Short.MIN_VALUE;
     static final int CAVE_DEPTH = 16, GAP_LENGTH = 4;
     private static final int MAX_GAPS = 64;
     private static final int BUILT_DEPTH = 16;
     private static final BlockKind[] KINDS = BlockKind.values();
+
+    /**
+     * Knows per level in which columns there is a block, and how many blocks come before them.
+     */
+    static final class Index {
+        Index(int[] positions, int lowest, int levels) {
+            this.lowest = lowest;
+            present = new long[levels * 4];
+            counts = new int[levels * 4];
+            for (int position: positions) {
+                present[(position >> 6) - lowest * 4] |= 1L << (position & 0x3f);
+            }
+            int count = 0;
+            for (int i = 0; i < counts.length; i++) {
+                counts[i] = count;
+                count += Long.bitCount(present[i]);
+            }
+        }
+
+        int find(int column, int level) {
+            final int i = ((level - lowest) << 2) | (column >> 6);
+            if ((i < 0) || (i >= present.length)) {
+                return -1;
+            }
+            final long word = present[i], bit = 1L << (column & 0x3f);
+            return ((word & bit) != 0) ? (counts[i] + Long.bitCount(word & (bit - 1))) : -1;
+        }
+
+        private final int lowest;
+        private final long[] present;
+        private final int[] counts;
+    }
 }

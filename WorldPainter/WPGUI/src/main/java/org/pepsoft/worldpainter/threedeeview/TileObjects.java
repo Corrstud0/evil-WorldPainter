@@ -183,6 +183,13 @@ final class TileObjects {
         }
 
         /**
+         * Only get the caves and overhangs, which take up much less memory than everything else.
+         */
+        TileObjects buildCaves(Tile tile) {
+            return addCaves(tile, EMPTY);
+        }
+
+        /**
          * Add the caves and overhangs that were on the server from which the world was pulled.
          */
         private TileObjects addCaves(Tile tile, TileObjects objects) {

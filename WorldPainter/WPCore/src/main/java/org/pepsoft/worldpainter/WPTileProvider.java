@@ -17,6 +17,8 @@ import org.slf4j.LoggerFactory;
 import java.awt.*;
 import java.util.List;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import static java.util.Collections.unmodifiableSet;
@@ -324,8 +326,8 @@ public class WPTileProvider implements org.pepsoft.util.swing.TileProvider, Dime
     }
 
     @NotNull
-    private ThreadLocal<TileRenderer> createNewTileRendererRef() {
-        return ThreadLocal.withInitial(() -> {
+    private PerThread<TileRenderer> createNewTileRendererRef() {
+        return new PerThread<>(() -> {
             TileRenderer tileRenderer = new TileRenderer(tileProvider, colourScheme, customBiomeManager, zoom, transparentVoid, colourRamp);
             synchronized (WPTileProvider.this) {
                 if (hideAllLayers) {
@@ -372,7 +374,7 @@ public class WPTileProvider implements org.pepsoft.util.swing.TileProvider, Dime
 
     private int zoom = 0;
     private boolean hideAllLayers;
-    private volatile ThreadLocal<TileRenderer> tileRendererRef;
+    private volatile PerThread<TileRenderer> tileRendererRef;
 
     private static final Logger logger = LoggerFactory.getLogger(WPTileProvider.class);
 
@@ -380,5 +382,29 @@ public class WPTileProvider implements org.pepsoft.util.swing.TileProvider, Dime
 
     public enum Effect {
         FADE_TO_FIFTY_PERCENT, FADE_TO_TWENTYFIVE_PERCENT
+    }
+
+    /**
+     * Like a {@link ThreadLocal}, except that the values belong to this object rather than to the threads. With a {@code
+     * ThreadLocal} the threads that draw the map would keep a closed world in memory for as long as they had nothing else
+     * to draw.
+     */
+    private static final class PerThread<T> {
+        PerThread(Supplier<T> supplier) {
+            this.supplier = supplier;
+        }
+
+        T get() {
+            final Thread thread = Thread.currentThread();
+            T value = values.get(thread);
+            if (value == null) {
+                value = supplier.get();
+                values.put(thread, value);
+            }
+            return value;
+        }
+
+        private final Supplier<T> supplier;
+        private final Map<Thread, T> values = new ConcurrentHashMap<>();
     }
 }

@@ -339,6 +339,8 @@ public final class App extends JFrame implements BrushControl,
 
             // Unload all custom materials
             MixedMaterialManager.getInstance().clear();
+
+            MemoryCleaner.cleanUpSoon();
         }
     }
 
