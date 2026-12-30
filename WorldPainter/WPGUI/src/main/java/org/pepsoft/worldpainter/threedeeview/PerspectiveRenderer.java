@@ -1,5 +1,6 @@
 package org.pepsoft.worldpainter.threedeeview;
 
+import org.pepsoft.worldpainter.operations.Highlight;
 import java.util.concurrent.ForkJoinPool;
 import java.util.function.BooleanSupplier;
 import java.util.stream.IntStream;
@@ -50,11 +51,12 @@ final class PerspectiveRenderer {
     /**
      * Render an image.
      *
+     * @param highlight The area to highlight, or {@code null} for none.
      * @param samples   The number of samples per pixel in each direction, for anti-aliasing.
      * @param cancelled Checked regularly. If it returns {@code true} rendering is aborted.
      * @return {@code true} if the image was completed; {@code false} if rendering was aborted.
      */
-    boolean render(Scene scene, Camera camera, int[] buffer, int width, int height, int samples, BooleanSupplier cancelled) {
+    boolean render(Scene scene, Camera camera, Highlight highlight, int[] buffer, int width, int height, int samples, BooleanSupplier cancelled) {
         final double focalLength = height / 2.0 / Math.tan(FIELD_OF_VIEW / 2);
         POOL.submit(() -> IntStream.range(0, height).parallel().forEach(row -> {
             if (cancelled.getAsBoolean()) {
@@ -64,6 +66,8 @@ final class PerspectiveRenderer {
             hit.textures = textures;
             hit.shadows = shadows;
             hit.pixelSize = 1.0 / focalLength / samples;
+            hit.highlight = highlight;
+            hit.lineSize = 2.0 / focalLength;
             for (int column = 0; column < width; column++) {
                 int red = 0, green = 0, blue = 0;
                 for (int sample = 0; sample < samples * samples; sample++) {
@@ -122,7 +126,40 @@ final class PerspectiveRenderer {
             colour = mix(water, sky, getFog(hit.waterStart, scene.viewDistance));
             hit.distance = Math.min(hit.distance, hit.waterStart);
         }
+        if ((hit.highlight != null) && (hit.distance != Double.POSITIVE_INFINITY)) {
+            final double distance = hit.distance + HIGHLIGHT_OFFSET;
+            colour = applyHighlight(colour, hit.highlight, (int) Math.floor(camera.x + dx * distance), (int) Math.floor(camera.y + dy * distance), Math.max(1, (int) Math.ceil(hit.distance * hit.lineSize)));
+        }
         return colour;
+    }
+
+    /** Show whether a location is part of the highlighted area, with a white and black line around it. */
+    private static int applyHighlight(int colour, Highlight highlight, int x, int y, int lineSize) {
+        if (! highlight.contains(x, y)) {
+            return colour;
+        } else if (isHighlightEdge(highlight, x, y, lineSize)) {
+            return mix(colour, 0xffffff, 0.85);
+        } else if (isHighlightEdge(highlight, x, y, lineSize * 2)) {
+            return mix(colour, 0, 0.5);
+        }
+        final int tint = getHighlightColour(highlight);
+        return mix(colour, tint & 0xffffff, (tint >>> 24) / 255.0);
+    }
+
+    private static boolean isHighlightEdge(Highlight highlight, int x, int y, int size) {
+        return ! (highlight.contains(x - size, y) && highlight.contains(x + size, y) && highlight.contains(x, y - size) && highlight.contains(x, y + size));
+    }
+
+    /** Get the colour of the inside of a highlighted area, including how strong it is. */
+    static int getHighlightColour(Highlight highlight) {
+        switch (highlight.style) {
+            case BRUSH:
+                return 0x18ffffff;
+            case AREA:
+                return 0x6040a0ff;
+            default:
+                return 0x70ff4040;
+        }
     }
 
     /**
@@ -583,6 +620,8 @@ final class PerspectiveRenderer {
     private final int waterColour, skyColour, horizonColour;
     private volatile boolean textures, shadows;
 
+    /** To find the block that was hit, instead of the one in front of it. */
+    static final double HIGHLIGHT_OFFSET = 0.002;
     static final double FIELD_OF_VIEW = Math.toRadians(60);
 
     private static final double WATER_SURFACE = 0.875, OCCLUSION_DISTANCE = 200;
@@ -595,6 +634,9 @@ final class PerspectiveRenderer {
     private static final ForkJoinPool POOL = new ForkJoinPool(Math.max(1, Runtime.getRuntime().availableProcessors() - 1));
 
     private static final class Hit {
+        Highlight highlight;
+        /** The width of the line around the highlight, per block of distance. */
+        double lineSize;
         // Settings
         boolean textures, shadows, shadowRay;
         /** The size of a pixel at a distance of one block. */
@@ -631,6 +673,13 @@ final class PerspectiveRenderer {
                 }
             }
             this.max = max;
+        }
+
+        /** Get the same scene with a new version of one of its tiles. */
+        Scene withTile(int index, TerrainTile tile) {
+            final TerrainTile[] newTiles = tiles.clone();
+            newTiles[index] = tile;
+            return new Scene(tileX, tileY, size, newTiles, minHeight, viewDistance);
         }
 
         /** Get the level of the highest solid block, or {@link Integer#MIN_VALUE} if it is not known. */

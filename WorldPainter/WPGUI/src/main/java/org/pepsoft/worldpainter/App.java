@@ -893,6 +893,22 @@ public final class App extends JFrame implements BrushControl,
         return activeOperation;
     }
 
+    /**
+     * Get the operation that currently reacts to the mouse. This is the eyedropper while the user is selecting a paint, and
+     * otherwise the {@link #getActiveOperation() active operation}. May be {@code null}.
+     */
+    public Operation getMouseOperation() {
+        return mapSelectionController.isSelectionActive() ? mapSelectionController.getEyedropper() : activeOperation;
+    }
+
+    public Action getUndoAction() {
+        return ACTION_UNDO;
+    }
+
+    public Action getRedoAction() {
+        return ACTION_REDO;
+    }
+
     public Brush getBrush() {
         return brush;
     }
@@ -3227,6 +3243,7 @@ public final class App extends JFrame implements BrushControl,
         toolPanel.add(button);
         toolPanel.add(createButtonForOperation(new RaiseRotatedPyramid(view)));
         toolPanel.add(createButtonForOperation(new RaisePyramid(view)));
+        toolPanel.add(createButtonForOperation(new Extrude(view)));
 
         final AbstractButton copySelectionButton = createButtonForOperation(new CopySelectionOperation(view));
         copySelectionButton.setEnabled(selectionState.getValue());

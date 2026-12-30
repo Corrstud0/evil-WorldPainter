@@ -15,6 +15,11 @@ File > Pull from server opens the landscape of any normal world on the server as
 buildings, caves and overhangs that were there are shown in the 3D view. Areas in which something was built are locked with
 the Read Only layer.
 
+The first time all of the world is received. WorldPainter remembers the result, and after that only receives and processes
+the parts that the server has saved since then, which is much faster for a large world. It takes up little disk space: only
+the five worlds that were pulled the most recently are remembered. After an update of WorldPainter everything is received
+once more. If you ever doubt the result, tick "Receive everything again".
+
 If a world is missing from the list, press Connect first. Then type "wpsync status" on the console: it shows which worlds
 can be pulled, by the name that the server uses for them. The world has to be loaded (/mv load <name>). A dimension from a
 data pack can be pulled and merged with, but not replaced; its name is like world_mypack_mydimension.
@@ -52,10 +57,12 @@ use File > Sync to server for that. Good to know:
 Camera: tick Options > Show my camera on the server in the 3D view of WorldPainter, and players see a camera where you are,
 looking the same way. It works for worlds that were pulled from the server or sent to it. The camera is never saved in the
 world, and disappears when you turn it off or close the 3D view.
-- /wpcamera takes a player to it. Who can fly arrives right behind the camera, and everyone else on the ground below it.
+- If several people do this, choose a name in Options > Name of my camera. It is shown above the camera, and each camera has
+  its own colour. There can be ten cameras at the same time.
+- /wpcamera <name> takes a player to that camera, and /wpcamera without a name to the one that moved last. Who can fly arrives right behind the camera, and everyone else on the ground below it.
 - Only operators can use /wpcamera. To allow others, give them the permission worldpaintersync.camera, for example with
   LuckPerms: /lp group default permission set worldpaintersync.camera true
-- Everyone who is near enough sees the camera. If there are several, /wpcamera goes to the one that moved last.
+- Everyone who is near enough sees the camera.
 
 Backups: the last three replaced maps, merges and replaced areas are kept in plugins/WorldPainterSync/backups. Stop the
 server before you put one back. The folder of the world is world/dimensions/minecraft/<name of the world>.

@@ -22,7 +22,9 @@ enum BlockKind {
     GROUND;
 
     static BlockKind of(Material material) {
-        return CACHE.computeIfAbsent(material, BlockKind::determine);
+        // This is by far the most common case, and unlike the other method it never has to wait for other threads
+        final BlockKind kind = CACHE.get(material);
+        return (kind != null) ? kind : CACHE.computeIfAbsent(material, BlockKind::determine);
     }
 
     /**

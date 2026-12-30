@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -105,6 +106,24 @@ final class RegionFiles {
     }
 
     /**
+     * Get the first part of a region file, which contains where each chunk is, followed by when it was saved.
+     *
+     * @return The header, or {@code null} if the file does not exist or is empty.
+     */
+    static byte[] getHeader(Path file) throws IOException {
+        try (FileChannel channel = FileChannel.open(file, READ)) {
+            if (channel.size() < HEADER_SIZE) {
+                return null;
+            }
+            final ByteBuffer header = ByteBuffer.allocate(HEADER_SIZE);
+            readFully(channel, header, 0);
+            return header.array();
+        } catch (NoSuchFileException e) {
+            return null;
+        }
+    }
+
+    /**
      * Get the coordinates in the name of a file: those of a region for {@code r.x.z.mca}, or those of a chunk, which is too
      * large for the region file, for {@code c.x.z.mcc}.
      */
@@ -140,6 +159,7 @@ final class RegionFiles {
     }
 
     private static final int SECTOR = 4096, HEADER_SECTORS = 2;
+    static final int HEADER_SIZE = HEADER_SECTORS * SECTOR;
     private static final Pattern NAME = Pattern.compile("[rc]\\.(-?\\d+)\\.(-?\\d+)\\.mc[ac]");
 
     @FunctionalInterface

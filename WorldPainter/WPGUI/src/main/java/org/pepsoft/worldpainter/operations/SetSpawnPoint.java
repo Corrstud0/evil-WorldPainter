@@ -45,7 +45,7 @@ public class SetSpawnPoint extends MouseOrTabletOperation {
             int spawnHeight = dimension.getIntHeightAt(centreX, centreY);
             if (spawnHeight == Integer.MIN_VALUE) {
                 // No tile
-                if (JOptionPane.showConfirmDialog(getView(), "<html>Are you sure you want to set the spawn <em>outside</em> the boundary of the world?</html>") != JOptionPane.OK_OPTION) {
+                if (JOptionPane.showConfirmDialog(getSource(), "<html>Are you sure you want to set the spawn <em>outside</em> the boundary of the world?</html>") != JOptionPane.OK_OPTION) {
                     return;
                 }
             }

@@ -299,6 +299,9 @@ public class JavaMapImporter extends MapImporter {
                             }
                             dimension.addTile(tile);
                         }
+                        // Make sure that the tile does not report every change. From here on it is used directly, because
+                        // looking it up for every block takes far longer than everything else together
+                        dimension.getTileForEditing(tileCoords);
 
                         if (populateSupported && (! chunk.isTerrainPopulated())) {
                             tile.setBitLayerValue(Populate.INSTANCE, (chunkX << 4) & TILE_SIZE_MASK, (chunkZ << 4) & TILE_SIZE_MASK, true);
@@ -308,6 +311,9 @@ public class JavaMapImporter extends MapImporter {
                         boolean manMadeStructuresAboveGround = false;
                         final boolean collectDebugInfo = logger.isDebugEnabled();
                         boolean markReadOnly = false;
+                        // Most columns consist of the same materials as the previous one
+                        Material previousMaterial = null;
+                        Terrain previousTerrain = null;
                         try {
                             for (int xx = 0; xx < 16; xx++) {
                                 for (int zz = 0; zz < 16; zz++) {
@@ -342,10 +348,14 @@ public class JavaMapImporter extends MapImporter {
                                                 floodWithLava = true;
                                             }
                                         } else if (height == -Float.MAX_VALUE) {
-                                            if (TERRAIN_MAPPING.containsKey(name)) {
+                                            if (material != previousMaterial) {
+                                                previousMaterial = material;
+                                                previousTerrain = TERRAIN_MAPPING.get(name);
+                                            }
+                                            if (previousTerrain != null) {
                                                 // Terrain found
                                                 height = y - 0.4375f; // Value that falls in the middle of the lowest one eighth which will still round to the same integer value and will receive a one layer thick smooth snow block (principle of least surprise)
-                                                terrain = TERRAIN_MAPPING.get(name);
+                                                terrain = previousTerrain;
                                                 if (waterLevel == Integer.MIN_VALUE) {
                                                     waterLevel = (y >= DEFAULT_WATER_LEVEL) ? DEFAULT_WATER_LEVEL : minHeight;
                                                 }
@@ -376,18 +386,18 @@ public class JavaMapImporter extends MapImporter {
 
                                     final int blockX = (chunkX << 4) | xx;
                                     final int blockY = (chunkZ << 4) | zz;
-                                    final Point coords = new Point(blockX, blockY);
-                                    dimension.setTerrainAt(coords, terrain);
-                                    dimension.setHeightAt(coords, Math.max(height, minHeight));
-                                    dimension.setWaterLevelAt(blockX, blockY, waterLevel);
+                                    final int tileX = blockX & TILE_SIZE_MASK, tileY = blockY & TILE_SIZE_MASK;
+                                    tile.setTerrain(tileX, tileY, terrain);
+                                    tile.setHeight(tileX, tileY, Math.max(height, minHeight));
+                                    tile.setWaterLevel(tileX, tileY, waterLevel);
                                     if (frost) {
-                                        dimension.setBitLayerValueAt(Frost.INSTANCE, blockX, blockY, true);
+                                        tile.setBitLayerValue(Frost.INSTANCE, tileX, tileY, true);
                                     }
                                     if (floodWithLava) {
-                                        dimension.setBitLayerValueAt(FloodWithLava.INSTANCE, blockX, blockY, true);
+                                        tile.setBitLayerValue(FloodWithLava.INSTANCE, tileX, tileY, true);
                                     }
                                     if (height == -Float.MAX_VALUE) {
-                                        dimension.setBitLayerValueAt(org.pepsoft.worldpainter.layers.Void.INSTANCE, blockX, blockY, true);
+                                        tile.setBitLayerValue(org.pepsoft.worldpainter.layers.Void.INSTANCE, tileX, tileY, true);
                                     }
                                     if (importBiomes) {
                                         int biome = 255;
@@ -446,7 +456,7 @@ public class JavaMapImporter extends MapImporter {
                                         // dimension. However, if it matches what the automatic biome would be, don't
                                         // copy it, so that WorldPainter will automatically adjust the biome when the
                                         // user makes changes
-                                        if ((biome != 255) && (biome != dimension.getAutoBiome(blockX, blockY))) {
+                                        if ((biome != 255) && (biome != dimension.getAutoBiome(tile, tileX, tileY))) {
                                             if ((biome < 0) || (biome > 255)) {
                                                 // This has been seen in the wild; perhaps a modded map?
                                                 if (! invalidBiomeIds.contains(biome)) {
@@ -456,7 +466,7 @@ public class JavaMapImporter extends MapImporter {
                                                 }
                                                 markReadOnly = true;
                                             } else {
-                                                dimension.setLayerValueAt(Biome.INSTANCE, blockX, blockY, biome);
+                                                tile.setLayerValue(Biome.INSTANCE, tileX, tileY, biome);
                                             }
                                         }
                                     }

@@ -206,8 +206,9 @@ final class SyncServer {
             plugin.getCameras().hide(client);
         } else {
             try {
-                plugin.getCameras().show(client, getName(exchange, CAMERA_PATH), Double.parseDouble(query.getOrDefault("x", "")), Double.parseDouble(query.getOrDefault("y", "")), Double.parseDouble(query.getOrDefault("z", "")),
+                final String label = plugin.getCameras().show(client, query.getOrDefault("name", ""), getName(exchange, CAMERA_PATH), Double.parseDouble(query.getOrDefault("x", "")), Double.parseDouble(query.getOrDefault("y", "")), Double.parseDouble(query.getOrDefault("z", "")),
                         Float.parseFloat(query.getOrDefault("yaw", "")), Float.parseFloat(query.getOrDefault("pitch", "")));
+                response.setProperty("label", label);
             } catch (NumberFormatException e) {
                 throw new SyncException("Invalid location");
             }
@@ -250,12 +251,18 @@ final class SyncServer {
     /**
      * Send the map of a world, followed by a signature of all of it. If the query contains an area, or if it is a list of
      * regions, which is what older versions of WorldPainter use, only those parts are sent.
+     *
+     * <p>With {@code headers} the world is saved, but only the headers of the region files are sent, from which can be told
+     * exactly which chunks have been saved since an earlier time. With {@code chunks} only the listed chunks are sent, as
+     * they were when the world was last saved.
      */
     private void sendWorld(HttpExchange exchange, Properties response) throws IOException, SyncException {
         final String name = getName(exchange, DOWNLOAD_PATH), rawQuery = exchange.getRequestURI().getQuery();
         final Map<String, String> query = getQuery(exchange);
         final Area area = query.containsKey("area") ? Area.parse(query.get("area")) : null;
         final Set<String> regions = ((rawQuery != null) && query.isEmpty()) ? Arrays.stream(rawQuery.split(";")).map(region -> "r." + region + ".mca").collect(Collectors.toSet()) : null;
+        final boolean headersOnly = query.containsKey("headers");
+        final Map<Long, BitSet> chunks = query.containsKey("chunks") ? parseChunks(query.get("chunks")) : null;
         final World world = Bukkit.getWorld(name);
         if (world == null) {
             throw new SyncException("There is no world named " + name + " loaded on the server.");
@@ -270,7 +277,9 @@ final class SyncServer {
                     plugin.getTracker().track(world);
                 }
                 info.setProperty("time", Long.toString(System.currentTimeMillis()));
-                world.save(true);
+                if (chunks == null) {
+                    world.save(true);
+                }
                 final Location spawn = world.getSpawnLocation();
                 info.setProperty("spawnX", Integer.toString(spawn.getBlockX()));
                 info.setProperty("spawnZ", Integer.toString(spawn.getBlockZ()));
@@ -278,23 +287,29 @@ final class SyncServer {
             }).get(5, TimeUnit.MINUTES);
             info.setProperty("minHeight", Integer.toString(world.getMinHeight()));
             info.setProperty("maxHeight", Integer.toString(world.getMaxHeight()));
+            // To be able to tell whether the answers to several requests belong together
+            info.setProperty("state", swapper.getReadingState() + "." + world.getUID());
 
             final Path regionFolder = world.getWorldPath().resolve("region");
             final List<Path> files;
             try (Stream<Path> stream = Files.list(regionFolder)) {
                 files = stream.filter(file -> WorldSwapper.ENTRY_NAME.matcher("region/" + file.getFileName()).matches())
                         .filter(file -> (regions == null) || regions.contains(file.getFileName().toString()))
-                        .filter(file -> (area == null) || isInArea(file, area)).sorted().toList();
+                        .filter(file -> (area == null) || isInArea(file, area))
+                        .filter(file -> (chunks == null) || isIncluded(file, chunks))
+                        .filter(file -> (! headersOnly) || file.getFileName().toString().startsWith("r")).sorted().toList();
             }
             long total = 0;
             for (Path file: files) {
-                total += (long) (Files.size(file) * getFraction(file, area));
+                total += headersOnly ? RegionFiles.HEADER_SIZE : (long) (Files.size(file) * getFraction(file, area, chunks));
             }
-            if ((total == 0) && (regions == null)) {
+            if ((total == 0) && (regions == null) && (chunks == null)) {
                 throw new SyncException((area != null) ? "There is nothing in that area on the server." : ("The world " + name + " is empty."));
             }
 
-            plugin.getLogger().info("Sending " + name + " to WorldPainter");
+            if (chunks == null) {
+                plugin.getLogger().info("Sending " + name + " to WorldPainter");
+            }
             exchange.getResponseHeaders().set("Content-Type", "application/zip");
             exchange.getResponseHeaders().set("X-Sync-Size", Long.toString(total));
             exchange.sendResponseHeaders(200, 0);
@@ -304,13 +319,20 @@ final class SyncServer {
                 out.setLevel(Deflater.BEST_SPEED);
                 sendProperties(out, info, mac);
                 for (Path file: files) {
-                    if (! copyUnchanged(file, copy)) {
+                    if (headersOnly) {
+                        final byte[] header = RegionFiles.getHeader(file);
+                        if (header != null) {
+                            sendEntry(out, "header/" + file.getFileName(), new ByteArrayInputStream(header), mac);
+                        }
+                        continue;
+                    } else if (! copyUnchanged(file, copy)) {
                         continue;
                     }
-                    final boolean whole = getFraction(file, area) == 1.0;
+                    final boolean whole = getFraction(file, area, chunks) == 1.0;
                     if (! whole) {
                         final int[] region = RegionFiles.getCoordinates(file.getFileName().toString());
-                        if (! RegionFiles.combine(List.of(copy), (x, z) -> area.contains((region[0] << 5) | x, (region[1] << 5) | z) ? 0 : -1, selection)) {
+                        if (! RegionFiles.combine(List.of(copy), (x, z) -> (((area == null) || area.contains((region[0] << 5) | x, (region[1] << 5) | z))
+                                && ((chunks == null) || chunks.get(getRegionKey(region[0], region[1])).get(x | (z << 5)))) ? 0 : -1, selection)) {
                             continue;
                         }
                     }
@@ -412,17 +434,66 @@ final class SyncServer {
     }
 
     /**
-     * Get how much of a region file is in an area.
+     * Parse a list of chunks: per region the coordinates, and a hexadecimal number per eight chunks, or nothing if it is
+     * about all of them.
      */
-    private static double getFraction(Path file, Area area) {
+    private static Map<Long, BitSet> parseChunks(String list) throws SyncException {
+        final Map<Long, BitSet> result = new HashMap<>();
+        try {
+            for (String region: list.split("_")) {
+                final String[] parts = region.split("\\.");
+                final BitSet chunks;
+                if (parts.length == 2) {
+                    chunks = new BitSet(1024);
+                    chunks.set(0, 1024);
+                } else {
+                    final byte[] bytes = HexFormat.of().parseHex(parts[2]);
+                    if (bytes.length > 128) {
+                        throw new SyncException("Invalid chunk");
+                    }
+                    chunks = BitSet.valueOf(bytes);
+                }
+                result.put(getRegionKey(Integer.parseInt(parts[0]), Integer.parseInt(parts[1])), chunks);
+            }
+        } catch (IndexOutOfBoundsException | IllegalArgumentException e) {
+            throw new SyncException("Invalid chunk");
+        }
+        return result;
+    }
+
+    private static long getRegionKey(int x, int z) {
+        return ((long) x << 32) | (z & 0xffffffffL);
+    }
+
+    /**
+     * Whether a region file contains any of a number of chunks, or a chunk that has its own file is one of them.
+     */
+    private static boolean isIncluded(Path file, Map<Long, BitSet> chunks) {
         final String name = file.getFileName().toString();
-        if ((area == null) || name.startsWith("c")) {
+        final int[] coordinates = RegionFiles.getCoordinates(name);
+        if (name.startsWith("c")) {
+            final BitSet region = chunks.get(getRegionKey(coordinates[0] >> 5, coordinates[1] >> 5));
+            return (region != null) && region.get((coordinates[0] & 31) | ((coordinates[1] & 31) << 5));
+        }
+        return chunks.containsKey(getRegionKey(coordinates[0], coordinates[1]));
+    }
+
+    /**
+     * Get how much of a region file is in an area, and in a list of chunks.
+     */
+    private static double getFraction(Path file, Area area, Map<Long, BitSet> chunks) {
+        final String name = file.getFileName().toString();
+        if (((area == null) && (chunks == null)) || name.startsWith("c")) {
             return 1.0;
         }
         final int[] region = RegionFiles.getCoordinates(name);
+        final double part = (chunks != null) ? (chunks.get(getRegionKey(region[0], region[1])).cardinality() / 1024.0) : 1.0;
+        if (area == null) {
+            return part;
+        }
         final int width = Math.min(area.x2(), (region[0] << 5) | 31) - Math.max(area.x1(), region[0] << 5) + 1;
         final int depth = Math.min(area.z2(), (region[1] << 5) | 31) - Math.max(area.z1(), region[1] << 5) + 1;
-        return width * depth / 1024.0;
+        return Math.min(width * depth / 1024.0, part);
     }
 
     private static void sendEntry(ZipOutputStream out, String name, InputStream in, Mac mac) throws IOException {

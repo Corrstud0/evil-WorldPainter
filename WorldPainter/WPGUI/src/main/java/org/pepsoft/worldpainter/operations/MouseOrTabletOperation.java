@@ -23,6 +23,7 @@ import java.awt.event.MouseMotionListener;
 import java.beans.PropertyVetoException;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.function.Supplier;
 
 import static java.awt.event.MouseEvent.BUTTON1;
 import static java.awt.event.MouseEvent.BUTTON3;
@@ -189,6 +190,7 @@ public abstract class MouseOrTabletOperation extends AbstractOperation implement
                         dimension.armSavePoint();
                     }
                     App.getInstance().resumeAutosave();
+                    source = null;
                 }
             });
         }
@@ -304,23 +306,66 @@ public abstract class MouseOrTabletOperation extends AbstractOperation implement
         undo = (me.getButton() == BUTTON3) || altDown;
         ctrlDown = me.isControlDown() || me.isMetaDown();
         shiftDown = me.isShiftDown();
+        final WorldPainterView view = getView();
+        apply(() -> view.viewToWorld((int) x, (int) y));
+        if (! oneShot) {
+            operationStartedWithButton = me.getButton();
+        }
+        me.consume();
+    }
+
+    /**
+     * Start applying the operation from another view than the one it is configured with. It should be stopped with
+     * {@link #interrupt()}. Should be invoked on the event thread.
+     *
+     * @param source   The view. Any messages will be shown on top of it.
+     * @param location Provides the current location in world coordinates, or {@code null} if there is currently none, in
+     *                 which case nothing will be changed.
+     * @param inverse  Whether to perform the inverse operation.
+     * @return {@code true} if it will continue until {@link #interrupt()} is invoked; {@code false} if it is already done.
+     */
+    public final boolean start(Component source, Supplier<Point> location, boolean inverse, boolean ctrlDown, boolean shiftDown) {
+        interrupt();
+        altDown = false;
+        undo = inverse;
+        this.ctrlDown = ctrlDown;
+        this.shiftDown = shiftDown;
+        this.source = source;
+        // Don't stop because of a button being released in the other view
+        operationStartedWithButton = -1;
+        try {
+            apply(location);
+        } finally {
+            if (oneShot) {
+                this.source = null;
+            }
+        }
+        return ! oneShot;
+    }
+
+    private void apply(Supplier<Point> location) {
         first = true;
         final WorldPainterView view = getView();
         if (! oneShot) {
             interrupt(); // Make sure any operation in progress (due to timing issues perhaps) is interrupted
             timer = new Timer(delay, e -> {
-                Point worldCoords = view.viewToWorld((int) x, (int) y);
+                final Point worldCoords = location.get();
+                if (worldCoords == null) {
+                    return;
+                }
                 tick(worldCoords.x, worldCoords.y, undo, first, 1.0f);
                 view.updateStatusBar(worldCoords.x, worldCoords.y);
                 first = false;
             });
             timer.setInitialDelay(0);
             timer.start();
-            operationStartedWithButton = me.getButton();
             App.getInstance().pauseAutosave();
 //            start = System.currentTimeMillis();
         } else {
-            Point worldCoords = view.viewToWorld((int) x, (int) y);
+            final Point worldCoords = location.get();
+            if (worldCoords == null) {
+                return;
+            }
             App.getInstance().pauseAutosave();
             try {
                 tick(worldCoords.x, worldCoords.y, undo, true, 1.0f);
@@ -334,7 +379,15 @@ public abstract class MouseOrTabletOperation extends AbstractOperation implement
                 App.getInstance().resumeAutosave();
             }
         }
-        me.consume();
+    }
+
+    /**
+     * Get the view in which the operation is being applied, for showing messages on top of it. This is not always the one
+     * that the operation is configured with.
+     */
+    protected final Component getSource() {
+        final Component source = this.source;
+        return (source != null) ? source : getView();
     }
 
     @Override
@@ -487,6 +540,7 @@ public abstract class MouseOrTabletOperation extends AbstractOperation implement
     private final boolean oneShot;
     private final String statisticsKey, statisticsKeyUndo;
     private volatile Timer timer;
+    private volatile Component source;
     private volatile boolean altDown, ctrlDown, shiftDown, first = true, undo;
     private volatile float dynamicLevel = 1.0f;
     private volatile float x, y;

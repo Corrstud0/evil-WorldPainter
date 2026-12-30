@@ -68,6 +68,7 @@ final class WorldSwapper {
         if (abandoned) {
             fail(status.id(), "The upload stopped halfway.");
         }
+        syncCount++;
         this.worldName = worldName;
         this.client = client;
         lastActivity = System.nanoTime();
@@ -103,6 +104,13 @@ final class WorldSwapper {
             throw new SyncException("A sync is still in progress; try again when that is done.");
         }
         readers++;
+    }
+
+    /**
+     * Get something that is different each time that another sync has been started, or the server.
+     */
+    synchronized String getReadingState() {
+        return session + "." + syncCount;
     }
 
     synchronized void endReading() {
@@ -583,7 +591,8 @@ final class WorldSwapper {
     private final Path folder, staging, journal;
     private volatile Status status = new Status("", State.IDLE, "none since the server was started");
     private volatile long lastActivity;
-    private int readers;
+    private int readers, syncCount;
+    private final String session = UUID.randomUUID().toString();
     private volatile String worldName;
     /** Identifies the copy of the world that is being sent. */
     private volatile String client = "";

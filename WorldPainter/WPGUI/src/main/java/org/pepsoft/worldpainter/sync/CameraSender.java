@@ -41,6 +41,14 @@ public final class CameraSender {
     }
 
     /**
+     * Leave out everything that can't be in the name of a camera. The server does the same.
+     */
+    public static String cleanName(String name) {
+        name = name.replaceAll("[^\\p{L}\\p{M}\\p{N} _.-]", "").trim().replaceAll(" +", " ");
+        return (name.codePointCount(0, name.length()) > MAX_NAME_LENGTH) ? name.substring(0, name.offsetByCodePoints(0, MAX_NAME_LENGTH)).trim() : name;
+    }
+
+    /**
      * Start or stop showing the camera. Has to be invoked on the event dispatch thread.
      */
     public void setEnabled(boolean enabled) {
@@ -63,6 +71,7 @@ public final class CameraSender {
 
     /** In milliseconds. The server hides a camera after twenty seconds without a message. */
     private static final int SEND_INTERVAL = 200, KEEP_ALIVE_INTERVAL = 5000, RETRY_INTERVAL = 15000;
+    public static final int MAX_NAME_LENGTH = 24;
     private static final Logger logger = LoggerFactory.getLogger(CameraSender.class);
 
     /**
@@ -137,7 +146,8 @@ public final class CameraSender {
                 return;
             }
             final long now = System.nanoTime();
-            final String query = camera.getQuery();
+            final String name = Configuration.getInstance().getThreeDeeCameraName();
+            final String query = camera.getQuery() + ((name != null) ? ("&name=" + SyncClient.encode(cleanName(name))) : "");
             if (query.equals(lastQuery) && world.equals(lastWorld) && (now - lastSent < KEEP_ALIVE_INTERVAL * 1_000_000L)) {
                 return;
             }

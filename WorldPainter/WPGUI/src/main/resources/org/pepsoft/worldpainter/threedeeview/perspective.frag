@@ -16,7 +16,13 @@ layout(std430, binding = 3) readonly buffer Textures { uint texels[]; };
 // Per shape the number of the first box and the number of boxes, followed by the boxes
 layout(std430, binding = 4) readonly buffer Shapes { ivec2 shapes[256]; float boxes[]; };
 
+// Which columns to highlight, row by row; one bit per column
+layout(std430, binding = 5) readonly buffer Highlight { uint highlighted[]; };
+
 uniform ivec2 baseTile, sceneTile;
+// The location and size in blocks. The width is zero if there is nothing to highlight
+uniform ivec4 highlightArea;
+uniform vec4 highlightColour;
 uniform int sceneSize, minHeight, maxHeight, samples;
 uniform float viewDistance, focalLength;
 uniform vec2 imageSize;
@@ -543,6 +549,35 @@ float getFog(float distance) {
     return smoothstep(0.6, 1.0, distance / viewDistance);
 }
 
+bool isHighlighted(ivec2 position) {
+    position -= highlightArea.xy;
+    return all(greaterThanEqual(position, ivec2(0))) && all(lessThan(position, highlightArea.zw))
+            && (((highlighted[position.y * ((highlightArea.z + 31) >> 5) + (position.x >> 5)] >> (position.x & 31)) & 1u) != 0u);
+}
+
+/** Whether a location is this close to the edge of the highlighted area. */
+bool isHighlightEdge(ivec2 position, int size) {
+    return ! (isHighlighted(position - ivec2(size, 0)) && isHighlighted(position + ivec2(size, 0))
+            && isHighlighted(position - ivec2(0, size)) && isHighlighted(position + ivec2(0, size)));
+}
+
+/** Show whether the location that was hit is part of the highlighted area, with a white and black line around it. */
+vec3 applyHighlight(vec3 colour, vec3 d, float distance) {
+    // Slightly inside the block, so that the sides belong to the right column
+    const ivec2 position = ivec2(floor(camera.xy + d.xy * (distance + 0.002 + distance * 1e-5)));
+    if (! isHighlighted(position)) {
+        return colour;
+    }
+    // The line should be visible at any distance
+    const int size = max(1, int(ceil(distance / focalLength * 2.0)));
+    if (isHighlightEdge(position, size)) {
+        return mix(colour, vec3(1.0), 0.85);
+    } else if (isHighlightEdge(position, size * 2)) {
+        return mix(colour, vec3(0.0), 0.5);
+    }
+    return mix(colour, highlightColour.rgb, highlightColour.a);
+}
+
 vec3 trace(vec2 offset) {
     vec3 d = normalize(forward + offset.x * right + offset.y * up);
     // Avoid dividing by zero
@@ -562,6 +597,10 @@ vec3 trace(vec2 offset) {
             water = mix(water, mix(horizonColour, skyColour, clamp(-d.z * 2.0, 0.0, 1.0)), 0.05 + 0.6 * fresnel * fresnel * fresnel * fresnel);
         }
         colour = mix(water, sky, getFog(hit.waterStart));
+        hit.distance = min(hit.distance, hit.waterStart);
+    }
+    if ((highlightArea.z > 0) && (hit.distance != FAR)) {
+        colour = applyHighlight(colour, d, hit.distance);
     }
     return colour;
 }

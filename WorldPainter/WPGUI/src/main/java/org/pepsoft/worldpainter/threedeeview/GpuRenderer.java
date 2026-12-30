@@ -3,6 +3,7 @@ package org.pepsoft.worldpainter.threedeeview;
 import org.lwjgl.opengl.GL;
 import org.lwjgl.opengl.GLCapabilities;
 import org.lwjgl.system.MemoryUtil;
+import org.pepsoft.worldpainter.operations.Highlight;
 import org.pepsoft.worldpainter.threedeeview.PerspectiveRenderer.Camera;
 import org.pepsoft.worldpainter.threedeeview.PerspectiveRenderer.Scene;
 import org.slf4j.Logger;
@@ -44,13 +45,14 @@ final class GpuRenderer {
     /**
      * Render an image.
      *
+     * @param highlight The area to highlight, or {@code null} for none.
      * @param samples   The number of samples per pixel in each direction, for anti-aliasing.
      * @param complete  Whether everything has to be shown. If not, tiles for which there is no time yet may be missing.
      * @param cancelled Checked regularly. If it returns {@code true} rendering is aborted.
      * @return {@code true} if the image was completed; {@code false} if rendering was aborted.
      * @throws GpuException If the graphics card can't be used.
      */
-    boolean render(Scene scene, Camera camera, int[] buffer, int width, int height, int samples, boolean textures, boolean shadows, boolean complete, BooleanSupplier cancelled) throws GpuException {
+    boolean render(Scene scene, Camera camera, Highlight highlight, int[] buffer, int width, int height, int samples, boolean textures, boolean shadows, boolean complete, BooleanSupplier cancelled) throws GpuException {
         return execute(() -> {
             if (disposed) {
                 return false;
@@ -67,7 +69,8 @@ final class GpuRenderer {
                 return false;
             }
             updatePalette();
-            if (! draw(scene, camera, buffer, width, height, samples, textures, shadows, cancelled)) {
+            updateHighlight(highlight);
+            if (! draw(scene, camera, highlight, buffer, width, height, samples, textures, shadows, cancelled)) {
                 return false;
             }
             checkError();
@@ -108,10 +111,10 @@ final class GpuRenderer {
         executor.execute(() -> {
             disposed = true;
             if ((tileBuffer != 0) && (generation == currentGeneration)) {
-                for (int i = 0; i < 4; i++) {
+                for (int i = 0; i < 6; i++) {
                     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, i, 0);
                 }
-                for (int name: new int[] {tileBuffer, tableBuffer, materialBuffer, textureBuffer}) {
+                for (int name: new int[] {tileBuffer, tableBuffer, materialBuffer, textureBuffer, highlightBuffer}) {
                     glDeleteBuffers(name);
                 }
                 // Make sure that it happens right away
@@ -123,6 +126,7 @@ final class GpuRenderer {
 
     private void reset() {
         tileBuffer = 0;
+        highlightBits = null;
         slots.clear();
         free.clear();
         staleTiles.clear();
@@ -140,6 +144,7 @@ final class GpuRenderer {
         tableBuffer = glGenBuffers();
         materialBuffer = glGenBuffers();
         textureBuffer = glGenBuffers();
+        highlightBuffer = glGenBuffers();
         capacity = Math.min(INITIAL_CAPACITY, maxCapacity);
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, tileBuffer);
         glBufferData(GL_SHADER_STORAGE_BUFFER, capacity * 4L, GL_DYNAMIC_DRAW);
@@ -497,15 +502,24 @@ final class GpuRenderer {
         materialCount = count;
     }
 
+    private void updateHighlight(Highlight highlight) {
+        // It often moves, but then stays the same otherwise
+        final int[] bits = (highlight != null) ? highlight.bits : ((highlightBits != null) ? highlightBits : new int[1]);
+        if (bits != highlightBits) {
+            setBuffer(highlightBuffer, bits);
+            highlightBits = bits;
+        }
+    }
+
     // Drawing
 
-    private boolean draw(Scene scene, Camera camera, int[] buffer, int width, int height, int samples, boolean textures, boolean shadows, BooleanSupplier cancelled) {
+    private boolean draw(Scene scene, Camera camera, Highlight highlight, int[] buffer, int width, int height, int samples, boolean textures, boolean shadows, BooleanSupplier cancelled) {
         setImageSize(width, height);
         glBindFramebuffer(GL_FRAMEBUFFER, frameBuffer);
         glViewport(0, 0, width, height);
         glUseProgram(program);
         glBindVertexArray(vertexArray);
-        final int[] buffers = {tileBuffer, tableBuffer, materialBuffer, textureBuffer, shapeBuffer};
+        final int[] buffers = {tileBuffer, tableBuffer, materialBuffer, textureBuffer, shapeBuffer, highlightBuffer};
         for (int i = 0; i < buffers.length; i++) {
             glBindBufferBase(GL_SHADER_STORAGE_BUFFER, i, buffers[i]);
         }
@@ -523,6 +537,13 @@ final class GpuRenderer {
         glUniform3f(getUniform("forward"), (float) camera.forwardX, (float) camera.forwardY, (float) camera.forwardZ);
         glUniform3f(getUniform("right"), (float) camera.rightX, (float) camera.rightY, 0.0f);
         glUniform3f(getUniform("up"), (float) camera.upX, (float) camera.upY, (float) camera.upZ);
+        if (highlight != null) {
+            final int colour = PerspectiveRenderer.getHighlightColour(highlight);
+            glUniform4i(getUniform("highlightArea"), highlight.x - (baseX << TILE_SIZE_BITS), highlight.y - (baseY << TILE_SIZE_BITS), highlight.width, highlight.height);
+            glUniform4f(getUniform("highlightColour"), ((colour >> 16) & 0xff) / 255.0f, ((colour >> 8) & 0xff) / 255.0f, (colour & 0xff) / 255.0f, (colour >>> 24) / 255.0f);
+        } else {
+            glUniform4i(getUniform("highlightArea"), 0, 0, 0, 0);
+        }
         setColour("waterColour", waterColour);
         setColour("skyColour", skyColour);
         setColour("horizonColour", horizonColour);
@@ -834,8 +855,10 @@ final class GpuRenderer {
     private Deque<int[]> staleTiles = new ArrayDeque<>();
     private final Map<Object, Integer> textureNumbers = new IdentityHashMap<>();
     private Scene scene;
-    private int tileBuffer, tableBuffer, materialBuffer, textureBuffer, capacity, materialCount = -1, textureCount, detailedCount;
+    private int tileBuffer, tableBuffer, materialBuffer, textureBuffer, highlightBuffer, capacity, materialCount = -1, textureCount, detailedCount;
     private long detailedLength;
+    /** What is in the buffer for the highlight. */
+    private int[] highlightBits;
     private volatile int detailRadius = Integer.MAX_VALUE;
     private int maxDetailRadius = Integer.MAX_VALUE;
     private int generation = -1;

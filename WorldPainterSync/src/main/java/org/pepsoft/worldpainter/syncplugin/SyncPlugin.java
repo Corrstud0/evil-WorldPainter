@@ -95,9 +95,9 @@ public final class SyncPlugin extends JavaPlugin {
                 return true;
             case "camera":
                 if (sender instanceof Player player) {
-                    cameras.teleport(player);
+                    cameras.teleport(player, getCameraName(command, args));
                 } else {
-                    sender.sendMessage("Only players can be teleported to the camera");
+                    sender.sendMessage(cameras.getLabels().isEmpty() ? "No WorldPainter camera is shown now" : ("Only players can be teleported to a camera. These are shown now: " + String.join(", ", cameras.getLabels())));
                 }
                 return true;
             case "wand":
@@ -155,9 +155,23 @@ public final class SyncPlugin extends JavaPlugin {
         return true;
     }
 
+    /**
+     * Get what was typed after /wpcamera or /wpsync camera. A name may contain spaces.
+     */
+    private static String getCameraName(Command command, String[] args) {
+        final int start = command.getName().equals("wpcamera") ? 0 : 1;
+        return (args.length > start) ? String.join(" ", Arrays.copyOfRange(args, start, args.length)) : "";
+    }
+
     @Override
     public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
-        return ((args.length == 1) && command.getName().equals("wpsync")) ? ACTIONS.stream().filter(action -> action.startsWith(args[0])).toList() : List.of();
+        if (command.getName().equals("wpcamera") || ((args.length > 1) && args[0].equals("camera"))) {
+            // Only the last word can be completed, also if the name consists of several
+            final String typed = getCameraName(command, args);
+            final int start = typed.lastIndexOf(' ') + 1;
+            return cameras.getLabels().stream().filter(label -> label.regionMatches(true, 0, typed, 0, typed.length())).map(label -> label.substring(start)).toList();
+        }
+        return (args.length == 1) ? ACTIONS.stream().filter(action -> action.startsWith(args[0])).toList() : List.of();
     }
 
     Selections getSelections() {

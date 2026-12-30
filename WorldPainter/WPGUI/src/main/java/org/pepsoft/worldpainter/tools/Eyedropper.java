@@ -119,8 +119,10 @@ public final class Eyedropper extends MouseOrTabletOperation {
                 return;
             }
             final WorldPainterView view = getView();
-            final Point menuCoords = view.worldToView(x, y);
-            popupMenu.show(view, menuCoords.x, menuCoords.y);
+            final Component source = getSource();
+            final Point mouseCoords = (source != view) ? source.getMousePosition() : null;
+            final Point menuCoords = (source == view) ? view.worldToView(x, y) : ((mouseCoords != null) ? mouseCoords : new Point(source.getWidth() / 2, source.getHeight() / 2));
+            popupMenu.show(source, menuCoords.x, menuCoords.y);
         }
     }
 

@@ -19,6 +19,7 @@ import org.pepsoft.worldpainter.TileFactory;
 import org.pepsoft.worldpainter.TileFactoryFactory;
 import org.pepsoft.worldpainter.World2;
 import org.pepsoft.worldpainter.biomeschemes.CustomBiome;
+import org.pepsoft.worldpainter.biomeschemes.Minecraft1_21Biomes;
 import org.pepsoft.worldpainter.exporting.JavaChunkStore;
 import org.pepsoft.worldpainter.exporting.WorldExportSettings;
 import org.pepsoft.worldpainter.exporting.WorldExporter;
@@ -698,12 +699,14 @@ final class SyncClient {
     }
 
     /**
-     * Download a world from the server and import its landscape.
+     * Download a world from the server and import its landscape. If it was pulled before, only the parts that may have
+     * changed since then are downloaded and imported.
      *
-     * @param area   The part to download, or {@code null} for all of it.
-     * @param status The status of the server.
+     * @param area       The part to download, or {@code null} for all of it.
+     * @param everything Whether to download everything even if it was pulled before.
+     * @param status     The status of the server.
      */
-    PulledWorld pull(String serverWorld, MapArea area, Properties status, ProgressReceiver progressReceiver) throws SyncException, IOException, OperationCancelled {
+    PulledWorld pull(String serverWorld, MapArea area, boolean everything, Properties status, ProgressReceiver progressReceiver) throws SyncException, IOException, OperationCancelled {
         final Path folder = Files.createTempDirectory("worldpainter-pull");
         try {
             progressReceiver.setMessage("Waiting for the server to save the world");
@@ -711,26 +714,81 @@ final class SyncClient {
             if (area != null) {
                 checkCurrent(status);
             }
-            final Properties info = download(serverWorld, ((area != null) ? ("area=" + area + "&") : "") + (isCurrent(status) ? "track=1" : ""), mapFolder.resolve(SURFACE_FOLDER), new SubProgressReceiver(progressReceiver, 0.0f, 0.5f));
+            final Properties info;
+            Map<Point, long[]> chunks = null;
+            PullCache cache = null;
+            Set<Point> changedTiles = null;
+            final String areaQuery = (area != null) ? ("area=" + area + "&") : "";
+            if (compareVersions(status.getProperty("plugin", "0"), PARTIAL_PULL_VERSION) >= 0) {
+                boolean cacheLoaded = everything;
+                int attempt = 1;
+                while (true) {
+                    chunks = new HashMap<>();
+                    final Properties newInfo = downloadHeaders(serverWorld, areaQuery + "headers=1&track=1", area, chunks);
+                    progressReceiver.checkForCancellation();
+                    if (! cacheLoaded) {
+                        progressReceiver.setMessage("Comparing the world with the last time that you pulled it");
+                        cache = PullCache.load(baseUrl, serverWorld, area);
+                        cacheLoaded = true;
+                        progressReceiver.checkForCancellation();
+                    }
+                    final Map<Point, BitSet> allChunks = PullCache.getAllChunks(chunks);
+                    Map<Point, BitSet> neededChunks = allChunks;
+                    changedTiles = null;
+                    if ((cache != null) && (cache.getDimension().getMinHeight() == getInt(newInfo, "minHeight")) && (cache.getDimension().getMaxHeight() == getInt(newInfo, "maxHeight"))) {
+                        changedTiles = cache.getChangedTiles(chunks);
+                        neededChunks = PullCache.getNeededChunks(changedTiles, chunks);
+                        if (getCount(neededChunks) > getCount(allChunks) * MAX_CHANGED_PART) {
+                            // It would not make much of a difference
+                            changedTiles = null;
+                            neededChunks = allChunks;
+                        }
+                    }
+                    if (downloadChunks(serverWorld, areaQuery, chunks, neededChunks, allChunks, newInfo.getProperty("state"), mapFolder.resolve(SURFACE_FOLDER), new SubProgressReceiver(progressReceiver, 0.0f, 0.5f))) {
+                        info = newInfo;
+                        break;
+                    } else if (attempt++ == MAX_ATTEMPTS) {
+                        throw new SyncException("The server is busy with other syncs. Please try again later.");
+                    }
+                    logger.info("The world was changed by another sync while it was being pulled; starting again");
+                    FileUtils.deleteDir(mapFolder.toFile());
+                }
+                if (changedTiles == null) {
+                    cache = null;
+                }
+            } else {
+                info = download(serverWorld, areaQuery + (isCurrent(status) ? "track=1" : ""), mapFolder.resolve(SURFACE_FOLDER), new SubProgressReceiver(progressReceiver, 0.0f, 0.5f));
+            }
 
             final PulledWorld pulledWorld = importLandscape(serverWorld, info, mapFolder, new SubProgressReceiver(progressReceiver, 0.5f, 0.35f));
             final World2 world = pulledWorld.world;
             final Dimension dimension = world.getDimension(NORMAL_DETAIL);
+            final boolean unchanged = (cache != null) && changedTiles.isEmpty();
+            if (cache != null) {
+                addUnchangedTiles(dimension, cache.getDimension(), changedTiles);
+                pulledWorld.warnings = combineWarnings(cache.warnings, pulledWorld.warnings);
+            }
             if (dimension.getTileCount() == 0) {
                 throw new SyncException("The world " + serverWorld + " is empty.");
             }
             world.setAttribute(ATTRIBUTE_PULLED_FROM, serverWorld);
 
             progressReceiver.setMessage("Looking for trees, buildings and caves");
-            final Set<Point> chunks = new HashSet<>(), builtChunks = new HashSet<>();
-            for (Point tileCoords: dimension.getTileCoords()) {
-                for (int i = 0; i < 64; i++) {
-                    chunks.add(new Point((tileCoords.x << 3) | (i & 7), (tileCoords.y << 3) | (i >> 3)));
-                }
-            }
+            final Set<Point> builtChunks = new HashSet<>();
             final ExistingMap existingMap;
             try (JavaChunkStore store = openStore(JAVA_ANVIL_26_1, mapFolder)) {
-                existingMap = ExistingMap.create(dimension).update(world, dimension, store, chunks, Collections.emptyMap(), builtChunks, new SubProgressReceiver(progressReceiver, 0.85f, 0.15f));
+                final ProgressReceiver subProgressReceiver = new SubProgressReceiver(progressReceiver, 0.85f, 0.15f);
+                if (cache != null) {
+                    existingMap = cache.getExistingMap().refresh(world, store, changedTiles, builtChunks, subProgressReceiver);
+                } else {
+                    final Set<Point> pulledChunks = new HashSet<>();
+                    for (Point tileCoords: dimension.getTileCoords()) {
+                        for (int i = 0; i < 64; i++) {
+                            pulledChunks.add(new Point((tileCoords.x << 3) | (i & 7), (tileCoords.y << 3) | (i >> 3)));
+                        }
+                    }
+                    existingMap = ExistingMap.create(dimension).update(world, dimension, store, pulledChunks, Collections.emptyMap(), builtChunks, subProgressReceiver);
+                }
             }
             existingMap.store(world);
             pulledWorld.missingObjectCount = existingMap.getMissingObjects().size();
@@ -743,11 +801,150 @@ final class SyncClient {
             } finally {
                 dimension.setEventsInhibited(false);
             }
+            if (unchanged) {
+                PullCache.touch(baseUrl, serverWorld, area);
+            } else if (chunks != null) {
+                progressReceiver.setMessage("Remembering the world for the next time");
+                PullCache.save(baseUrl, serverWorld, area, world, chunks, pulledWorld.warnings);
+            }
             progressReceiver.setProgress(1.0f);
             return pulledWorld;
         } finally {
             FileUtils.deleteDir(folder.toFile());
         }
+    }
+
+    /**
+     * Have the server save the world, and find out where all chunks are and when they were saved.
+     *
+     * @param chunks The result will be added to this; see {@link PullCache#parseHeader(byte[], Point, MapArea)}.
+     */
+    private Properties downloadHeaders(String serverWorld, String query, MapArea area, Map<Point, long[]> chunks) throws SyncException, OperationCancelled {
+        return download("/wpsync/download/" + encode(serverWorld) + "?" + query, connection -> {}, (name, in) -> {
+            final byte[] header = in.readAllBytes();
+            if ((! HEADER_NAME.matcher(name).matches()) || (header.length != 8192)) {
+                throw new SyncException("The server sent an unexpected file.");
+            }
+            final String[] parts = name.split("\\.");
+            final Point region = new Point(Integer.parseInt(parts[1]), Integer.parseInt(parts[2]));
+            chunks.put(region, PullCache.parseHeader(header, region, area));
+        });
+    }
+
+    /**
+     * Download part of a map, in as many requests as necessary.
+     *
+     * @param chunks       What the server reported about the chunks.
+     * @param neededChunks The chunks to download, per region.
+     * @param allChunks    All chunks that exist.
+     * @param state        The state of the server when it reported the chunks.
+     * @return Whether everything belongs together. If not, another sync has changed the map in the meantime.
+     */
+    private boolean downloadChunks(String serverWorld, String areaQuery, Map<Point, long[]> chunks, Map<Point, BitSet> neededChunks, Map<Point, BitSet> allChunks, String state, Path folder, ProgressReceiver progressReceiver) throws SyncException, IOException, OperationCancelled {
+        Files.createDirectories(folder.resolve("region"));
+        final List<Point> regions = new ArrayList<>(neededChunks.keySet());
+        regions.sort(Comparator.<Point>comparingInt(coords -> coords.y).thenComparingInt(coords -> coords.x));
+        final List<String> queries = new ArrayList<>();
+        final List<Long> sizes = new ArrayList<>();
+        StringBuilder query = new StringBuilder();
+        long size = 0, total = 0;
+        for (Point region: regions) {
+            final BitSet needed = neededChunks.get(region);
+            query.append((query.length() > 0) ? "_" : "").append(region.x).append('.').append(region.y);
+            if (! needed.equals(allChunks.get(region))) {
+                query.append('.').append(toHex(needed.toByteArray()));
+            }
+            for (int i = needed.nextSetBit(0); i != -1; i = needed.nextSetBit(i + 1)) {
+                size += PullCache.getSize(chunks.get(region)[i]);
+            }
+            if ((query.length() > MAX_QUERY_LENGTH) || (region == regions.get(regions.size() - 1))) {
+                queries.add(query.toString());
+                sizes.add(size);
+                total += size;
+                query = new StringBuilder();
+                size = 0;
+            }
+        }
+        final int count = getCount(neededChunks), allCount = getCount(allChunks);
+        final String message = "Receiving " + Math.max(total >> 20, 1) + " MB" + ((count < allCount) ? (" (" + (int) (100L * (allCount - count) / allCount) + "% unchanged)") : " from the server");
+        long done = 0;
+        for (int i = 0; i < queries.size(); i++) {
+            final Properties info = download(serverWorld, areaQuery + "chunks=" + queries.get(i), folder, message, new SubProgressReceiver(progressReceiver, (float) done / total, (float) sizes.get(i) / total));
+            if (! Objects.equals(info.getProperty("state"), state)) {
+                return false;
+            }
+            done += sizes.get(i);
+        }
+        return true;
+    }
+
+    private static int getCount(Map<Point, BitSet> chunks) {
+        return chunks.values().stream().mapToInt(BitSet::cardinality).sum();
+    }
+
+    /**
+     * Complete a world of which only the changed parts have been imported.
+     *
+     * @param dimension    The dimension with the changed tiles. It may also contain parts of other ones, which will be
+     *                     replaced.
+     * @param previous     The dimension from which to take the other tiles. It may not be used afterwards.
+     * @param changedTiles The tiles that have been imported again, or which don't exist any more.
+     */
+    private static void addUnchangedTiles(Dimension dimension, Dimension previous, Set<Point> changedTiles) throws SyncException {
+        for (Point coords: new ArrayList<>(dimension.getTileCoords())) {
+            if (! changedTiles.contains(coords)) {
+                dimension.removeTile(coords);
+            }
+        }
+        // The numbers of biomes that are not part of the game are different each time. Keep using the previous ones
+        final List<CustomBiome> customBiomes = new ArrayList<>((previous.getCustomBiomes() != null) ? previous.getCustomBiomes() : Collections.emptyList());
+        final Map<Integer, Integer> numbers = new HashMap<>();
+        for (CustomBiome biome: (dimension.getCustomBiomes() != null) ? dimension.getCustomBiomes() : Collections.<CustomBiome>emptyList()) {
+            CustomBiome match = customBiomes.stream().filter(customBiome -> customBiome.getName().equals(biome.getName())).findFirst().orElse(null);
+            if (match == null) {
+                final Set<Integer> usedNumbers = new HashSet<>();
+                customBiomes.forEach(customBiome -> usedNumbers.add(customBiome.getId()));
+                int number = biome.getId();
+                while (usedNumbers.contains(number) || ((number != biome.getId()) && (number < 255) && (Minecraft1_21Biomes.MODERN_IDS[number] != null))) {
+                    number++;
+                }
+                if (number >= 255) {
+                    throw new SyncException("There are too many biomes that WorldPainter does not know.\nTick \"Receive everything again\" and pull the world again.");
+                }
+                match = new CustomBiome(biome.getName(), number);
+                customBiomes.add(match);
+            }
+            if (match.getId() != biome.getId()) {
+                numbers.put(biome.getId(), match.getId());
+            }
+        }
+        if (! numbers.isEmpty()) {
+            for (Tile tile: dimension.getTiles()) {
+                for (int i = 0; i < TILE_SIZE * TILE_SIZE; i++) {
+                    final int x = i & TILE_SIZE_MASK, y = i >> TILE_SIZE_BITS;
+                    final Integer number = numbers.get(tile.getLayerValue(Biome.INSTANCE, x, y));
+                    if (number != null) {
+                        tile.setLayerValue(Biome.INSTANCE, x, y, number);
+                    }
+                }
+            }
+        }
+        if (! customBiomes.isEmpty()) {
+            dimension.setCustomBiomes(customBiomes);
+        }
+        for (Tile tile: new ArrayList<>(previous.getTiles())) {
+            if (! changedTiles.contains(new Point(tile.getX(), tile.getY()))) {
+                tile.removeListener(previous);
+                dimension.addTile(tile);
+            }
+        }
+    }
+
+    private static String combineWarnings(String previous, String current) {
+        if ((previous == null) || (current == null) || previous.contains(current)) {
+            return (previous != null) ? previous : current;
+        }
+        return previous + System.lineSeparator() + current;
     }
 
     /**
@@ -786,13 +983,20 @@ final class SyncClient {
      * @param query Which part to download, or an empty string for all of it.
      */
     private Properties download(String serverWorld, String query, Path folder, ProgressReceiver progressReceiver) throws SyncException, OperationCancelled {
+        return download(serverWorld, query, folder, null, progressReceiver);
+    }
+
+    /**
+     * @param message What to tell the user while downloading, or {@code null} to use the size of this download.
+     */
+    private Properties download(String serverWorld, String query, Path folder, String message, ProgressReceiver progressReceiver) throws SyncException, OperationCancelled {
         final long[] sizes = new long[2];
         return download("/wpsync/download/" + encode(serverWorld) + (query.isEmpty() ? "" : ("?" + query)), connection -> {
             sizes[0] = Math.max(Long.parseLong(connection.getHeaderField("X-Sync-Size")), 1);
             if (Files.getFileStore(Files.createDirectories(folder.resolve("region"))).getUsableSpace() < sizes[0] + (1L << 28)) {
                 throw new SyncException("There is not enough free disk space to receive the world.");
             }
-            progressReceiver.setMessage("Receiving " + Math.max(sizes[0] >> 20, 1) + " MB from the server");
+            progressReceiver.setMessage((message != null) ? message : ("Receiving " + Math.max(sizes[0] >> 20, 1) + " MB from the server"));
         }, (name, in) -> {
             if (! REGION_FILE_NAME.matcher(name).matches()) {
                 throw new SyncException("The server sent an unexpected file.");
@@ -880,7 +1084,7 @@ final class SyncClient {
         }
     }
 
-    private static String encode(String serverWorld) {
+    static String encode(String serverWorld) {
         return URLEncoder.encode(serverWorld, StandardCharsets.UTF_8).replace("+", "%20");
     }
 
@@ -1100,6 +1304,12 @@ final class SyncClient {
     /** Minecraft 1.18, from which maps have had their current height. */
     private static final int LOWEST_DATA_VERSION = 2860;
     private static final Pattern REGION_FILE_NAME = Pattern.compile("region/[rc]\\.-?\\d{1,7}\\.-?\\d{1,7}\\.mc[ac]");
+    private static final Pattern HEADER_NAME = Pattern.compile("header/r\\.-?\\d{1,7}\\.-?\\d{1,7}\\.mca");
+    /** The first version of the plugin that can tell which chunks have been saved since an earlier time. */
+    private static final String PARTIAL_PULL_VERSION = "1.7.0";
+    /** If more than this part of a map is needed, all of it is downloaded. */
+    private static final double MAX_CHANGED_PART = 0.7;
+    private static final int MAX_QUERY_LENGTH = 6000, MAX_ATTEMPTS = 3;
     private static final Pattern CHUNK_NAME = Pattern.compile("chunk/-?\\d{1,7}\\.-?\\d{1,7}");
     /** How many chunks can be downloaded in one request. */
     static final int MAX_CHUNKS = 256;
@@ -1112,7 +1322,7 @@ final class SyncClient {
         }
 
         final World2 world;
-        final String warnings;
+        String warnings;
         /** The number of tiles for which it is not known what stands on them. */
         int missingObjectCount;
         /** The number of tiles of which the caves and overhangs are not known. */

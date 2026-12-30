@@ -820,6 +820,15 @@ public final class Configuration implements Serializable, EventLogger, Minecraft
         this.threeDeeCameraShared = threeDeeCameraShared;
     }
 
+    /** The name that is shown with the camera of the 3D view on the server, or null if the user has not chosen one. */
+    public synchronized String getThreeDeeCameraName() {
+        return threeDeeCameraName;
+    }
+
+    public synchronized void setThreeDeeCameraName(String threeDeeCameraName) {
+        this.threeDeeCameraName = threeDeeCameraName;
+    }
+
     /** Whether dragging with the left mouse button turns the camera around what it is looking at, instead of the camera itself. */
     public synchronized boolean isThreeDeeOrbiting() {
         return (threeDeeOrbiting != null) && threeDeeOrbiting;
@@ -1471,7 +1480,7 @@ public final class Configuration implements Serializable, EventLogger, Minecraft
     // Settings of the 3D view, or null for the defaults
     private Integer threeDeeViewDistance, threeDeeQuality;
     private Boolean threeDeeTextures, threeDeeShadows, threeDeeGraphicsCard, threeDeeExistingPlants, threeDeeExistingBuildings, threeDeeExistingCaves, threeDeeExistingCaveShapes, threeDeeOrbiting, threeDeeCameraShared, syncLive;
-    private String syncServerAddress, syncServerKey, syncServerWorld;
+    private String syncServerAddress, syncServerKey, syncServerWorld, threeDeeCameraName;
 
     /**
      * The acceleration type is only stored here at runtime. It is saved to disk

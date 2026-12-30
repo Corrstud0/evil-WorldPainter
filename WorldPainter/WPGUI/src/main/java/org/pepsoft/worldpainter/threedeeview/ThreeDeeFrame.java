@@ -17,6 +17,7 @@ import org.pepsoft.worldpainter.Dimension;
 import org.pepsoft.worldpainter.Tile;
 import org.pepsoft.worldpainter.biomeschemes.CustomBiomeManager;
 import org.pepsoft.worldpainter.layers.Layer;
+import org.pepsoft.worldpainter.operations.Operation;
 import org.pepsoft.worldpainter.sync.CameraSender;
 import org.pepsoft.worldpainter.sync.ExistingMap;
 import org.pepsoft.worldpainter.threedeeview.Tile3DRenderer.LayerVisibilityMode;
@@ -32,6 +33,7 @@ import java.io.File;
 import java.io.IOException;
 import java.util.Set;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 import static org.pepsoft.util.GUIUtils.scaleToUI;
 import static org.pepsoft.util.swing.MessageUtils.beepAndShowError;
@@ -122,6 +124,15 @@ public class ThreeDeeFrame extends JFrame implements WindowListener {
         toolBar.setFloatable(false);
         toolBar.add(alwaysOnTopButton);
         toolBar.add(isometricButton);
+        toolsButton.setToolTipText("Use the tool that is selected in the main window here, with the left and right mouse buttons (T)");
+        toolsButton.addActionListener(e -> {
+            updateTools();
+            updateHelp();
+            if (perspectiveView != null) {
+                perspectiveView.requestFocusInWindow();
+            }
+        });
+        toolBar.add(toolsButton);
         optionsButton.setToolTipText("Change the view distance, quality and appearance of the 3D view");
         optionsButton.addActionListener(e -> createOptionsMenu().show(optionsButton, 0, optionsButton.getHeight()));
         toolBar.add(optionsButton);
@@ -159,6 +170,14 @@ public class ThreeDeeFrame extends JFrame implements WindowListener {
         actionMap.put("zoomIn", ZOOM_IN_ACTION);
         actionMap.put("resetZoom", RESET_ZOOM_ACTION);
         actionMap.put("zoomOut", ZOOM_OUT_ACTION);
+        actionMap.put("useTools", new AbstractAction() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                toolsButton.doClick(0);
+            }
+        });
+        actionMap.put("undo", createToolsAction(App.getInstance()::getUndoAction));
+        actionMap.put("redo", createToolsAction(App.getInstance()::getRedoAction));
 
         InputMap inputMap = rootPane.getInputMap(JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT);
         inputMap.put(KeyStroke.getKeyStroke('l'), "rotateLeft");
@@ -166,6 +185,11 @@ public class ThreeDeeFrame extends JFrame implements WindowListener {
         inputMap.put(KeyStroke.getKeyStroke('-'), "zoomOut");
         inputMap.put(KeyStroke.getKeyStroke('0'), "resetZoom");
         inputMap.put(KeyStroke.getKeyStroke('+'), "zoomIn");
+        inputMap.put(KeyStroke.getKeyStroke(KeyEvent.VK_T, 0), "useTools");
+        final int commandMask = Toolkit.getDefaultToolkit().getMenuShortcutKeyMask();
+        inputMap.put(KeyStroke.getKeyStroke(KeyEvent.VK_Z, commandMask), "undo");
+        inputMap.put(KeyStroke.getKeyStroke(KeyEvent.VK_Y, commandMask), "redo");
+        inputMap.put(KeyStroke.getKeyStroke(KeyEvent.VK_Z, commandMask | InputEvent.SHIFT_DOWN_MASK), "redo");
         
         setSize(800, 600);
         scaleToUI(this);
@@ -193,6 +217,49 @@ public class ThreeDeeFrame extends JFrame implements WindowListener {
             createView();
             MOVE_TO_SPAWN_ACTION.setEnabled(dimension.getAnchor().equals((dimension.getWorld().getSpawnPointDimension() == null) ? NORMAL_DETAIL : dimension.getWorld().getSpawnPointDimension()));
         }
+    }
+
+    private void updateTools() {
+        if (perspectiveView == null) {
+            return;
+        }
+        final Dimension dimension = this.dimension;
+        perspectiveView.setTools(toolsButton.isSelected() ? new PerspectiveView.Tools() {
+            @Override
+            public Operation getTool() {
+                final App app = App.getInstance();
+                return (app.getDimension() == dimension) ? app.getMouseOperation() : null;
+            }
+
+            @Override
+            public void changeRadius(int steps, boolean byOne) {
+                // The same direction as on the map
+                final App app = App.getInstance();
+                if (steps < 0) {
+                    if (byOne) {
+                        app.decreaseRadiusByOne();
+                    } else {
+                        app.decreaseRadius(-steps);
+                    }
+                } else if (byOne) {
+                    app.increaseRadiusByOne();
+                } else {
+                    app.increaseRadius(steps);
+                }
+            }
+        } : null);
+    }
+
+    /** Create an action that does the same as one from the main window, while the tools are used here. */
+    private Action createToolsAction(Supplier<Action> action) {
+        return new AbstractAction() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                if (toolsButton.isSelected() && toolsButton.isEnabled() && action.get().isEnabled()) {
+                    action.get().actionPerformed(e);
+                }
+            }
+        };
     }
 
     private JPopupMenu createOptionsMenu() {
@@ -253,6 +320,17 @@ public class ThreeDeeFrame extends JFrame implements WindowListener {
             cameraSender.setEnabled(cameraItem.isSelected());
         });
         menu.add(cameraItem);
+        final String cameraName = config.getThreeDeeCameraName();
+        final JMenuItem cameraNameItem = new JMenuItem((cameraName != null) ? ("Name of my camera: " + cameraName + "...") : "Name of my camera...");
+        cameraNameItem.setToolTipText("Shown above your camera on the server. Players can go to it with /wpcamera and this name");
+        cameraNameItem.addActionListener(e -> {
+            final String name = (String) JOptionPane.showInputDialog(this, "The name that players on the server see above your camera.\nLetters, digits, spaces and _ . - (at most " + CameraSender.MAX_NAME_LENGTH + "). Leave it empty for no name.\nThis needs version 1.6.0 or later of the WorldPainterSync plugin.", "Name of My Camera", JOptionPane.PLAIN_MESSAGE, null, null, (cameraName != null) ? cameraName : "");
+            if (name != null) {
+                final String cleanName = CameraSender.cleanName(name);
+                config.setThreeDeeCameraName(cleanName.isEmpty() ? null : cleanName);
+            }
+        });
+        menu.add(cameraNameItem);
         if ((dimension != null) && (ExistingMap.get(dimension.getWorld()) != null)) {
             menu.addSeparator();
             addExistingMapItem(menu, "Trees and plants on the server", "Show the trees and plants that were on the server when this world was pulled", config.isThreeDeeExistingPlants(), config::setThreeDeeExistingPlants);
@@ -329,9 +407,11 @@ public class ThreeDeeFrame extends JFrame implements WindowListener {
                 perspectiveView.moveTo(coords.x, coords.y);
             }
             viewContainer.add(perspectiveView, BorderLayout.CENTER);
+            updateTools();
         }
         glassPane.setVisible(isometric);
         optionsButton.setEnabled(! isometric);
+        toolsButton.setEnabled(! isometric);
         updateHelp();
         ZOOM_IN_ACTION.setEnabled((! isometric) || (zoom < MAX_ZOOM));
         ZOOM_OUT_ACTION.setEnabled((! isometric) || (zoom > MIN_ZOOM));
@@ -354,7 +434,14 @@ public class ThreeDeeFrame extends JFrame implements WindowListener {
     }
 
     private void updateHelp() {
-        helpLabel.setText(isometric ? "Drag - Move   |   Wheel - Zoom" : ((Configuration.getInstance().isThreeDeeOrbiting() ? "LMB - Orbit" : "LMB - Look") + "   |   RMB - Move   |   Wheel - Zoom   |   WASD - Fly   |   Q/E - Down/Up   |   Shift - Faster"));
+        if ((! isometric) && toolsButton.isSelected()) {
+            helpLabel.setText("LMB - Use tool   |   RMB - Opposite   |   MMB - Look   |   T - Tools off   |   Ctrl+Wheel - Brush size   |   Wheel - Zoom   |   WASD - Fly   |   Q/E - Down/Up   |   Shift - Faster");
+            helpLabel.setToolTipText(helpLabel.getText());
+            return;
+        }
+        helpLabel.setText(isometric ? "Drag - Move   |   Wheel - Zoom" : ((Configuration.getInstance().isThreeDeeOrbiting() ? "LMB - Orbit" : "LMB - Look") + "   |   RMB - Move   |   Wheel - Zoom   |   WASD - Fly   |   Q/E - Down/Up   |   Shift - Faster   |   T - Use tools"));
+        // It may not fit
+        helpLabel.setToolTipText(helpLabel.getText());
     }
 
     private void setIsometric(boolean isometric) {
@@ -761,6 +848,7 @@ public class ThreeDeeFrame extends JFrame implements WindowListener {
     final JToggleButton alwaysOnTopButton = new JToggleButton(ICON_ALWAYS_ON_TOP);
     private Dimension dimension;
     private final JToggleButton isometricButton = new JToggleButton("Isometric");
+    private final JToggleButton toolsButton = new JToggleButton("Use tools");
     private final JButton optionsButton = new JButton("Options");
     private final JPanel viewContainer = new JPanel(new BorderLayout());
     private final JLabel helpLabel = new JLabel(" ");

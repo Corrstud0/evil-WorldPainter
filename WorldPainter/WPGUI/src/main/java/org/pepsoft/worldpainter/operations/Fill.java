@@ -55,17 +55,17 @@ public class Fill extends MouseOrTabletOperation implements PaintOperation {
                 final boolean fillComplete;
                 if (radioButtonRaiseTerrain.isSelected()) {
                     if (checkboxApplyTheme.isSelected()) {
-                        fillComplete = painter.fill(dimension, centreX, centreY, APPLY_THEME, SwingUtilities.getWindowAncestor(getView()));
+                        fillComplete = painter.fill(dimension, centreX, centreY, APPLY_THEME, SwingUtilities.getWindowAncestor(getSource()));
                     } else if (checkboxApplyPaint.isSelected()) {
-                        fillComplete = painter.fill(dimension, centreX, centreY, APPLY_PAINT, SwingUtilities.getWindowAncestor(getView()));
+                        fillComplete = painter.fill(dimension, centreX, centreY, APPLY_PAINT, SwingUtilities.getWindowAncestor(getSource()));
                     } else {
-                        fillComplete = painter.fill(dimension, centreX, centreY, null, SwingUtilities.getWindowAncestor(getView()));
+                        fillComplete = painter.fill(dimension, centreX, centreY, null, SwingUtilities.getWindowAncestor(getSource()));
                     }
                 } else {
-                    fillComplete = painter.fill(dimension, centreX, centreY, SwingUtilities.getWindowAncestor(getView()));
+                    fillComplete = painter.fill(dimension, centreX, centreY, SwingUtilities.getWindowAncestor(getSource()));
                 }
                 if (! fillComplete) {
-                    showWarning(getView(), "The area to be filled was too large and may not have been completely filled.", "Area Too Large");
+                    showWarning(getSource(), "The area to be filled was too large and may not have been completely filled.", "Area Too Large");
                 }
             } catch (IndexOutOfBoundsException e) {
                 // This most likely indicates that the area being flooded was too large
@@ -75,7 +75,7 @@ public class Fill extends MouseOrTabletOperation implements PaintOperation {
                         dimension.armSavePoint();
                     }
                 }
-                JOptionPane.showMessageDialog(getView(), "The area to be filled is too large or complex; please retry with a smaller area", "Area Too Large", JOptionPane.ERROR_MESSAGE);
+                JOptionPane.showMessageDialog(getSource(), "The area to be filled is too large or complex; please retry with a smaller area", "Area Too Large", JOptionPane.ERROR_MESSAGE);
             } finally {
                 synchronized (dimension) {
                     dimension.setEventsInhibited(false);

@@ -1,12 +1,16 @@
 package org.pepsoft.worldpainter.threedeeview;
 
+import org.pepsoft.util.DesktopUtils;
 import org.pepsoft.worldpainter.ColourScheme;
 import org.pepsoft.worldpainter.Configuration;
 import org.pepsoft.worldpainter.Dimension;
 import org.pepsoft.worldpainter.Overlay;
 import org.pepsoft.worldpainter.Tile;
 import org.pepsoft.worldpainter.biomeschemes.CustomBiomeManager;
+import org.pepsoft.worldpainter.brushes.Brush;
 import org.pepsoft.worldpainter.layers.Layer;
+import org.pepsoft.worldpainter.operations.*;
+import org.pepsoft.worldpainter.selection.CopySelectionOperation;
 import org.pepsoft.worldpainter.sync.CameraSender;
 import org.pepsoft.worldpainter.sync.ExistingMap;
 import org.pepsoft.worldpainter.threedeeview.PerspectiveRenderer.Camera;
@@ -108,6 +112,7 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
             public void focusLost(FocusEvent e) {
                 pressedKeys.clear();
                 mouseHandler.stop();
+                stopTool();
             }
         });
         addComponentListener(new ComponentAdapter() {
@@ -298,7 +303,7 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
      */
     BufferedImage renderImage(int width, int height) {
         final BufferedImage result = new BufferedImage(width, height, BufferedImage.TYPE_INT_RGB);
-        renderer.render(scene, camera, ((DataBufferInt) result.getRaster().getDataBuffer()).getData(), width, height, 3, () -> false);
+        renderer.render(scene, camera, null, ((DataBufferInt) result.getRaster().getDataBuffer()).getData(), width, height, 3, () -> false);
         if (upsideDown) {
             final BufferedImage flipped = new BufferedImage(width, height, BufferedImage.TYPE_INT_RGB);
             final Graphics2D g2 = flipped.createGraphics();
@@ -310,6 +315,159 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
             return flipped;
         }
         return result;
+    }
+
+    // Tools
+
+    /**
+     * Use the left and right mouse buttons for the tool that is selected in the main window, instead of for the camera.
+     *
+     * @param tools Provides the tool, or {@code null} to use them for the camera.
+     */
+    void setTools(Tools tools) {
+        stopTool();
+        mouseHandler.stop();
+        this.tools = tools;
+        updateTool();
+        setCursor(getNormalCursor());
+        requestRender();
+        repaint();
+    }
+
+    /**
+     * Check which tool and brush are selected. They can change at any time.
+     */
+    private void updateTool() {
+        final Operation newTool = (tools != null) ? tools.getTool() : null;
+        if (newTool != tool) {
+            final Operation previousTool = tool;
+            tool = newTool;
+            preview = null;
+            brush = null;
+            brushHighlight = null;
+            hoverLocation = null;
+            if (previousTool instanceof PreviewOperation) {
+                ((PreviewOperation) previousTool).setPreviewListener(null);
+            }
+            if (newTool instanceof PreviewOperation) {
+                ((PreviewOperation) newTool).setPreviewListener(highlight -> {
+                    preview = highlight;
+                    requestRender();
+                });
+            }
+            repaint();
+        }
+        final Brush newBrush = (newTool instanceof BrushOperation) ? ((BrushOperation) newTool).getBrush() : null;
+        if ((newBrush != brush) || ((newBrush != null) && (newBrush.getRadius() != brushRadius))) {
+            brush = newBrush;
+            brushRadius = (newBrush != null) ? newBrush.getRadius() : 0;
+            brushHighlight = (newBrush != null) ? Highlight.of(newBrush) : null;
+            requestRender();
+        }
+    }
+
+    /** Whether a tool can be used here. The others need their own preview, which only exists for the map. */
+    private static boolean isSupported(Operation tool) {
+        return (tool instanceof MouseOrTabletOperation) && (! (tool instanceof Text)) && (! (tool instanceof CopySelectionOperation));
+    }
+
+    private void startTool(MouseEvent e) {
+        if (activeTool != null) {
+            // Another button while already using it
+            return;
+        }
+        updateTool();
+        if (! isSupported(tool)) {
+            DesktopUtils.beep();
+            repaint();
+            return;
+        }
+        // While the ground is moving, keep looking at how it was. Otherwise it would be moving towards the camera
+        toolScene = scene;
+        activeTool = (MouseOrTabletOperation) tool;
+        toolButton = e.getButton();
+        boolean active = false;
+        try {
+            active = activeTool.start(this, () -> {
+                final Point mouse = this.mouse;
+                final Scene toolScene = this.toolScene;
+                return ((mouse != null) && (toolScene != null)) ? getLocation(toolScene, mouse) : null;
+            }, SwingUtilities.isRightMouseButton(e) || e.isAltDown() || e.isAltGraphDown(), e.isControlDown() || e.isMetaDown(), e.isShiftDown());
+        } finally {
+            if (! active) {
+                activeTool = null;
+                toolScene = null;
+            }
+        }
+    }
+
+    private void stopTool() {
+        if (activeTool != null) {
+            final MouseOrTabletOperation previousTool = activeTool;
+            activeTool = null;
+            toolScene = null;
+            previousTool.interrupt();
+            requestRender();
+        }
+    }
+
+    private void setMouse(Point mouse) {
+        this.mouse = mouse;
+        updateTool();
+        if ((mouse == null) && (hoverLocation != null)) {
+            hoverLocation = null;
+            if (tool instanceof PreviewOperation) {
+                ((PreviewOperation) tool).hover(null);
+            }
+        }
+        requestRender();
+    }
+
+    /**
+     * Find the column that is at a location in the view.
+     *
+     * @return Its location in world coordinates, or {@code null} if there is no ground there.
+     */
+    private Point getLocation(Scene scene, Point location) {
+        final int x = location.x, y = upsideDown ? (getHeight() - 1 - location.y) : location.y;
+        final Camera camera = this.camera;
+        final double distance = renderer.getDistance(scene, camera, x, y, Math.max(getWidth(), 1), Math.max(getHeight(), 1)) + PerspectiveRenderer.HIGHLIGHT_OFFSET;
+        if (distance == Double.POSITIVE_INFINITY) {
+            return null;
+        }
+        final double[] direction = getDirection(camera, x, y);
+        return new Point((int) Math.floor(camera.x + direction[0] * distance), (int) Math.floor(camera.y + direction[1] * distance));
+    }
+
+    /**
+     * Get what should be highlighted in the next frame. This is determined for every frame, because the camera and the
+     * ground can move while the mouse doesn't.
+     */
+    private Highlight getHighlight() {
+        final Operation tool = this.tool;
+        if ((tools == null) || (tool == null)) {
+            return null;
+        }
+        final Highlight brushHighlight = this.brushHighlight;
+        final Point mouse = mouseHandler.isLooking() ? null : this.mouse;
+        final Scene toolScene = this.toolScene;
+        final Point location = ((mouse != null) && ((brushHighlight != null) || (tool instanceof PreviewOperation))) ? getLocation((toolScene != null) ? toolScene : scene, mouse) : null;
+        if (tool instanceof PreviewOperation) {
+            if ((mouse != null) && (! Objects.equals(location, hoverLocation))) {
+                hoverLocation = location;
+                SwingUtilities.invokeLater(() -> {
+                    if ((this.tool == tool) && (this.mouse != null)) {
+                        ((PreviewOperation) tool).hover(location);
+                    }
+                });
+            }
+            return preview;
+        }
+        return ((location != null) && (brushHighlight != null)) ? brushHighlight.move(location.x, location.y) : null;
+    }
+
+    private Cursor getNormalCursor() {
+        return (tools != null) ? Cursor.getPredefinedCursor(Cursor.CROSSHAIR_CURSOR) : null;
     }
 
     // JComponent
@@ -334,7 +492,8 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
     @Override
     public void removeNotify() {
         pressedKeys.clear();
-        mouseHandler.stop();
+        setMouse(null);
+        setTools(null);
         synchronized (lock) {
             // Makes the threads exit
             currentSession++;
@@ -391,6 +550,14 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
      */
     List<String> getNotices() {
         final List<String> notices = new ArrayList<>();
+        if (tools != null) {
+            final Operation tool = tools.getTool();
+            if (tool == null) {
+                notices.add("Choose a tool in the main window to use it here");
+            } else if (! isSupported(tool)) {
+                notices.add(tool.getName() + " can only be used on the map in the main window");
+            }
+        }
         if (graphicsCard && (GpuRenderer.getProblem() != null)) {
             notices.add("The 3D view is slower, because the graphics card can't be used (see Options)");
         }
@@ -590,6 +757,10 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
     }
 
     private double[] getDirection(int x, int y) {
+        return getDirection(camera, x, y);
+    }
+
+    private double[] getDirection(Camera camera, int x, int y) {
         final double focalLength = Math.max(getHeight(), 1) / 2.0 / Math.tan(PerspectiveRenderer.FIELD_OF_VIEW / 2);
         final double sx = (x + 0.5 - getWidth() / 2.0) / focalLength, sy = (getHeight() / 2.0 - y - 0.5) / focalLength;
         final double dx = camera.forwardX + sx * camera.rightX + sy * camera.upX;
@@ -892,6 +1063,7 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
                 continue;
             }
 
+            final long start = System.nanoTime();
             TerrainTile terrainTile = null;
             if (loadTerrain) {
                 try {
@@ -955,12 +1127,38 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
                     loadedTiles.put(coords, terrainTile);
                     shownTiles.put(coords, shownTile);
                 }
+                if (loadTerrain && (terrainTile != null) && (terrainTile.lod == 0)) {
+                    tileLoadTime = tileLoadTime * 0.9 + (System.nanoTime() - start) / 1e6 * 0.1;
+                }
+                if (replaceTile(coords, shownTile)) {
+                    requestRender();
+                    lock.notifyAll();
+                    continue;
+                }
                 tilesChanged = true;
                 // This tile may have been marked again in the meantime
                 lock.notifyAll();
             }
             requestSceneUpdate();
         }
+    }
+
+    /**
+     * Show a new version of a tile right away, if that is all that has to change.
+     *
+     * @return Whether that was possible.
+     */
+    private boolean replaceTile(Point coords, TerrainTile tile) {
+        final Scene scene = this.scene;
+        if ((tile == null) || (staleTiles.size() > MAX_FAST_EDITS) || (! isInRange(coords, scene.tileX, scene.tileY, scene.size))) {
+            return false;
+        }
+        final int index = (coords.x - scene.tileX) + (coords.y - scene.tileY) * scene.size;
+        if ((scene.tiles[index] == null) || (scene.tiles[index].lod != tile.lod)) {
+            return false;
+        }
+        this.scene = scene.withTile(index, tile);
+        return true;
     }
 
     /**
@@ -1074,11 +1272,14 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
             final Point tileCoords = new Point(tile.getX(), tile.getY());
             tileEdited(tileCoords, true);
             if (shapeChanged) {
-                // The sides of blocks on the edges of adjacent tiles may have become visible
-                for (int[] offset: new int[][] {{-1, 0}, {1, 0}, {0, -1}, {0, 1}}) {
-                    final Point coords = new Point(tile.getX() + offset[0], tile.getY() + offset[1]);
-                    if (loadedTiles.containsKey(coords)) {
-                        tileEdited(coords, false);
+                // The sides of blocks on the edges of the tiles around it may have become visible, and trees on those edges
+                // may have to look different
+                for (int dy = -1; dy <= 1; dy++) {
+                    for (int dx = -1; dx <= 1; dx++) {
+                        final Point coords = new Point(tile.getX() + dx, tile.getY() + dy);
+                        if (((dx != 0) || (dy != 0)) && loadedTiles.containsKey(coords)) {
+                            tileEdited(coords, false);
+                        }
                     }
                 }
             }
@@ -1090,16 +1291,17 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
      * Schedule a tile to be updated. While the user is painting the same tiles change many times per second, so wait for
      * a pause.
      */
-    private void tileEdited(Point coords, boolean objectsChanged) {
+    private void tileEdited(Point coords, boolean itself) {
         if (! (loadedTiles.containsKey(coords) || loadingTiles.contains(coords))) {
             // Not visible yet, so show it as soon as possible
             staleTiles.add(coords);
             return;
         }
         final long now = System.nanoTime() / 1_000_000;
-        final Edit edit = editedTiles.computeIfAbsent(coords, key -> new Edit(now));
+        // Show the first change right away, unless there are so many that it is better to wait until they are finished
+        final Edit edit = editedTiles.computeIfAbsent(coords, key -> new Edit((itself && (editedTiles.size() < MAX_FAST_EDITS)) ? (now - EDIT_UPDATE_INTERVAL) : now));
         edit.last = now;
-        edit.objectsChanged |= objectsChanged;
+        edit.itself |= itself;
     }
 
     /**
@@ -1113,16 +1315,19 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
         }
         final long now = System.nanoTime() / 1_000_000;
         long delay = Long.MAX_VALUE;
-        // What is being edited comes first
-        nextTiles.clear();
+        // As often as possible, but don't keep replacing the same tiles while others are waiting
+        final int updateInterval = (int) clamp(editedTiles.size() * tileLoadTime * 1.5 / LOADER_THREADS, MIN_EDIT_UPDATE_INTERVAL, EDIT_UPDATE_INTERVAL);
         for (Iterator<Map.Entry<Point, Edit>> i = editedTiles.entrySet().iterator(); i.hasNext(); ) {
             final Map.Entry<Point, Edit> entry = i.next();
             final Point coords = entry.getKey();
             final Edit edit = entry.getValue();
-            final long untilPause = edit.last + EDIT_PAUSE - now, untilUpdate = edit.updated + EDIT_UPDATE_INTERVAL - now;
+            // Of the tiles around it only the sides of some blocks have changed
+            final int interval = edit.itself ? updateInterval : EDIT_UPDATE_INTERVAL;
+            final long untilPause = edit.last + EDIT_PAUSE - now, untilUpdate = edit.updated + interval - now;
             if (untilPause <= 0) {
                 staleTiles.add(coords);
-                if (edit.objectsChanged && (loadedObjects.containsKey(coords) || loadingObjects.contains(coords))) {
+                nextTiles.addFirst(coords);
+                if (loadedObjects.containsKey(coords) || loadingObjects.contains(coords)) {
                     staleObjects.add(coords);
                 }
                 i.remove();
@@ -1130,9 +1335,11 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
             } else if (untilUpdate <= 0) {
                 // The user is still painting. Show the terrain, which is quick, but not yet the objects
                 staleTiles.add(coords);
+                // What is being edited comes first
+                nextTiles.addFirst(coords);
                 edit.updated = now;
             }
-            delay = Math.min(delay, Math.min(untilPause, edit.updated + EDIT_UPDATE_INTERVAL - now));
+            delay = Math.min(delay, Math.min(untilPause, edit.updated + interval - now));
         }
         return (delay != Long.MAX_VALUE) ? Math.max(delay, 1) : 0;
     }
@@ -1234,7 +1441,7 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
                     final int imageWidth = Math.max((int) (width / divisor), 1), imageHeight = Math.max((int) (height / divisor), 1);
                     final BufferedImage image = getFreeImage(imageWidth, imageHeight);
                     final long start = System.nanoTime();
-                    final boolean completed = render(gpuRenderer, ((DataBufferInt) image.getRaster().getDataBuffer()).getData(), imageWidth, imageHeight,
+                    final boolean completed = render(gpuRenderer, getHighlight(), ((DataBufferInt) image.getRaster().getDataBuffer()).getData(), imageWidth, imageHeight,
                             refine, () -> (refine && (frameVersion != version)) || (session != currentSession));
                     if (completed) {
                         synchronized (images) {
@@ -1266,11 +1473,11 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
     /**
      * Render a frame on the graphics card, or if that is not possible, on the processor.
      */
-    private boolean render(GpuRenderer gpuRenderer, int[] buffer, int width, int height, boolean refine, BooleanSupplier cancelled) {
+    private boolean render(GpuRenderer gpuRenderer, Highlight highlight, int[] buffer, int width, int height, boolean refine, BooleanSupplier cancelled) {
         final int samples = refine ? REFINE_SAMPLES[quality] : 1;
         if (graphicsCard && (GpuRenderer.getProblem() == null)) {
             try {
-                final boolean completed = gpuRenderer.render(scene, camera, buffer, width, height, samples, renderer.isTextures(), renderer.isShadows(), refine, cancelled);
+                final boolean completed = gpuRenderer.render(scene, camera, highlight, buffer, width, height, samples, renderer.isTextures(), renderer.isShadows(), refine, cancelled);
                 gpuDetailRadius = gpuRenderer.getDetailRadius();
                 gpuTilesMissing = gpuRenderer.isTilesMissing();
                 return completed;
@@ -1279,7 +1486,7 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
                 repaint();
             }
         }
-        return renderer.render(scene, camera, buffer, width, height, samples, cancelled);
+        return renderer.render(scene, camera, highlight, buffer, width, height, samples, cancelled);
     }
 
     private static void startThread(String name, Runnable task) {
@@ -1422,6 +1629,8 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
     private boolean tilesChanged;
     private long lastSceneUpdate = System.nanoTime() - SCENE_UPDATE_INTERVAL;
     private int settingsVersion;
+    /** How long it takes to load a tile with all details, in milliseconds. */
+    private double tileLoadTime = 10.0;
     private volatile int currentSession;
     private volatile long frameVersion;
 
@@ -1431,6 +1640,25 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
     private volatile Scene scene;
     private volatile BufferedImage frame;
     private volatile int quality = 1;
+
+    // The fields for the tools are only changed by the event thread, except where specified otherwise
+
+    /** {@code null} if the mouse is used for the camera only. */
+    private volatile Tools tools;
+    /** The tool that is selected in the main window, which may not be supported here. */
+    private volatile Operation tool;
+    private Brush brush;
+    private int brushRadius;
+    private volatile Highlight brushHighlight, preview;
+    /** Where the mouse is, or {@code null} if it is somewhere else. */
+    private volatile Point mouse;
+    /** The location that the tool knows about. Set by the renderer. */
+    private volatile Point hoverLocation;
+    /** The tool that is being used right now. */
+    private MouseOrTabletOperation activeTool;
+    private int toolButton;
+    /** What the ground looked like when the user pressed the button. */
+    private volatile Scene toolScene;
 
     private static final double DEFAULT_YAW = Math.toRadians(30), DEFAULT_PITCH = Math.toRadians(-35), MAX_PITCH = Math.toRadians(89);
     private static final double DEFAULT_DISTANCE = 250;
@@ -1444,11 +1672,21 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
     /** The number of milliseconds per frame to aim for while moving, and the anti-aliasing afterwards, per quality. */
     private static final int[] TARGET_FRAME_TIMES = {12, 16, 25}, REFINE_SAMPLES = {1, 2, 3};
     /** How long to wait for a pause while painting, and how often to show the terrain in the meantime, in milliseconds. */
-    private static final int EDIT_PAUSE = 250, EDIT_UPDATE_INTERVAL = 1000;
+    private static final int EDIT_PAUSE = 250, EDIT_UPDATE_INTERVAL = 1000, MIN_EDIT_UPDATE_INTERVAL = 80;
+    private static final int MAX_FAST_EDITS = 100;
     private static final int LOADER_THREADS = Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors() / 2));
     private static final List<Integer> MOVEMENT_KEYS = Arrays.asList(VK_W, VK_A, VK_S, VK_D, VK_Q, VK_E, VK_SPACE, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT);
     private static final Logger logger = LoggerFactory.getLogger(PerspectiveView.class);
     private static final long serialVersionUID = 1L;
+
+    /** The connection to the tools in the main window. */
+    interface Tools {
+        /** Get the selected tool, or {@code null} if there is none, or if it is not for this dimension. */
+        Operation getTool();
+
+        /** Make the brush smaller or larger. */
+        void changeRadius(int steps, boolean byOne);
+    }
 
     private static final class Edit {
         Edit(long now) {
@@ -1456,7 +1694,8 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
         }
 
         long last, updated;
-        boolean objectsChanged;
+        /** Whether the tile itself has been changed, as opposed to only the ones around it. */
+        boolean itself;
     }
 
     private final class MouseHandler extends MouseAdapter {
@@ -1467,25 +1706,65 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
                 // Another button while already looking around
                 return;
             }
+            if (tools != null) {
+                setMouse(e.getPoint());
+                if (! SwingUtilities.isMiddleMouseButton(e)) {
+                    startTool(e);
+                    return;
+                }
+            }
             previousX = e.getX();
             previousY = e.getY();
-            pivot = SwingUtilities.isLeftMouseButton(e) ? getPivot(getWidth() / 2, getHeight() / 2) : getPivot(e.getX(), flip(e.getY()));
+            pivot = isLookButton(e) ? getPivot(getWidth() / 2, getHeight() / 2) : getPivot(e.getX(), flip(e.getY()));
             orbit = orbiting;
         }
 
         @Override
         public void mouseReleased(MouseEvent e) {
-            if (SwingUtilities.isLeftMouseButton(e)) {
+            if ((activeTool != null) && (e.getButton() == toolButton)) {
+                stopTool();
+                if (! contains(e.getPoint())) {
+                    setMouse(null);
+                }
+            }
+            if (isLookButton(e)) {
                 stop();
             }
         }
 
         @Override
+        public void mouseMoved(MouseEvent e) {
+            if (tools != null) {
+                setMouse(e.getPoint());
+            }
+        }
+
+        @Override
+        public void mouseExited(MouseEvent e) {
+            // While using a tool this may only be temporary
+            if ((tools != null) && (activeTool == null)) {
+                setMouse(null);
+            }
+        }
+
+        /** Whether the camera is being turned by dragging the mouse. */
+        boolean isLooking() {
+            return start != null;
+        }
+
+        private boolean isLookButton(MouseEvent e) {
+            return (tools != null) ? SwingUtilities.isMiddleMouseButton(e) : SwingUtilities.isLeftMouseButton(e);
+        }
+
+        @Override
         public void mouseDragged(MouseEvent e) {
-            if (pivot == null) {
+            if ((tools != null) && (start == null)) {
+                setMouse(e.getPoint());
+            }
+            if ((pivot == null) || ((tools != null) && (! SwingUtilities.isMiddleMouseButton(e)))) {
                 return;
             }
-            final boolean rotate = SwingUtilities.isLeftMouseButton(e);
+            final boolean rotate = isLookButton(e);
             if (rotate && (start == null) && isShowing() && (getGraphicsConfiguration() != null)) {
                 start = new Point(previousX, previousY);
                 SwingUtilities.convertPointToScreen(start, PerspectiveView.this);
@@ -1521,7 +1800,8 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
                     movePointer(start);
                 }
                 start = null;
-                setCursor(null);
+                setCursor(getNormalCursor());
+                requestRender();
             }
         }
 
@@ -1548,7 +1828,7 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
                 // Not just the user moving the mouse at the same moment
                 logger.warn("The mouse pointer cannot be kept inside the 3D view; it is at {} instead of {}", result, middle);
                 canMovePointer = false;
-                setCursor(null);
+                setCursor(getNormalCursor());
             }
         }
 
@@ -1596,6 +1876,13 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
 
         @Override
         public void mouseWheelMoved(MouseWheelEvent e) {
+            if ((tools != null) && (e.isControlDown() || e.isMetaDown())) {
+                if (e.getWheelRotation() != 0) {
+                    tools.changeRadius(e.getWheelRotation(), e.isShiftDown());
+                    updateTool();
+                }
+                return;
+            }
             synchronized (cameraLock) {
                 zoom(e.getX(), flip(e.getY()), -e.getPreciseWheelRotation());
             }
@@ -1609,7 +1896,7 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
         private double[] pivot;
         private boolean orbit, canMovePointer;
         /** Where on the screen the user started looking around, if they are. */
-        private Point start;
+        private volatile Point start;
         /** Where the pointer has been put, until the event for that has arrived. */
         private Point moved;
         private Robot robot;

@@ -43,13 +43,19 @@ final class ChunkObjects {
         int[] positions = new int[256], materials = new int[256];
         byte[] kinds = new byte[256];
         int count = 0;
+        Material previous = null;
+        BlockKind previousKind = null;
         for (int y = lowest; y <= highest; y++) {
             for (int column = 0; column < 256; column++) {
                 if ((y <= ground[column]) || (y > tops[column])) {
                     continue;
                 }
                 final Material material = chunk.getMaterial(column & 0xf, y, column >> 4);
-                BlockKind kind = BlockKind.of(material);
+                if (material != previous) {
+                    previous = material;
+                    previousKind = BlockKind.of(material);
+                }
+                BlockKind kind = previousKind;
                 if ((kind == AIR) || (kind == FLUID) || (kind == ICE) || ((kind == SNOW) && (y == ground[column] + 1))) {
                     continue;
                 } else if (kind == SNOW) {
@@ -79,9 +85,14 @@ final class ChunkObjects {
         caves[column] = NONE;
         highestBuilt[column] = NONE;
         int airCount = 0;
+        Material previous = null;
+        BlockKind kind = null;
         for (int y = height; (y >= minHeight) && (allDepths || (y >= height - Math.max(CAVE_DEPTH, BUILT_DEPTH))); y--) {
             final Material material = chunk.getMaterial(column & 0xf, y, column >> 4);
-            final BlockKind kind = BlockKind.of(material);
+            if (material != previous) {
+                previous = material;
+                kind = BlockKind.of(material);
+            }
             if (caves[column] == NONE) {
                 airCount = (kind == AIR) ? (airCount + 1) : 0;
                 if ((airCount == 2) && (y + 1 >= height - CAVE_DEPTH)) {

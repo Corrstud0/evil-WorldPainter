@@ -35,6 +35,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Consumer;
 
 import static java.awt.BasicStroke.CAP_SQUARE;
 import static java.awt.BasicStroke.JOIN_MITER;
@@ -155,6 +156,18 @@ public class WorldPainter extends WorldPainterView implements MouseMotionListene
     @Override
     public BrushControl getBrushControl() {
         return App.getInstance();
+    }
+
+    /**
+     * Set something that should be painted over the map, for instance by a tool to show what it will change.
+     *
+     * @param highlight Paints it, in world coordinates, or {@code null} for nothing.
+     */
+    public void setHighlight(Consumer<Graphics2D> highlight) {
+        if (highlight != this.highlight) {
+            this.highlight = highlight;
+            repaint();
+        }
     }
 
     public boolean isDrawViewDistance() {
@@ -721,6 +734,9 @@ public class WorldPainter extends WorldPainterView implements MouseMotionListene
                 if (drawOverlays) {
                     drawOverlays(g2);
                 }
+                if (highlight != null) {
+                    highlight.accept(g2);
+                }
                 if (drawBrush || drawViewDistance || drawWalkingDistance) {
                     g2.setColor(Color.BLACK);
                     g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
@@ -1077,6 +1093,7 @@ public class WorldPainter extends WorldPainterView implements MouseMotionListene
     private OverlayType overlayType;
     private ColourRamp colourRamp;
     private Timer repaintTimer;
+    private Consumer<Graphics2D> highlight;
 
     private static final int FIVE_MINUTE_WALK_DISTANCE_RADIUS = 1280;
     private static final int DAY_WALK_DISTANCE_RADIUS = 3328;

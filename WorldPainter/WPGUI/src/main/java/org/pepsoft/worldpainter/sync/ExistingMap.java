@@ -122,8 +122,46 @@ public final class ExistingMap {
      * @param skippedColumns The columns, per chunk, to which that does not apply.
      * @param builtChunks    The chunks in which something has been built will be added to this.
      */
-    @SuppressWarnings("unchecked") // Guaranteed by the code
     ExistingMap update(World2 world, Dimension current, JavaChunkStore currentStore, Set<Point> syncedChunks, Map<Point, BitSet> skippedColumns, Set<Point> builtChunks, ProgressReceiver progressReceiver) throws OperationCancelled {
+        return update(world, current, currentStore, syncedChunks, skippedColumns, (current != null) ? current.getTileCoords() : null, builtChunks, progressReceiver);
+    }
+
+    /**
+     * Get a new version of this map, in which everything that is known about some tiles has been replaced.
+     *
+     * @param world       The world to which the new version will belong, which already contains the new tiles.
+     * @param store       The map that is on the server now. It only has to contain the tiles, and the chunks around them
+     *                    up to {@link #SCAN_MARGIN}.
+     * @param tiles       The tiles to replace. They will be forgotten if the world does not contain them.
+     * @param builtChunks The chunks on those tiles in which something has been built will be added to this.
+     */
+    @SuppressWarnings("unchecked") // Guaranteed by the code
+    ExistingMap refresh(World2 world, JavaChunkStore store, Set<Point> tiles, Set<Point> builtChunks, ProgressReceiver progressReceiver) throws OperationCancelled {
+        final HashMap<String, Object> newData = new HashMap<>(data);
+        for (String key: new String[] {"landscape", "objects", "caves"}) {
+            final Map<Point, byte[]> map = new HashMap<>((Map<Point, byte[]>) data.get(key));
+            map.keySet().removeAll(tiles);
+            newData.put(key, map);
+        }
+        for (String key: new String[] {"missingObjects", "missingCaves"}) {
+            final Set<Point> set = new HashSet<>((Set<Point>) data.getOrDefault(key, Collections.emptySet()));
+            set.removeAll(tiles);
+            newData.put(key, set);
+        }
+        final Set<Point> chunks = new HashSet<>();
+        for (Point coords: tiles) {
+            for (int i = 0; i < 64; i++) {
+                chunks.add(getChunkCoords(coords, i));
+            }
+        }
+        return new ExistingMap(newData).update(world, world.getDimension(Dimension.Anchor.NORMAL_DETAIL), store, chunks, Collections.emptyMap(), tiles, builtChunks, progressReceiver);
+    }
+
+    /**
+     * @param scanTiles The tiles on which to look for what is on and just below the ground.
+     */
+    @SuppressWarnings("unchecked") // Guaranteed by the code
+    private ExistingMap update(World2 world, Dimension current, JavaChunkStore currentStore, Set<Point> syncedChunks, Map<Point, BitSet> skippedColumns, Set<Point> scanTiles, Set<Point> builtChunks, ProgressReceiver progressReceiver) throws OperationCancelled {
         final Dimension dimension = world.getDimension(Dimension.Anchor.NORMAL_DETAIL);
         final HashMap<String, Object> newData = new HashMap<>(data);
         newData.put("palette", new ArrayList<>((List<String>) data.get("palette")));
@@ -157,7 +195,7 @@ public final class ExistingMap {
         }
 
         final Map<Point, Set<Point>> parts = new TreeMap<>(Comparator.<Point>comparingInt(coords -> coords.y).thenComparingInt(coords -> coords.x));
-        for (Point coords: current.getTileCoords()) {
+        for (Point coords: scanTiles) {
             if (dimension.isTilePresent(coords.x, coords.y)) {
                 parts.computeIfAbsent(new Point(Math.floorDiv(coords.x, SCAN_SIZE), Math.floorDiv(coords.y, SCAN_SIZE)), key -> new HashSet<>()).add(coords);
             }

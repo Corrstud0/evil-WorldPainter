@@ -9,7 +9,9 @@ Download `WorldPainter-Windows.zip` from the [latest release](https://github.com
 ## What is different
 
 * A real 3D view which you can fly through, with trees, buildings, textures and shadows, using the graphics card if possible. The caves and overhangs of a world that was pulled from a server are shown too, and can be flown into
-* Synchronising with a Minecraft server: send your world to the server, merge it with what has been built there, pull a world from the server, let WorldPainter follow what changes on the server while you work, or show the camera of your 3D view to the players on the server. This needs the `WorldPainterSync` plugin on the server (Paper 26.1 or newer); see its [README](WorldPainterSync/README.txt)
+* Synchronising with a Minecraft server: send your world to the server, merge it with what has been built there, pull a world from the server (after the first time only what has changed), let WorldPainter follow what changes on the server while you work, or show the camera of your 3D view to the players on the server. This needs the `WorldPainterSync` plugin on the server (Paper 26.1 or newer); see its [README](WorldPainterSync/README.txt)
+* The tools can be used directly in the 3D view
+* An extrude tool, which raises or lowers a connected area at the same height as a whole
 * A dark theme inspired by the Axiom mod, and a larger user interface
 * Less memory use for very tall worlds
 * Automatic updates from this repository

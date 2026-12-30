@@ -180,7 +180,7 @@ public class Flood extends MouseOrTabletOperation {
                 }
                 final GeneralQueueLinearFloodFiller flooder = new GeneralQueueLinearFloodFiller(fillMethod);
                 try {
-                    if (! flooder.floodFill(centreX, centreY, SwingUtilities.getWindowAncestor(getView()))) {
+                    if (! flooder.floodFill(centreX, centreY, SwingUtilities.getWindowAncestor(getSource()))) {
                         // Cancelled by user
                         synchronized (dimension) {
                             if (dimension.undoChanges()) {
@@ -191,7 +191,7 @@ public class Flood extends MouseOrTabletOperation {
                         return;
                     }
                     if (flooder.isBoundsHit()) {
-                        showWarning(getView(), "The area to be flooded was too large and may not have been completely flooded.", "Area Too Large");
+                        showWarning(getSource(), "The area to be flooded was too large and may not have been completely flooded.", "Area Too Large");
                     }
                 } catch (IndexOutOfBoundsException e) {
                     // This most likely indicates that the area being flooded was too large
@@ -201,7 +201,7 @@ public class Flood extends MouseOrTabletOperation {
                             dimension.armSavePoint();
                         }
                     }
-                    JOptionPane.showMessageDialog(getView(), "The area to be flooded is too large or complex; please retry with a smaller area", "Area Too Large", JOptionPane.ERROR_MESSAGE);
+                    JOptionPane.showMessageDialog(getSource(), "The area to be flooded is too large or complex; please retry with a smaller area", "Area Too Large", JOptionPane.ERROR_MESSAGE);
                 }
             } finally {
                 synchronized (dimension) {

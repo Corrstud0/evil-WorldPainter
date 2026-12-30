@@ -1,0 +1,23 @@
+package org.pepsoft.worldpainter.operations;
+
+import java.awt.*;
+import java.util.function.Consumer;
+
+/**
+ * An operation that shows what it will change before the user clicks. The methods should be invoked on the event thread.
+ */
+public interface PreviewOperation extends Operation {
+    /**
+     * Tell the operation that the mouse is over a location in another view than the one it is configured with.
+     *
+     * @param location The location in world coordinates, or {@code null} if the mouse has left the view.
+     */
+    void hover(Point location);
+
+    /**
+     * Set what should be told about the area that will be changed.
+     *
+     * @param listener Will be invoked with {@code null} if there is no such area. May itself be {@code null}.
+     */
+    void setPreviewListener(Consumer<Highlight> listener);
+}

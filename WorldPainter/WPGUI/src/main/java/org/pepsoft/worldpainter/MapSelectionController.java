@@ -114,6 +114,10 @@ class MapSelectionController {
         }
     }
 
+    Eyedropper getEyedropper() {
+        return eyedropper;
+    }
+
     void cancelPaintSelection(boolean notifyListener, boolean cancelledByUser) {
         if (paintSelectionListener != null) {
             SelectionListener paintSelectionListener = this.paintSelectionListener;

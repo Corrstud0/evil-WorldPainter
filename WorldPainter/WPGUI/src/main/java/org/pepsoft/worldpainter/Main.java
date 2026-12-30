@@ -22,6 +22,7 @@ import org.pepsoft.worldpainter.plugins.Plugin;
 import org.pepsoft.worldpainter.plugins.WPPluginManager;
 import org.pepsoft.worldpainter.update.Updater;
 import org.pepsoft.worldpainter.util.BetterAction;
+import org.pepsoft.worldpainter.util.WindowsTaskbar;
 import org.pepsoft.worldpainter.vo.EventVO;
 import org.slf4j.LoggerFactory;
 import org.slf4j.bridge.SLF4JBridgeHandler;
@@ -465,6 +466,7 @@ public class Main {
             // Don't paint values above sliders in GTK look and feel
             UIManager.put("Slider.paintValue", Boolean.FALSE);
 
+            WindowsTaskbar.install();
             final App app = App.getInstance();
             app.setVisible(true);
             // Swing quirk:
