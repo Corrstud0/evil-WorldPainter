@@ -8,6 +8,7 @@ package org.pepsoft.worldpainter.operations;
 import org.pepsoft.util.IconUtils;
 import org.pepsoft.worldpainter.Dimension;
 import org.pepsoft.worldpainter.WorldPainterView;
+import org.pepsoft.worldpainter.axiom.LineIcon;
 
 import javax.swing.*;
 import java.awt.image.BufferedImage;
@@ -32,7 +33,16 @@ public abstract class AbstractOperation implements Operation {
         }
         this.name = name;
         this.description = description;
+        // Some tools share an image, but have a drawing of their own
+        final String drawingName = name.toLowerCase().replace(' ', '_');
+        final Icon ownDrawing = LineIcon.find(drawingName), drawing = (ownDrawing != null) ? ownDrawing : LineIcon.find(iconName);
+        if (drawing != null) {
+            icon = LineIcon.toImage(drawing);
+            buttonIcon = drawing;
+            return;
+        }
         icon = IconUtils.loadScaledImage(getClass().getClassLoader(), "org/pepsoft/worldpainter/icons/" + iconName + ".png");
+        buttonIcon = new ImageIcon(icon);
     }
 
     @Override
@@ -77,6 +87,13 @@ public abstract class AbstractOperation implements Operation {
         return icon;
     }
 
+    /**
+     * Get the icon for a button, which is sharp at any size if possible.
+     */
+    public final Icon getButtonIcon() {
+        return buttonIcon;
+    }
+
     @Override
     public JPanel getOptionsPanel() {
         return null;
@@ -106,6 +123,7 @@ public abstract class AbstractOperation implements Operation {
 
     private final String name, description;
     private final BufferedImage icon;
+    private final Icon buttonIcon;
     private boolean active;
     private WorldPainterView view;
 }

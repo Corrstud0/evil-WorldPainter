@@ -39,13 +39,26 @@ final class Players {
                     // They would be in front of that camera, and in the way in the 3D view
                     continue;
                 }
-                // Set by the plugins with which moderators can hide themselves
-                if (player.getMetadata("vanished").stream().noneMatch(MetadataValue::asBoolean)) {
+                if (! isHidden(player)) {
                     newPlayers.computeIfAbsent(player.getWorld().getName(), key -> new ArrayList<>()).add(new PlayerInfo(describe(player), getScale(player)));
                 }
             }
         }
         players = newPlayers;
+    }
+
+    /**
+     * Report how many players are online, if that is allowed. Can be invoked on any thread.
+     */
+    void count(Properties response) {
+        if (plugin.getConfig().getBoolean("show-players", true)) {
+            response.setProperty("players", Long.toString(Bukkit.getOnlinePlayers().stream().filter(player -> ! isHidden(player)).count()));
+        }
+    }
+
+    /** Set by the plugins with which moderators can hide themselves. */
+    private static boolean isHidden(Player player) {
+        return player.getMetadata("vanished").stream().anyMatch(MetadataValue::asBoolean);
     }
 
     private static String describe(Player player) {

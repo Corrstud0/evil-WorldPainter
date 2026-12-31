@@ -1,6 +1,7 @@
 package org.pepsoft.worldpainter.threedeeview;
 
 import org.pepsoft.util.DesktopUtils;
+import org.pepsoft.worldpainter.Compass;
 import org.pepsoft.worldpainter.ColourScheme;
 import org.pepsoft.worldpainter.Configuration;
 import org.pepsoft.worldpainter.Dimension;
@@ -11,6 +12,7 @@ import org.pepsoft.worldpainter.biomeschemes.CustomBiomeManager;
 import org.pepsoft.worldpainter.brushes.Brush;
 import org.pepsoft.worldpainter.layers.Layer;
 import org.pepsoft.worldpainter.operations.*;
+import org.pepsoft.worldpainter.tools.Eyedropper;
 import org.pepsoft.worldpainter.selection.CopySelectionOperation;
 import org.pepsoft.worldpainter.sync.CameraSender;
 import org.pepsoft.worldpainter.sync.Builds;
@@ -28,6 +30,7 @@ import java.awt.*;
 import java.awt.event.*;
 import java.awt.geom.AffineTransform;
 import java.awt.geom.Path2D;
+import java.awt.geom.Line2D;
 import java.awt.image.BufferedImage;
 import java.awt.image.DataBufferInt;
 import java.beans.PropertyChangeListener;
@@ -52,7 +55,7 @@ import static org.pepsoft.worldpainter.threedeeview.Tile3DRenderer.LayerVisibili
 class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Listener {
     PerspectiveView(Dimension dimension, ColourScheme colourScheme, CustomBiomeManager customBiomeManager, LayerVisibilityMode layerVisibility, Set<Layer> hiddenLayers) {
         this.dimension = dimension;
-        this.colourScheme = colourScheme;
+        this.colourScheme = TextureColourScheme.create(colourScheme);
         this.customBiomeManager = customBiomeManager;
         this.layerVisibility = layerVisibility;
         this.hiddenLayers = (hiddenLayers != null) ? new HashSet<>(hiddenLayers) : new HashSet<>();
@@ -72,7 +75,7 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
                 horizonColour = 0xc0d8ff;
                 break;
         }
-        palette = new BlockPalette(colourScheme);
+        palette = new BlockPalette(this.colourScheme);
         waterColour = colourScheme.getColour(WATER);
         renderer = new PerspectiveRenderer(palette, waterColour, skyColour, horizonColour);
 
@@ -169,6 +172,8 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
             renderer.setShadows(config.isThreeDeeShadows());
             quality = config.getThreeDeeQuality();
             graphicsCard = config.isThreeDeeGraphicsCard();
+            showBlockName = config.isThreeDeeBlockName();
+            showBlockLocation = config.isThreeDeeBlockLocation();
         }
         requestRender();
     }
@@ -222,6 +227,28 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
         synchronized (cameraLock) {
             final Camera camera = view.camera;
             setCamera(camera.x, camera.y, camera.z, camera.yaw, camera.pitch);
+        }
+    }
+
+    /**
+     * Get the location (X, Y and Z) and direction (yaw and pitch in radians) of the camera.
+     */
+    double[] getCameraPosition() {
+        final Camera camera = this.camera;
+        return new double[] {camera.x, camera.y, camera.z, camera.yaw, camera.pitch};
+    }
+
+    /**
+     * Put the camera back at a position where it was before, which may have been in a cave.
+     */
+    void setCameraPosition(double[] position) {
+        synchronized (cameraLock) {
+            setCamera(position[0], position[1], position[2], position[3], position[4]);
+            if ((position[2] < camera.z) && (Math.floor(position[0]) == Math.floor(camera.x)) && (Math.floor(position[1]) == Math.floor(camera.y))) {
+                // It was below the ground, about which nothing is known yet if it is somewhere else
+                camera = new Camera(camera.x, camera.y, position[2], camera.yaw, camera.pitch);
+                requestRender();
+            }
         }
     }
 
@@ -531,9 +558,25 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
 
     // JComponent
 
+    /**
+     * Set whether everything that has been loaded should be kept while the view is moved to another window, instead of loading
+     * it again there.
+     */
+    void setMoving(boolean moving) {
+        if (moving) {
+            // It won't be told when the mouse button is released
+            stopTool();
+            mouseHandler.stop();
+        }
+        this.moving = moving;
+    }
+
     @Override
     public void addNotify() {
         super.addNotify();
+        if (moving) {
+            return;
+        }
         dimension.addDimensionListener(this);
         builds = Builds.get(dimension);
         dimension.addPropertyChangeListener(Dimension.PROPERTY_MANAGED_ATTRIBUTES, buildsListener);
@@ -558,6 +601,10 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
         }
         setMouse(null);
         setTools(null);
+        if (moving) {
+            super.removeNotify();
+            return;
+        }
         synchronized (lock) {
             // Makes the threads exit
             currentSession++;
@@ -612,6 +659,9 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
             g2.fillRect(0, 0, getWidth(), getHeight());
         }
         paintCompass(g2);
+        if (showBlockName && (scene != null) && (camera != null)) {
+            paintBlockName(g2, scene, camera);
+        }
         final List<String> notices = getNotices();
         if (! notices.isEmpty()) {
             paintNotices(g2, notices);
@@ -626,7 +676,9 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
         if (tools != null) {
             final Operation tool = tools.getTool();
             if (tool == null) {
-                notices.add("Choose a tool in the main window to use it here");
+                notices.add("Choose a tool to use it here");
+            } else if (tool instanceof Eyedropper) {
+                notices.add("Click on the ground to select what is there as the paint");
             } else if (! isSupported(tool)) {
                 notices.add(tool.getName() + " can only be used on the map in the main window");
             }
@@ -667,32 +719,47 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
         }
     }
 
-    private void paintCompass(Graphics2D g) {
+    /**
+     * Show what the block in the middle of the view is, or the one under the mouse while using tools.
+     */
+    private void paintBlockName(Graphics2D g, Scene scene, Camera camera) {
+        final Point mouse = this.mouse;
+        final boolean centre = tools == null;
+        if ((! centre) && ((mouse == null) || mouseHandler.isLooking())) {
+            return;
+        }
+        final int width = Math.max(getWidth(), 1), height = Math.max(getHeight(), 1);
+        final double x = centre ? (width / 2.0) : (mouse.x + 0.5), y = centre ? (height / 2.0) : (mouse.y + 0.5);
+        final PerspectiveRenderer.Target target = renderer.getTarget(scene, camera, x, upsideDown ? (height - y) : y, width, height);
         final Graphics2D g2 = (Graphics2D) g.create();
         try {
             g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-            final float size = 18 * getUIScale();
-            g2.translate(size * 1.6, getHeight() - size * 1.6);
-            g2.setColor(new Color(0x90000000, true));
-            g2.fillOval(Math.round(-size * 1.3f), Math.round(-size * 1.3f), Math.round(size * 2.6f), Math.round(size * 2.6f));
-            final AffineTransform transform = g2.getTransform();
-            g2.rotate(-camera.yaw);
-            final Path2D needle = new Path2D.Float();
-            needle.moveTo(0, -size * 0.7);
-            needle.lineTo(size * 0.35, size * 0.7);
-            needle.lineTo(0, size * 0.4);
-            needle.lineTo(-size * 0.35, size * 0.7);
-            needle.closePath();
-            g2.setColor(Color.WHITE);
-            g2.fill(needle);
-            g2.setTransform(transform);
-            g2.setFont(getFont().deriveFont(Font.BOLD, size * 0.55f));
-            final FontMetrics metrics = g2.getFontMetrics();
-            final double textX = Math.sin(-camera.yaw) * size, textY = -Math.cos(-camera.yaw) * size;
-            g2.drawString("N", (float) textX - metrics.stringWidth("N") / 2f, (float) textY + metrics.getAscent() / 2f - 1);
+            g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+            final float scale = getUIScale();
+            if (centre) {
+                // A small cross where it is
+                final int length = Math.round(5 * scale);
+                for (int i = 0; i < 2; i++) {
+                    g2.setColor((i == 0) ? new Color(0x80000000, true) : new Color(0xd0ffffff, true));
+                    g2.setStroke(new BasicStroke(((i == 0) ? 3 : 1) * scale));
+                    g2.draw(new Line2D.Double(x - length, y, x + length, y));
+                    g2.draw(new Line2D.Double(x, y - length, x, y + length));
+                }
+            }
+            if (target == null) {
+                return;
+            }
+            final String location = showBlockLocation ? ("x " + target.x + "  y " + target.z + "  z " + target.y) : null;
+            blockIndicator.paint(g2, target.material, location, width / 2, Math.round(6 * scale), getFont(), scale);
         } finally {
             g2.dispose();
         }
+    }
+
+    private void paintCompass(Graphics2D g) {
+        final Compass compass = new Compass(-camera.yaw);
+        final int margin = Math.round(5.4f * getUIScale());
+        compass.paintIcon(this, g, margin, getHeight() - margin - compass.getIconHeight());
     }
 
     // Camera
@@ -1892,6 +1959,9 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
     private Camera frameCamera;
     private ServerOverlay serverOverlay;
     private volatile int quality = 1;
+    private volatile boolean showBlockName = true, showBlockLocation;
+    private boolean moving;
+    private final BlockIndicator blockIndicator = new BlockIndicator(this::repaint);
 
     // The fields for the tools are only changed by the event thread, except where specified otherwise
 

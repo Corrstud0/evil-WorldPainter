@@ -6,6 +6,9 @@
 
 package org.pepsoft.worldpainter.util;
 
+import org.pepsoft.worldpainter.axiom.LineIcon;
+
+import javax.swing.*;
 import java.awt.*;
 import java.util.Collection;
 import java.util.Iterator;
@@ -34,6 +37,17 @@ public final class LayoutUtils {
             container.add(component, constraints);
         }
     }    
+
+    /**
+     * Create the title of a column of checkboxes, consisting of an icon.
+     */
+    public static JLabel createColumnTitle(String icon, String toolTipText) {
+        final JLabel label = new JLabel(LineIcon.load(icon), SwingConstants.CENTER);
+        label.setToolTipText(toolTipText);
+        label.setPreferredSize(new Dimension(Math.max(new JCheckBox().getPreferredSize().width, label.getPreferredSize().width), label.getPreferredSize().height));
+        label.setMinimumSize(label.getPreferredSize());
+        return label;
+    }
 
     public static void insertRowOfComponents(Container container, GridBagConstraints constraints, int index, Collection<? extends Component> components) {
         for (Iterator<? extends Component> i = components.iterator(); i.hasNext(); ) {

@@ -891,6 +891,36 @@ public final class Configuration implements Serializable, EventLogger, Minecraft
         this.threeDeePlayers = threeDeePlayers;
     }
 
+    /** Whether to show what the block in the middle of the 3D view is. */
+    public synchronized boolean isThreeDeeBlockName() {
+        return (threeDeeBlockName == null) || threeDeeBlockName;
+    }
+
+    public synchronized void setThreeDeeBlockName(boolean threeDeeBlockName) {
+        this.threeDeeBlockName = threeDeeBlockName;
+    }
+
+    /** Whether to show where the block in the middle of the 3D view is as well. */
+    public synchronized boolean isThreeDeeBlockLocation() {
+        return (threeDeeBlockLocation != null) && threeDeeBlockLocation;
+    }
+
+    public synchronized void setThreeDeeBlockLocation(boolean threeDeeBlockLocation) {
+        this.threeDeeBlockLocation = threeDeeBlockLocation;
+    }
+
+    /**
+     * The mods and resource packs that are used in the 3D view, with the ones that take precedence first. These can also be
+     * directories in which a copy of Minecraft keeps them.
+     */
+    public synchronized List<File> getThreeDeeResources() {
+        return (threeDeeResources != null) ? new ArrayList<>(threeDeeResources) : new ArrayList<>();
+    }
+
+    public synchronized void setThreeDeeResources(List<File> threeDeeResources) {
+        this.threeDeeResources = threeDeeResources.isEmpty() ? null : new ArrayList<>(threeDeeResources);
+    }
+
     /** Whether to show the chat of the server in the 3D view. */
     public synchronized boolean isThreeDeeChat() {
         return (threeDeeChat == null) || threeDeeChat;
@@ -1571,7 +1601,8 @@ public final class Configuration implements Serializable, EventLogger, Minecraft
     private int viewDistance = 192; // 12 chunks (default of Minecraft 1.18.2)
     // Settings of the 3D view, or null for the defaults
     private Integer threeDeeViewDistance, threeDeeQuality;
-    private Boolean threeDeeTextures, threeDeeShadows, threeDeeGraphicsCard, threeDeeExistingPlants, threeDeeExistingBuildings, threeDeeExistingCaves, threeDeeExistingCaveShapes, threeDeeCavePreview, threeDeeOrbiting, threeDeeCameraShared, threeDeePlayers, threeDeeChat, syncLive;
+    private ArrayList<File> threeDeeResources;
+    private Boolean threeDeeBlockName, threeDeeBlockLocation, threeDeeTextures, threeDeeShadows, threeDeeGraphicsCard, threeDeeExistingPlants, threeDeeExistingBuildings, threeDeeExistingCaves, threeDeeExistingCaveShapes, threeDeeCavePreview, threeDeeOrbiting, threeDeeCameraShared, threeDeePlayers, threeDeeChat, syncLive;
     private String syncServerAddress, syncServerKey, syncServerWorld, syncPulledWorld, syncPulledArea, threeDeeCameraName;
     /** Only contains standard classes, so that older versions can still read the configuration. */
     private List<Map<String, String>> syncRecentWorlds;

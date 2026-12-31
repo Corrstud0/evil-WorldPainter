@@ -19,7 +19,8 @@ max-upload-mb: 4096
 # is used automatically. A lower number makes merging slower, and leaves more room for the players.
 max-ms-per-tick: 30
 
-# Whether the 3D view of WorldPainter may show where the players are. It never shows players that are hidden by a vanish plugin.
+# Whether the 3D view of WorldPainter may show where the players are, and its main menu how many there are. Players that are
+# hidden by a vanish plugin are always left out.
 show-players: true
 # Whether the 3D view of WorldPainter may show the chat, and say something in it. That is marked with [WorldPainter]. Commands
 # can't be used.

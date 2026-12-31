@@ -4,6 +4,7 @@ import com.google.common.collect.ImmutableSet;
 import org.pepsoft.util.DesktopUtils;
 import org.pepsoft.util.IconUtils;
 import org.pepsoft.util.swing.BetterJPopupMenu;
+import org.pepsoft.worldpainter.axiom.LineIcon;
 import org.pepsoft.worldpainter.App;
 import org.pepsoft.worldpainter.ColourScheme;
 import org.pepsoft.worldpainter.Platform;
@@ -154,7 +155,7 @@ public class BiomesPanel extends JPanel implements CustomBiomeManager.CustomBiom
         label2.setAlignmentX(0.0f);
         add(label2);
 
-        JButton addCustomBiomeButton = new JButton(IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/plus.png"));
+        JButton addCustomBiomeButton = new JButton(LineIcon.load("plus"));
         addCustomBiomeButton.putClientProperty(KEY_ADD_BUTTON, TRUE);
         addCustomBiomeButton.setMargin(App.BUTTON_INSETS);
         addCustomBiomeButton.setToolTipText("Add a custom biome");

@@ -6,6 +6,7 @@ package org.pepsoft.worldpainter.panels;
 
 import org.pepsoft.util.ObservableBoolean;
 import org.pepsoft.util.swing.BetterJPopupMenu;
+import org.pepsoft.worldpainter.axiom.LineIcon;
 import org.pepsoft.worldpainter.Dimension;
 import org.pepsoft.worldpainter.*;
 import org.pepsoft.worldpainter.biomeschemes.BiomeHelper;
@@ -37,7 +38,6 @@ import static java.util.stream.Collectors.joining;
 import static java.util.stream.Collectors.toList;
 import static org.pepsoft.util.GUIUtils.getUIScale;
 import static org.pepsoft.util.IconUtils.createScaledColourIcon;
-import static org.pepsoft.util.IconUtils.loadScaledIcon;
 import static org.pepsoft.worldpainter.Platform.Capability.NAMED_BIOMES;
 import static org.pepsoft.worldpainter.Terrain.STAINED_TERRACOTTAS;
 import static org.pepsoft.worldpainter.util.BiomeUtils.getBiomeScheme;
@@ -1190,10 +1190,10 @@ public class BrushOptions extends javax.swing.JPanel implements Observer {
     public static final String MENU_ONLY_ON = "onlyOn";
     public static final String MENU_EXCEPT_ON = "exceptOn";
     
-    private static final Icon ICON_WATER = loadScaledIcon("org/pepsoft/worldpainter/icons/flood.png");
-    private static final Icon ICON_LAVA = loadScaledIcon("org/pepsoft/worldpainter/icons/flood_with_lava.png");
-    private static final Icon ICON_EYEDROPPER = loadScaledIcon("org/pepsoft/worldpainter/icons/eyedropper.png");
-    private static final Icon ICON_PLUS = loadScaledIcon("org/pepsoft/worldpainter/icons/plus.png");
+    private static final Icon ICON_WATER = LineIcon.load("flood");
+    private static final Icon ICON_LAVA = LineIcon.load("flood_with_lava");
+    private static final Icon ICON_EYEDROPPER = LineIcon.load("eyedropper");
+    private static final Icon ICON_PLUS = LineIcon.load("plus");
     private static final Logger logger = LoggerFactory.getLogger(BrushOptions.class);
     private static final long serialVersionUID = 1L;
     

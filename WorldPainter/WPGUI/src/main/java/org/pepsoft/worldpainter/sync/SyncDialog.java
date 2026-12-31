@@ -51,16 +51,7 @@ public class SyncDialog extends ServerDialog {
         note.setText(merge
                 ? "<html>Caves, buildings and trees on the server are <b>kept</b>, and players can stay.<br>Locked areas (the Read Only layer) are not changed. The areas in which<br>something was built were locked when you pulled the world.<br>The server keeps a backup of the last few merges.</html>"
                 : "<html>The world on the server is <b>replaced</b> by this one,<br>including everything that was built there.<br>The server keeps the last few versions as backups.</html>");
-        final String previousWorld = Configuration.getInstance().getSyncServerWorld();
-        List<String> worlds = merge ? Collections.singletonList(pulledFrom) : ((previousWorld != null) ? Collections.singletonList(previousWorld) : Collections.emptyList());
-        if ((! merge) && (getLastStatus() != null)) {
-            try {
-                worlds = getWorlds(getLastStatus());
-            } catch (SyncException e) {
-                // The user will be told when they press one of the buttons
-            }
-        }
-        setWorlds(worlds);
+        updateWorlds();
         pack();
     }
 
@@ -81,6 +72,11 @@ public class SyncDialog extends ServerDialog {
             throw new SyncException("No worlds may be replaced on this server.\nAdd one in plugins/WorldPainterSync/config.yml.");
         }
         return worlds;
+    }
+
+    @Override
+    String getPreferredWorld() {
+        return Configuration.getInstance().getSyncServerWorld();
     }
 
     @Override

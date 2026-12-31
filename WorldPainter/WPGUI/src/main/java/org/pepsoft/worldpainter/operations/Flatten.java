@@ -5,8 +5,8 @@
 
 package org.pepsoft.worldpainter.operations;
 
+import org.pepsoft.worldpainter.axiom.LineIcon;
 import org.pepsoft.util.DesktopUtils;
-import org.pepsoft.util.IconUtils;
 import org.pepsoft.worldpainter.Dimension;
 import org.pepsoft.worldpainter.WorldPainter;
 
@@ -144,9 +144,9 @@ public class Flatten extends AbstractBrushOperation {
     private float targetHeight = -Float.MAX_VALUE;
     private Mode mode = Mode.FLATTEN;
 
-    private static final Icon FLATTEN_ICON = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/flatten.png");
-    private static final Icon RAISE_ICON = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/raise.png");
-    private static final Icon LOWER_ICON = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/lower.png");
+    private static final Icon FLATTEN_ICON = LineIcon.load("flatten");
+    private static final Icon RAISE_ICON = LineIcon.load("raise");
+    private static final Icon LOWER_ICON = LineIcon.load("lower");
 
     enum Mode { FLATTEN, RAISE, LOWER}
 }

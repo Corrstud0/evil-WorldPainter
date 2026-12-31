@@ -5,7 +5,6 @@
  */
 package org.pepsoft.worldpainter.palettes;
 
-import com.jidesoft.swing.JideLabel;
 import org.jetbrains.annotations.NotNull;
 import org.pepsoft.util.IconUtils;
 import org.pepsoft.worldpainter.docking.DockContext;
@@ -41,17 +40,9 @@ public class Palette {
         // Row: Show/Solo labels
         GridBagConstraints constraints = new GridBagConstraints();
         constraints.insets = new Insets(1, 1, 1, 1);
-        JideLabel label = new JideLabel("Show");
-        label.setOrientation(SwingConstants.VERTICAL);
-        label.setClockwise(false);
-        label.setMinimumSize(label.getPreferredSize());
         constraints.anchor = GridBagConstraints.SOUTH;
-        panel.add(label, constraints);
-        label = new JideLabel("Solo");
-        label.setOrientation(SwingConstants.VERTICAL);
-        label.setClockwise(false);
-        label.setMinimumSize(label.getPreferredSize());
-        panel.add(label, constraints);
+        panel.add(LayoutUtils.createColumnTitle("show_layer", "Show or hide a layer"), constraints);
+        panel.add(LayoutUtils.createColumnTitle("solo_layer", "Show only this layer"), constraints);
         constraints.gridwidth = GridBagConstraints.REMAINDER;
         constraints.weightx = 1.0;
         constraints.anchor = GridBagConstraints.NORTHEAST;
@@ -64,6 +55,7 @@ public class Palette {
         // Row: palette show/solo checkboxes
         constraints.anchor = GridBagConstraints.FIRST_LINE_START;
         constraints.weightx = 0.0;
+        constraints.fill = GridBagConstraints.HORIZONTAL;
         showCheckBox = new JCheckBox();
         showCheckBox.setToolTipText("Uncheck to hide all layer on this palette from view (they will still be exported)");
         showCheckBox.setSelected(true);
@@ -76,7 +68,7 @@ public class Palette {
         // Row: components provided to constructor
         LayoutUtils.addRowOfComponents(panel, constraints, buttonComponents);
 
-        dockableFrame = new DockableFrameBuilder(panel, name, DockContext.DOCK_SIDE_WEST, 3).withIcon(ICON_LAYERS).scrollable().build();
+        dockableFrame = new DockableFrameBuilder(panel, name, DockContext.DOCK_SIDE_WEST, 2).withIcon(ICON_LAYERS).scrollable().build();
         dockableFrame.setKey("customLayerPalette." + name);
     }
 
@@ -184,6 +176,7 @@ public class Palette {
         constraints.gridwidth = GridBagConstraints.REMAINDER;
         constraints.anchor = GridBagConstraints.FIRST_LINE_START;
         constraints.weightx = 0.0;
+        constraints.fill = GridBagConstraints.HORIZONTAL;
         constraints.insets = new Insets(1, 1, 1, 1);
         return constraints;
     }

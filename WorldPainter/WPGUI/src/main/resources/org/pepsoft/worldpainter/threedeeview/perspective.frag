@@ -10,7 +10,8 @@ layout(std430, binding = 0) readonly buffer TileData { uint data[]; };
 // below level zero (16 bits; zero if it is the same)
 layout(std430, binding = 1) readonly buffer Tiles { ivec4 tiles[]; };
 // Per material: for each of the five faces the number of the texture (-1 for none), plus 0x40000000 if it is turned; then
-// whether there are any textures; the colour; and one unused
+// whether there are any textures; the colour; and the number of the first rectangle (24 bits) and the number of rectangles of
+// which it consists, if it has an exact shape
 layout(std430, binding = 2) readonly buffer Materials { int materials[]; };
 layout(std430, binding = 3) readonly buffer Textures { uint texels[]; };
 // Per shape the number of the first box and the number of boxes, followed by the boxes
@@ -18,6 +19,10 @@ layout(std430, binding = 4) readonly buffer Shapes { ivec2 shapes[256]; float bo
 
 // Which columns to highlight, row by row; one bit per column
 layout(std430, binding = 5) readonly buffer Highlight { uint highlighted[]; };
+
+// The rectangles of which blocks consist; see BlockModel.Quad. The last two are the number of the texture, and the kind of
+// side plus eight if it casts a shadow.
+layout(std430, binding = 6) readonly buffer Quads { float quads[]; };
 
 uniform ivec2 baseTile, sceneTile;
 // The location and size in blocks. The width is zero if there is nothing to highlight
@@ -33,7 +38,9 @@ uniform bool showTextures, showShadows;
 out vec4 result;
 
 const int TILE_BITS = 7, TILE_MASK = 127, CELL_BITS = 3, CELL_MASK = 7, CELL_WORDS = 128;
-const int CUBE = 1, LEAVES = 2, PLANT = 3, FLOWER = 8;
+const int CUBE = 1, LEAVES = 2, PLANT = 3, FLOWER = 8, FIRST_FLAT = 200, LAST_FLAT = 237, SLOPE = 234, MODEL = 254, PLANT_MODEL = 253;
+const int QUAD_LENGTH = 22;
+const float MARGIN = 0.0005;
 const int EAST_WEST = 0, NORTH_SOUTH = 1, TOP = 2, BOTTOM = 3, PLANT_FACE = 4;
 const float WATER_SURFACE = 0.875, OCCLUSION_DISTANCE = 200.0;
 const float SHADOW = 0.68, SHADOW_DISTANCE = 1000.0, SHADOW_LENGTH = 200.0, SHADOW_OFFSET = 0.004;
@@ -87,23 +94,15 @@ int getColumnMax(uint word) {
  *
  * @return Whether the block is opaque here.
  */
-bool applyPixels(int textures, int face, inout vec3 colour, vec2 location, float size) {
-    const int entry = materials[textures + face];
-    if (entry == -1) {
-        return true;
-    }
-    int level = clamp(int(ceil(log2(max(size * 16.0, 0.5)))), 0, 4);
-    if (level == 4) {
-        // Too small to see any details
-        if (face != PLANT_FACE) {
-            return true;
-        }
-        level = 3;
-    }
+bool applyTexels(int entry, int level, inout vec3 colour, vec2 location) {
     const int bits = 4 - level, limit = (1 << bits) - 1;
     const ivec2 texel = clamp(ivec2(location * float(limit + 1)), ivec2(0), ivec2(limit));
-    const int start = (entry & 0x3fffffff) * 340 + ((level == 0) ? 0 : ((level == 1) ? 256 : ((level == 2) ? 320 : 336)));
-    const uint pixel = texels[start + (((entry & 0x40000000) != 0) ? (texel.y | (texel.x << bits)) : (texel.x | (texel.y << bits)))];
+    // The axes may trade places, and may run in the other direction
+    ivec2 position = ((entry & 0x10000000) != 0) ? texel.yx : texel;
+    position.x = ((entry & 0x20000000) != 0) ? (limit - position.x) : position.x;
+    position.y = ((entry & 0x40000000) != 0) ? (limit - position.y) : position.y;
+    const int start = (entry & 0x0fffffff) * 340 + ((level == 0) ? 0 : ((level == 1) ? 256 : ((level == 2) ? 320 : 336)));
+    const uint pixel = texels[start + (position.x | (position.y << bits))];
     const uint kind = pixel >> 24;
     if (kind == 0u) {
         return false;
@@ -113,6 +112,26 @@ bool applyPixels(int textures, int face, inout vec3 colour, vec2 location, float
         colour = min(colour * unpackColour(pixel) * (255.0 / 128.0), vec3(1.0));
     }
     return true;
+}
+
+int getLevel(float size) {
+    return clamp(int(ceil(log2(max(size * 16.0, 0.5)))), 0, 4);
+}
+
+bool applyPixels(int textures, int face, inout vec3 colour, vec2 location, float size) {
+    const int entry = materials[textures + face];
+    if (entry == -1) {
+        return true;
+    }
+    int level = getLevel(size);
+    if (level == 4) {
+        // Too small to see any details
+        if (face != PLANT_FACE) {
+            return true;
+        }
+        level = 3;
+    }
+    return applyTexels(entry, level, colour, location);
 }
 
 bool applyTexture(int material, int face, inout vec3 colour, vec3 location, vec3 d, float t) {
@@ -177,8 +196,70 @@ bool tracePlant(uint block, int material, ivec3 position, vec3 o, vec3 d, float 
     return true;
 }
 
+/** A block which consists of rectangles in any orientation. */
+bool traceModel(uint block, int material, ivec3 position, vec3 o, vec3 d, float t1, float t2, bool shadowRay, inout ObjectHit hit) {
+    const int model = materials[material * 8 + 7], first = model >> 8, count = model & 0xff;
+    const vec3 start = o - vec3(position);
+    float nearest = FAR;
+    for (int i = first; i < first + count; i++) {
+        const int quad = i * QUAD_LENGTH;
+        const vec3 normal = vec3(quads[quad], quads[quad + 1], quads[quad + 2]);
+        const float angle = dot(normal, d);
+        const int kind = floatBitsToInt(quads[quad + 21]);
+        if ((angle >= -1e-6) || (shadowRay && ((kind & 8) == 0))) {
+            // Seen from behind
+            continue;
+        }
+        const float t = -(dot(normal, start) + quads[quad + 3]) / angle;
+        // The last one of several in the same place is on top
+        if ((t <= 0.0) || (t < t1 - MARGIN) || (t > t2 + MARGIN) || (t > nearest + 1e-4)) {
+            continue;
+        }
+        const vec3 location = start + d * t;
+        const float a = dot(vec3(quads[quad + 4], quads[quad + 5], quads[quad + 6]), location) + quads[quad + 7];
+        const float b = dot(vec3(quads[quad + 8], quads[quad + 9], quads[quad + 10]), location) + quads[quad + 11];
+        if ((a < -MARGIN) || (a > 1.0 + MARGIN) || (b < -MARGIN) || (b > 1.0 + MARGIN)) {
+            continue;
+        }
+        vec3 colour = unpackColour(block);
+        if (! shadowRay) {
+            const vec2 uv = vec2(quads[quad + 12] + a * quads[quad + 13] + b * quads[quad + 14], quads[quad + 15] + a * quads[quad + 16] + b * quads[quad + 17]);
+            vec3 pixel = colour;
+            if (! applyTexels(floatBitsToInt(quads[quad + 20]), min(getLevel(t * pixelSize * quads[quad + 19] / sqrt(max(-angle, 0.05))), 3), pixel, uv)) {
+                continue;
+            }
+            colour = showTextures ? pixel : colour;
+        }
+        nearest = t;
+        hit = ObjectHit(t, kind & 7, colour * quads[quad + 18]);
+    }
+    return nearest != FAR;
+}
+
+/** A sheet that goes up from one side of a block to the other. The direction is 0 for north, 1 for east, etc. */
+bool traceSlope(int direction, uint block, int material, ivec3 position, vec3 o, vec3 d, float t1, float t2, inout ObjectHit hit) {
+    const bool alongX = (direction & 1) != 0, increasing = (direction == 1) || (direction == 2);
+    const float start = alongX ? (o.x - float(position.x)) : (o.y - float(position.y)), speed = alongX ? d.x : d.y;
+    const float height = increasing ? start : (1.0 - start), climb = increasing ? speed : -speed;
+    if (d.z == climb) {
+        return false;
+    }
+    const float t = (height + float(position.z) - o.z) / (d.z - climb);
+    const float hitHeight = height + climb * t;
+    if ((t <= 0.0) || (t < t1) || (t > t2) || (hitHeight < 0.0) || (hitHeight > 1.0)) {
+        return false;
+    }
+    vec3 colour = unpackColour(block);
+    if (showTextures && (! applyTexture(material, TOP, colour, o + d * t - vec3(position), d, t))) {
+        return false;
+    }
+    hit = ObjectHit(t, TOP, colour * SHADES[TOP]);
+    return true;
+}
+
 bool traceBoxes(uint block, int material, ivec3 position, vec3 o, vec3 d, float t1, float t2, bool shadowRay, inout ObjectHit hit) {
     const ivec2 shape = shapes[block >> 24];
+    const bool flatShape = (int(block >> 24) >= FIRST_FLAT) && (int(block >> 24) <= LAST_FLAT);
     const vec3 inverse = 1.0 / d;
     float nearest = FAR;
     for (int i = shape.x; i < shape.x + shape.y; i++) {
@@ -191,6 +272,9 @@ bool traceBoxes(uint block, int material, ivec3 position, vec3 o, vec3 d, float 
             continue;
         }
         const int face = (tIn == tNear.x) ? EAST_WEST : ((tIn == tNear.y) ? NORTH_SOUTH : ((d.z < 0.0) ? TOP : BOTTOM));
+        if (flatShape && ((face == EAST_WEST) || (face == NORTH_SOUTH))) {
+            continue;
+        }
         vec3 colour = unpackColour(block);
         if (shadowRay || (! showTextures) || applyTexture(material, face, colour, o + d * t - vec3(position), d, t)) {
             nearest = t;
@@ -215,7 +299,8 @@ bool traceObjects(int start, ivec2 column, vec3 o, vec3 d, float t1, float t2, b
         const int shape = int(block >> 24);
         const ivec3 position = ivec3(column, z);
         int material = 0;
-        if (showTextures && (! shadowRay)) {
+        const bool exact = (shape == MODEL) || (shape == PLANT_MODEL);
+        if (exact || (showTextures && (! shadowRay))) {
             const int number = stripCount + z - lowest;
             material = int((data[blockMaterials + (number >> 1)] >> ((number & 1) << 4)) & 0xffffu);
         }
@@ -244,6 +329,16 @@ bool traceObjects(int start, ivec2 column, vec3 o, vec3 d, float t1, float t2, b
             }
             hit = ObjectHit(t, face, colour * SHADES[face]);
             return true;
+        } else if (exact) {
+            if (traceModel(block, material, position, o, d, t1, t2, shadowRay, hit)) {
+                return true;
+            }
+        } else if (shadowRay && (shape >= FIRST_FLAT) && (shape <= LAST_FLAT)) {
+            continue;
+        } else if ((shape >= SLOPE) && (shape < SLOPE + 4)) {
+            if (traceSlope(shape - SLOPE, block, material, position, o, d, t1, t2, hit)) {
+                return true;
+            }
         } else if (traceBoxes(block, material, position, o, d, t1, t2, shadowRay, hit)) {
             return true;
         }
@@ -274,18 +369,24 @@ int findCave(int start, int z) {
     return -1;
 }
 
-/** Get the level of the highest solid block, or a very low number if it is not known. */
-int getTop(ivec2 position) {
+/** Determine whether there is solid ground somewhere, and not air or a cave or space below an overhang. */
+bool isGround(ivec2 position, int z) {
     const ivec2 tile = (position >> TILE_BITS) - sceneTile;
     if (any(lessThan(tile, ivec2(0))) || any(greaterThanEqual(tile, ivec2(sceneSize)))) {
-        return -100000;
+        return false;
     }
     const ivec4 info = tiles[tile.x + tile.y * sceneSize];
     if (info.x < 0) {
-        return -100000;
+        return false;
     }
-    const int lod = (info.y >> 16) & 0xff;
-    return getSurface(data[info.x + CELL_WORDS + columnIndex((position & TILE_MASK) >> lod, lod)]);
+    const int lod = (info.y >> 16) & 0xff, index = columnIndex((position & TILE_MASK) >> lod, lod);
+    if (z > getSurface(data[info.x + CELL_WORDS + index])) {
+        return false;
+    } else if (lod != 0) {
+        return true;
+    }
+    const int start = int(data[info.x + CELL_WORDS + (2 << (2 * TILE_BITS)) + index] & 0xffffffu);
+    return findCave((start != 0) ? (info.x + start) : 0, z) < 0;
 }
 
 /** Darken the edges of a block's top which are next to a higher block. */
@@ -293,13 +394,13 @@ float getOcclusion(ivec2 position, vec2 fraction, int top) {
     float occlusion = 0.0;
     const ivec2 side = position + ivec2((fraction.x < 0.5) ? -1 : 1, (fraction.y < 0.5) ? -1 : 1);
     const vec2 edge = min(fraction, 1.0 - fraction);
-    if (getTop(ivec2(side.x, position.y)) > top) {
+    if (isGround(ivec2(side.x, position.y), top + 1)) {
         occlusion = 0.5 - edge.x;
     }
-    if (getTop(ivec2(position.x, side.y)) > top) {
+    if (isGround(ivec2(position.x, side.y), top + 1)) {
         occlusion += 0.5 - edge.y;
     }
-    if ((occlusion == 0.0) && (getTop(side) > top)) {
+    if ((occlusion == 0.0) && isGround(side, top + 1)) {
         occlusion = 0.5 - max(edge.x, edge.y);
     }
     return 1.0 - 0.6 * clamp(occlusion, 0.0, 0.7);

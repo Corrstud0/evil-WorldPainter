@@ -1131,7 +1131,7 @@ chunks:         for (int chunkX = 0; chunkX < TILE_SIZE; chunkX += 16) {
             }
         });
 
-        buttonFillTerrainSelectOnMap.setIcon(new javax.swing.ImageIcon(getClass().getResource("/org/pepsoft/worldpainter/icons/eyedropper.png"))); // NOI18N
+        buttonFillTerrainSelectOnMap.setIcon(org.pepsoft.worldpainter.axiom.LineIcon.load("eyedropper")); // NOI18N
         buttonFillTerrainSelectOnMap.setToolTipText("Select a terrain type from the map.");
         buttonFillTerrainSelectOnMap.setEnabled(false);
         buttonFillTerrainSelectOnMap.setMargin(new java.awt.Insets(2, 2, 2, 2));
@@ -1141,7 +1141,7 @@ chunks:         for (int chunkX = 0; chunkX < TILE_SIZE; chunkX += 16) {
             }
         });
 
-        buttonFillLayerSelectOnMap.setIcon(new javax.swing.ImageIcon(getClass().getResource("/org/pepsoft/worldpainter/icons/eyedropper.png"))); // NOI18N
+        buttonFillLayerSelectOnMap.setIcon(org.pepsoft.worldpainter.axiom.LineIcon.load("eyedropper")); // NOI18N
         buttonFillLayerSelectOnMap.setToolTipText("Select a layer from the map.");
         buttonFillLayerSelectOnMap.setEnabled(false);
         buttonFillLayerSelectOnMap.setMargin(new java.awt.Insets(2, 2, 2, 2));
@@ -1151,7 +1151,7 @@ chunks:         for (int chunkX = 0; chunkX < TILE_SIZE; chunkX += 16) {
             }
         });
 
-        buttonRemoveLayerSelectOnMap.setIcon(new javax.swing.ImageIcon(getClass().getResource("/org/pepsoft/worldpainter/icons/eyedropper.png"))); // NOI18N
+        buttonRemoveLayerSelectOnMap.setIcon(org.pepsoft.worldpainter.axiom.LineIcon.load("eyedropper")); // NOI18N
         buttonRemoveLayerSelectOnMap.setToolTipText("Select a layer from the map.");
         buttonRemoveLayerSelectOnMap.setEnabled(false);
         buttonRemoveLayerSelectOnMap.setMargin(new java.awt.Insets(2, 2, 2, 2));
@@ -1161,7 +1161,7 @@ chunks:         for (int chunkX = 0; chunkX < TILE_SIZE; chunkX += 16) {
             }
         });
 
-        buttonInvertLayerSelectOnMap.setIcon(new javax.swing.ImageIcon(getClass().getResource("/org/pepsoft/worldpainter/icons/eyedropper.png"))); // NOI18N
+        buttonInvertLayerSelectOnMap.setIcon(org.pepsoft.worldpainter.axiom.LineIcon.load("eyedropper")); // NOI18N
         buttonInvertLayerSelectOnMap.setToolTipText("Select a layer from the map.");
         buttonInvertLayerSelectOnMap.setEnabled(false);
         buttonInvertLayerSelectOnMap.setMargin(new java.awt.Insets(2, 2, 2, 2));
@@ -1171,7 +1171,7 @@ chunks:         for (int chunkX = 0; chunkX < TILE_SIZE; chunkX += 16) {
             }
         });
 
-        buttonFillBiomeSelectOnMap.setIcon(new javax.swing.ImageIcon(getClass().getResource("/org/pepsoft/worldpainter/icons/eyedropper.png"))); // NOI18N
+        buttonFillBiomeSelectOnMap.setIcon(org.pepsoft.worldpainter.axiom.LineIcon.load("eyedropper")); // NOI18N
         buttonFillBiomeSelectOnMap.setToolTipText("Select a biome from the map.");
         buttonFillBiomeSelectOnMap.setEnabled(false);
         buttonFillBiomeSelectOnMap.setMargin(new java.awt.Insets(2, 2, 2, 2));

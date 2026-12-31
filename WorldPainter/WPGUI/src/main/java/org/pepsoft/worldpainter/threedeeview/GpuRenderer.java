@@ -111,10 +111,10 @@ final class GpuRenderer {
         executor.execute(() -> {
             disposed = true;
             if ((tileBuffer != 0) && (generation == currentGeneration)) {
-                for (int i = 0; i < 6; i++) {
+                for (int i = 0; i < 7; i++) {
                     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, i, 0);
                 }
-                for (int name: new int[] {tileBuffer, tableBuffer, materialBuffer, textureBuffer, highlightBuffer}) {
+                for (int name: new int[] {tileBuffer, tableBuffer, materialBuffer, textureBuffer, highlightBuffer, quadBuffer}) {
                     glDeleteBuffers(name);
                 }
                 // Make sure that it happens right away
@@ -144,6 +144,7 @@ final class GpuRenderer {
         tableBuffer = glGenBuffers();
         materialBuffer = glGenBuffers();
         textureBuffer = glGenBuffers();
+        quadBuffer = glGenBuffers();
         highlightBuffer = glGenBuffers();
         capacity = Math.min(INITIAL_CAPACITY, maxCapacity);
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, tileBuffer);
@@ -479,8 +480,14 @@ final class GpuRenderer {
             return;
         }
         final int[] materials = new int[(count + 1) * 8];
+        int quadCount = 0;
         for (int i = 1; i <= count; i++) {
             materials[i * 8 + 6] = palette.getBlock(i) & 0xffffff;
+            final BlockModel model = palette.getModel(i);
+            if (model != null) {
+                materials[i * 8 + 7] = (quadCount << 8) | model.quads.length;
+                quadCount += model.quads.length;
+            }
             final BlockTextures blockTextures = palette.getTextures(i);
             if (blockTextures == null) {
                 continue;
@@ -488,11 +495,27 @@ final class GpuRenderer {
             for (int face = 0; face < 5; face++) {
                 final Object texture = blockTextures.getTexture(face);
                 materials[i * 8 + face] = (texture == null) ? -1
-                        : (textureNumbers.computeIfAbsent(texture, key -> textureNumbers.size()) | (blockTextures.isTurned(face) ? 0x40000000 : 0));
+                        : (textureNumbers.computeIfAbsent(texture, key -> textureNumbers.size()) | (blockTextures.getOrientation(face) << 28));
             }
             materials[i * 8 + 5] = 1;
         }
         setBuffer(materialBuffer, materials);
+        final int[] quads = new int[Math.max(quadCount, 1) * QUAD_LENGTH];
+        int offset = 0;
+        for (int i = 1; i <= count; i++) {
+            final BlockModel model = palette.getModel(i);
+            if (model != null) {
+                for (BlockModel.Quad quad: model.quads) {
+                    for (int j = 0; j < BlockModel.Quad.LENGTH; j++) {
+                        quads[offset + j] = Float.floatToRawIntBits(quad.data[j]);
+                    }
+                    quads[offset + BlockModel.Quad.LENGTH] = textureNumbers.computeIfAbsent(quad.texture, key -> textureNumbers.size());
+                    quads[offset + BlockModel.Quad.LENGTH + 1] = quad.face | (quad.castsShadow ? 8 : 0);
+                    offset += QUAD_LENGTH;
+                }
+            }
+        }
+        setBuffer(quadBuffer, quads);
         if ((textureCount != textureNumbers.size()) || (materialCount == -1)) {
             final int[] pixels = new int[Math.max(textureNumbers.size(), 1) * BlockTextures.TEXTURE_LENGTH];
             textureNumbers.forEach((texture, number) -> BlockTextures.getPixels(texture, pixels, number * BlockTextures.TEXTURE_LENGTH));
@@ -519,7 +542,7 @@ final class GpuRenderer {
         glViewport(0, 0, width, height);
         glUseProgram(program);
         glBindVertexArray(vertexArray);
-        final int[] buffers = {tileBuffer, tableBuffer, materialBuffer, textureBuffer, shapeBuffer, highlightBuffer};
+        final int[] buffers = {tileBuffer, tableBuffer, materialBuffer, textureBuffer, shapeBuffer, highlightBuffer, quadBuffer};
         for (int i = 0; i < buffers.length; i++) {
             glBindBufferBase(GL_SHADER_STORAGE_BUFFER, i, buffers[i]);
         }
@@ -855,7 +878,7 @@ final class GpuRenderer {
     private Deque<int[]> staleTiles = new ArrayDeque<>();
     private final Map<Object, Integer> textureNumbers = new IdentityHashMap<>();
     private Scene scene;
-    private int tileBuffer, tableBuffer, materialBuffer, textureBuffer, highlightBuffer, capacity, materialCount = -1, textureCount, detailedCount;
+    private int tileBuffer, tableBuffer, materialBuffer, textureBuffer, highlightBuffer, quadBuffer, capacity, materialCount = -1, textureCount, detailedCount;
     private long detailedLength;
     /** What is in the buffer for the highlight. */
     private int[] highlightBits;
@@ -892,6 +915,7 @@ final class GpuRenderer {
     private static IntBuffer stagingBuffer;
     private static final Map<String, Integer> uniforms = new HashMap<>();
 
+    private static final int QUAD_LENGTH = BlockModel.Quad.LENGTH + 2;
     private static final int CELL_WORDS = CELLS * CELLS / 2, MIN_DETAIL_RADIUS = 2, MIN_LEVEL = -4096, INITIAL_CAPACITY = 16 << 20;
     private static final long MAX_MEMORY = 1L << 30, MIN_MEMORY = 512L << 20;
     /** In nanoseconds. */

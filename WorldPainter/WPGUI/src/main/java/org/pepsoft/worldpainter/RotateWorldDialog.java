@@ -82,6 +82,7 @@ public class RotateWorldDialog extends WorldPainterDialog {
                 return null;
             }
         }, NOT_CANCELABLE);
+        App.getInstance().mapTransformed(affectedDimensions, transform);
         if (affectedDimensions.stream().flatMap(dimension -> dimension.getOverlays().stream()).anyMatch(overlay -> ! overlay.getFile().canRead())) {
             beepAndShowWarning(this, "One or more overlay image files could not be read,\nand have therefore not been adjusted.\nYou will need to adjust these manually.", "Not All Overlays Adjusted");
         } else if (affectedDimensions.stream().anyMatch(dimension -> ! dimension.getOverlays().isEmpty())) {

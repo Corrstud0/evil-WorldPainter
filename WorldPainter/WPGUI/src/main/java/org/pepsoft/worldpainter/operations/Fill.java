@@ -1,6 +1,6 @@
 package org.pepsoft.worldpainter.operations;
 
-import org.pepsoft.util.IconUtils;
+import org.pepsoft.worldpainter.axiom.LineIcon;
 import org.pepsoft.worldpainter.Dimension;
 import org.pepsoft.worldpainter.WorldPainterView;
 import org.pepsoft.worldpainter.painting.DimensionPainter;
@@ -173,8 +173,8 @@ public class Fill extends MouseOrTabletOperation implements PaintOperation {
         }
     };
 
-    private static final Icon ICON_RAISE = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/raise.png");
-    private static final Icon ICON_PAINTBRUSH = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/paintbrush.png");
+    private static final Icon ICON_RAISE = LineIcon.load("raise");
+    private static final Icon ICON_PAINTBRUSH = LineIcon.load("paintbrush");
 
     private static final Logger logger = LoggerFactory.getLogger(Fill.class);
 }

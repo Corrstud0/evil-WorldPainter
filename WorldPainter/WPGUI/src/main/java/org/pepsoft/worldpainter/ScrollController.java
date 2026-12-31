@@ -100,7 +100,7 @@ class ScrollController extends MouseAdapter implements KeyEventDispatcher {
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent e) {
-        if ((e.getKeyCode() == KeyEvent.VK_SPACE) && app.isFocused()) {
+        if ((e.getKeyCode() == KeyEvent.VK_SPACE) && app.isFocused() && (app.view.isShowing() || keyDragging)) {
             if (e.getID() == KeyEvent.KEY_PRESSED) {
                 if ((e.getWhen() - lastReleased) < KEY_REPEAT_GUARD_TIME) {
                     timer.stop();

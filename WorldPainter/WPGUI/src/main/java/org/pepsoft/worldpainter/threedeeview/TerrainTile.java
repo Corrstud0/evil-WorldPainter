@@ -158,7 +158,13 @@ final class TerrainTile {
             if (first == end) {
                 continue;
             }
-            final int lowest = TileObjects.getLevel(merged[first]), highest = TileObjects.getLevel(merged[end - 1]);
+            int lowest = TileObjects.getLevel(merged[first]), highest = TileObjects.getLevel(merged[end - 1]);
+            if ((palette.getOtherPart(TileObjects.getMaterialId(merged[first])) < 0) && (lowest - 1 + minHeight > surface)) {
+                lowest--;
+            }
+            if (palette.getOtherPart(TileObjects.getMaterialId(merged[end - 1])) > 0) {
+                highest++;
+            }
             final int count = highest - lowest + 1;
             if (length + count + 2 > data.length) {
                 data = Arrays.copyOf(data, Math.max(data.length * 2, length + count + 2));
@@ -174,11 +180,20 @@ final class TerrainTile {
                     // Less light reaches the lower leaves
                     block = (block & 0xff000000) | ColourUtils.multiply(block & 0xffffff, 256 - Math.min(highest - level, 6) * 10);
                 }
-                if ((shape != BlockShapes.PLANT) && (shape != BlockShapes.FLOWER) && (shape != BlockShapes.CARPET)) {
+                if ((! BlockShapes.isPlant(shape)) && (shape != BlockShapes.CARPET)) {
                     covered[index] = true;
                 }
                 data[length + level - lowest] = block;
                 materials[length + level - lowest] = (short) TileObjects.getMaterialId(merged[i]);
+            }
+            for (int i = first; i < end; i++) {
+                // Some blocks stick out above or below their own location
+                final int otherPart = palette.getOtherPart(TileObjects.getMaterialId(merged[i]));
+                final int location = length + TileObjects.getLevel(merged[i]) - lowest + Integer.signum(otherPart);
+                if ((otherPart != 0) && (location >= length) && (location < length + count) && (data[location] == 0)) {
+                    data[location] = palette.getBlock(Math.abs(otherPart));
+                    materials[location] = (short) Math.abs(otherPart);
+                }
             }
             length += count;
 
@@ -390,7 +405,7 @@ final class TerrainTile {
         private static TileRenderer createTileRenderer(Dimension dimension, ColourScheme colourScheme, CustomBiomeManager customBiomeManager, LayerVisibilityMode layerVisibility, Set<Layer> hiddenLayers, int zoom) {
             final TileRenderer tileRenderer = new TileRenderer(dimension, colourScheme, customBiomeManager, zoom, true, null);
             tileRenderer.setContourLines(false);
-            // The relief shading of the 2D view is too coarse for this; see getSunlight()
+            // The relief shading of the 2D view is too coarse for this; see updateRelief()
             tileRenderer.setLightOrigin(TileRenderer.LightOrigin.ABOVE);
             switch (layerVisibility) {
                 case NONE:
@@ -442,6 +457,8 @@ final class TerrainTile {
                 }
             }
 
+            updateRelief(tile);
+
             // Caves may be made on it, from which the blocks just below the surface can be seen
             final boolean hasCavePreview = (cavePreview != null) && cavePreview.hasCaves(tile.getX(), tile.getY());
             final ExistingMap.Landscape existingLandscape = (existingMap != null) ? existingMap.getLandscape(tile.getX(), tile.getY()) : null;
@@ -472,7 +489,7 @@ final class TerrainTile {
                         result.water[index] = (short) tile.getWaterLevel(x, y);
                     }
                     if (top == terrainHeight) {
-                        final int sunlight = getSunlight(x, y, terrainHeight);
+                        final int sunlight = relief[index];
                         result.colours[index] = ColourUtils.multiply(result.colours[index], sunlight);
                         if (result.coloursWithoutPatterns != null) {
                             result.coloursWithoutPatterns[index] = ColourUtils.multiply(result.coloursWithoutPatterns[index], sunlight);
@@ -554,9 +571,15 @@ final class TerrainTile {
             coarseTileRenderers[lod].renderTile(tile, coarseImages[lod], 0, 0);
             System.arraycopy(((DataBufferInt) coarseImages[lod].getRaster().getDataBuffer()).getData(), 0, result.colours, 0, size * size);
             // The heights in the northwest corners of the columns, because those are the colours too
-            for (int y = 0; y < size; y++) {
+            final Tile west = dimension.getTile(tile.getX() - 1, tile.getY()), east = dimension.getTile(tile.getX() + 1, tile.getY());
+            final Tile north = dimension.getTile(tile.getX(), tile.getY() - 1), south = dimension.getTile(tile.getX(), tile.getY() + 1);
+            for (int i = 0; i < size; i++) {
+                setHeights(west, TILE_SIZE - scale, i << lod, -1, i);
+                setHeights(east, 0, i << lod, size, i);
+                setHeights(north, i << lod, TILE_SIZE - scale, i, -1);
+                setHeights(south, i << lod, 0, i, size);
                 for (int x = 0; x < size; x++) {
-                    setHeights(tile, x << lod, y << lod, x, y);
+                    setHeights(tile, x << lod, i << lod, x, i);
                 }
             }
             Arrays.fill(result.columnMax, (short) minHeight);
@@ -577,17 +600,17 @@ final class TerrainTile {
                         result.water[index] = (short) tile.getWaterLevel(tileX, tileY);
                     }
                     int lowest = top;
-                    int[] slope = {0, 0};
+                    float slope = 0.0f;
                     for (int direction = 0; direction < 2; direction++) {
-                        final int position = (direction == 0) ? x : y, step = (direction == 0) ? 1 : EDGE_SIZE;
-                        final int before = (position > 0) ? tops[edgeIndex - step] : top, after = (position < size - 1) ? tops[edgeIndex + step] : top;
+                        final int step = (direction == 0) ? 1 : EDGE_SIZE;
+                        final int before = tops[edgeIndex - step], after = tops[edgeIndex + step];
                         // At the edge of the world it goes down to the bottom, but that says nothing about the slope
                         final int from = (before >= minHeight) ? before : top, to = (after >= minHeight) ? after : top;
                         lowest = Math.min(lowest, Math.min(from, to));
-                        slope[direction] = (((position > 0) && (position < size - 1)) ? 1 : 2) * (to - from);
+                        slope += getSlope(top - from, to - top, Math.max(scale / 4, 1)) / (2 * scale);
                     }
                     if (top == terrainHeight) {
-                        result.colours[index] = ColourUtils.multiply(result.colours[index], Math.round(256 * Math.max(0.75f, Math.min(1.0f + (float) (slope[0] + slope[1]) / (2 * scale) * 0.2f, 1.2f))));
+                        result.colours[index] = ColourUtils.multiply(result.colours[index], Math.round(256 * getRelief(slope)));
                     }
                     // Gentle slopes consist of small steps of which mostly the top is visible; cliffs show what is below it
                     final double steepness = (double) (top - lowest) / scale;
@@ -720,20 +743,78 @@ final class TerrainTile {
         }
 
         /**
-         * Get the amount of light on the surface, out of 256, from the direction and steepness of the slope around it,
-         * with the sun in the northwest.
+         * Determine the amount of light on the surface, from the direction and steepness of the slope around it, with the sun
+         * in the northwest.
          */
-        private int getSunlight(int x, int y, int height) {
-            final int west = Math.max(x - SLOPE_DISTANCE, -1), east = Math.min(x + SLOPE_DISTANCE, TILE_SIZE);
-            final int north = Math.max(y - SLOPE_DISTANCE, -1), south = Math.min(y + SLOPE_DISTANCE, TILE_SIZE);
-            final float slopeX = (float) (getHeight(east, y, height) - getHeight(west, y, height)) / (east - west);
-            final float slopeY = (float) (getHeight(x, south, height) - getHeight(x, north, height)) / (south - north);
-            return Math.round(256 * Math.max(0.75f, Math.min(1.0f + (slopeX + slopeY) * 0.2f, 1.2f)));
+        private void updateRelief(Tile tile) {
+            for (int dy = -1; dy <= 1; dy++) {
+                for (int dx = -1; dx <= 1; dx++) {
+                    final Tile neighbour = ((dx == 0) && (dy == 0)) ? tile : dimension.getTile(tile.getX() + dx, tile.getY() + dy);
+                    for (int y = Math.max(-RELIEF_EDGE, dy * TILE_SIZE); y < Math.min(TILE_SIZE + RELIEF_EDGE, (dy + 1) * TILE_SIZE); y++) {
+                        for (int x = Math.max(-RELIEF_EDGE, dx * TILE_SIZE); x < Math.min(TILE_SIZE + RELIEF_EDGE, (dx + 1) * TILE_SIZE); x++) {
+                            reliefHeights[(x + RELIEF_EDGE) + (y + RELIEF_EDGE) * RELIEF_SIZE] = isPresent(neighbour, x & TILE_SIZE_MASK, y & TILE_SIZE_MASK)
+                                    ? neighbour.getIntHeight(x & TILE_SIZE_MASK, y & TILE_SIZE_MASK)
+                                    : Integer.MAX_VALUE;
+                        }
+                    }
+                }
+            }
+            for (int y = SLOPE_DISTANCE; y < RELIEF_SIZE - SLOPE_DISTANCE; y++) {
+                for (int x = SLOPE_DISTANCE; x < RELIEF_SIZE - SLOPE_DISTANCE; x++) {
+                    final int index = x + y * RELIEF_SIZE, height = reliefHeights[index];
+                    // Two blocks to four blocks away, so on average three
+                    slopes[index] = (height != Integer.MAX_VALUE)
+                            ? getRelief((getSlope(getRise(index, 1), -getRise(index, -1), 1) + getSlope(getRise(index, RELIEF_SIZE), -getRise(index, -RELIEF_SIZE), 1)) / 6)
+                            : 1.0f;
+                }
+            }
+            // Make it smooth, because the steps in the terrain would otherwise give flat ground stripes
+            for (int y = SLOPE_DISTANCE; y < RELIEF_SIZE - SLOPE_DISTANCE; y++) {
+                for (int x = RELIEF_EDGE; x < RELIEF_EDGE + TILE_SIZE; x++) {
+                    final int index = x + y * RELIEF_SIZE;
+                    blurredSlopes[index] = blur(slopes, index, 1);
+                }
+            }
+            for (int y = 0; y < TILE_SIZE; y++) {
+                for (int x = 0; x < TILE_SIZE; x++) {
+                    relief[x | (y << TILE_SIZE_BITS)] = Math.round(256 * blur(blurredSlopes, (x + RELIEF_EDGE) + (y + RELIEF_EDGE) * RELIEF_SIZE, RELIEF_SIZE));
+                }
+            }
         }
 
-        private int getHeight(int x, int y, int defaultHeight) {
-            final int height = terrainHeights[edgeIndex(x, y)];
+        private static float blur(float[] values, int index, int step) {
+            return (values[index - 2 * step] + values[index + 2 * step] + 2 * (values[index - step] + values[index + step]) + 3 * values[index]) / 9;
+        }
+
+        /**
+         * Get how much higher the ground is in some direction. This is the median of a few columns, so that a single higher or
+         * lower one makes no difference.
+         */
+        private int getRise(int index, int step) {
+            final int height = reliefHeights[index];
+            final int a = getHeight(index + (SLOPE_DISTANCE - 2) * step, height), b = getHeight(index + (SLOPE_DISTANCE - 1) * step, height), c = getHeight(index + SLOPE_DISTANCE * step, height);
+            return Math.max(Math.min(a, b), Math.min(Math.max(a, b), c)) - height;
+        }
+
+        private int getHeight(int index, int defaultHeight) {
+            final int height = reliefHeights[index];
             return (height != Integer.MAX_VALUE) ? height : defaultHeight;
+        }
+
+        /**
+         * Combine how much the ground rises on both sides of a column. Something high or deep on only one side is a wall, a
+         * building or the edge of a cliff. That does not make the ground next to it a slope.
+         *
+         * @param tolerance How much more it may rise on one side than on the other.
+         */
+        private static float getSlope(int before, int after, int tolerance) {
+            final int common = ((before > 0) == (after > 0)) ? ((before > 0) ? Math.min(before, after) : Math.max(before, after)) : 0;
+            return Math.max(common - tolerance, Math.min(before, common + tolerance)) + Math.max(common - tolerance, Math.min(after, common + tolerance));
+        }
+
+        /** Get the amount of light on ground that slopes this much towards the southeast. */
+        private static float getRelief(float slope) {
+            return Math.max(0.75f, Math.min(1.0f + slope * 0.2f, 1.2f));
         }
 
         private void addSideColours(Tile tile, int x, int y, int edgeIndex, int terrainHeight, int highest, int lowest, long seed, boolean coverSteepTerrain, boolean topLayersRelativeToTerrain) {
@@ -778,10 +859,7 @@ final class TerrainTile {
 
         private void setHeights(Tile tile, int x, int y, int edgeX, int edgeY) {
             final int index = edgeIndex(edgeX, edgeY);
-            if ((tile == null)
-                    || tile.getBitLayerValue(org.pepsoft.worldpainter.layers.Void.INSTANCE, x, y)
-                    || tile.getBitLayerValue(NotPresent.INSTANCE, x, y)
-                    || tile.getBitLayerValue(NotPresentBlock.INSTANCE, x, y)) {
+            if (! isPresent(tile, x, y)) {
                 tops[index] = minHeight - 1;
                 terrainHeights[index] = Integer.MAX_VALUE;
                 return;
@@ -791,6 +869,13 @@ final class TerrainTile {
             final boolean opaqueFluid = (! hideFluids) && (fluidLevel > height)
                     && (tile.getBitLayerValue(FloodWithLava.INSTANCE, x, y) || ((! hideFrost) && tile.getBitLayerValue(Frost.INSTANCE, x, y)));
             tops[index] = opaqueFluid ? fluidLevel : height;
+        }
+
+        private static boolean isPresent(Tile tile, int x, int y) {
+            return (tile != null)
+                    && (! tile.getBitLayerValue(org.pepsoft.worldpainter.layers.Void.INSTANCE, x, y))
+                    && (! tile.getBitLayerValue(NotPresent.INSTANCE, x, y))
+                    && (! tile.getBitLayerValue(NotPresentBlock.INSTANCE, x, y));
         }
 
         private static int edgeIndex(int x, int y) {
@@ -814,6 +899,8 @@ final class TerrainTile {
         private final int minHeight, stoneColour, deepColour, waterColour, lavaColour, iceColour;
         private final BufferedImage image = new BufferedImage(TILE_SIZE, TILE_SIZE, BufferedImage.TYPE_INT_RGB);
         private final int[] tops = new int[EDGE_SIZE * EDGE_SIZE], terrainHeights = new int[EDGE_SIZE * EDGE_SIZE];
+        private final int[] reliefHeights = new int[RELIEF_SIZE * RELIEF_SIZE], relief = new int[TILE_SIZE * TILE_SIZE];
+        private final float[] slopes = new float[RELIEF_SIZE * RELIEF_SIZE], blurredSlopes = new float[RELIEF_SIZE * RELIEF_SIZE];
         private int[] strips = new int[TILE_SIZE * TILE_SIZE];
         private short[] stripMaterials = new short[TILE_SIZE * TILE_SIZE];
         private int stripsLength;
@@ -824,6 +911,6 @@ final class TerrainTile {
 
         /** The colour of the ground above caves near the surface. */
         private static final int CAVE_COLOUR = 0xff5000;
-        private static final int EDGE_SIZE = TILE_SIZE + 2, SLOPE_DISTANCE = 4, CAVE_WALL_DEPTH = 8;
+        private static final int EDGE_SIZE = TILE_SIZE + 2, SLOPE_DISTANCE = 4, RELIEF_EDGE = SLOPE_DISTANCE + 2, RELIEF_SIZE = TILE_SIZE + 2 * RELIEF_EDGE, CAVE_WALL_DEPTH = 8;
     }
 }

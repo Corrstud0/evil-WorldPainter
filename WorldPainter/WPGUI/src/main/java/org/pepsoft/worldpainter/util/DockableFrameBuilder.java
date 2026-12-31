@@ -53,6 +53,14 @@ public class DockableFrameBuilder {
         return this;
     }
 
+    /**
+     * Add something above the panel which does not scroll with it.
+     */
+    public DockableFrameBuilder withHeader(Component header) {
+        this.header = header;
+        return this;
+    }
+
     public DockableFrame build() {
         DockableFrame dockableFrame = new DockableFrame(id, title, side, index);
 
@@ -78,6 +86,9 @@ public class DockableFrameBuilder {
         final JScrollPane scrollPane = new JScrollPane(panel, VERTICAL_SCROLLBAR_AS_NEEDED, HORIZONTAL_SCROLLBAR_NEVER);
         scrollPane.setBorder(null);
         dockableFrame.add(scrollPane, BorderLayout.CENTER);
+        if (header != null) {
+            dockableFrame.add(header, BorderLayout.NORTH);
+        }
         dockableFrame.setToolTipText(title);
 
         // Try to find an icon to use for the tab
@@ -112,6 +123,8 @@ public class DockableFrameBuilder {
     private final String title;
     private final int side, index;
     private final Component component;
+
+    private Component header;
 
     private String id;
     private boolean expand;

@@ -9,13 +9,11 @@ import org.pepsoft.worldpainter.sync.SyncClient.SyncException;
 import javax.swing.*;
 import java.awt.*;
 import java.io.IOException;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
-import java.util.Set;
 
-import static org.pepsoft.util.swing.MessageUtils.beepAndShowWarning;
+import static org.pepsoft.util.swing.MessageUtils.showWarning;
 import static org.pepsoft.worldpainter.Dimension.Anchor.NORMAL_DETAIL;
 
 /**
@@ -44,6 +42,11 @@ public class PullDialog extends ServerDialog {
             throw new SyncException("There are no worlds on this server that can be pulled.");
         }
         return worlds;
+    }
+
+    @Override
+    String getPreferredWorld() {
+        return getLastPulledWorld();
     }
 
     @Override
@@ -117,20 +120,6 @@ public class PullDialog extends ServerDialog {
     }
 
     /**
-     * Get the worlds that can be pulled from a server. This can take a while, so it should not be invoked on the event thread.
-     *
-     * @return The names of the worlds, or {@code null} if the server can't be reached.
-     */
-    public static Set<String> getAvailableWorlds(String address, String key) {
-        try {
-            return new HashSet<>(SyncClient.getPullWorlds(new SyncClient(address, key, 5000).getStatus()));
-        } catch (SyncException | RuntimeException e) {
-            logger.debug("Server not available", e);
-            return null;
-        }
-    }
-
-    /**
      * Whether two worlds were pulled from the same world on the server.
      */
     public static boolean isSameWorld(World2 world, World2 otherWorld) {
@@ -146,10 +135,10 @@ public class PullDialog extends ServerDialog {
         }
         final int tileCount = result.world.getDimension(NORMAL_DETAIL).getTileCount();
         if (result.missingObjectCount > 0) {
-            beepAndShowWarning(parent, "There are too many trees and buildings on this map to fit in memory.\nThey are left out of the 3D view on " + result.missingObjectCount + " of the " + tileCount + " tiles (128 by 128 blocks).\n\nNothing is lost on the server, and they are kept when you merge.\nTo see them, close other programs, or pull a smaller area.", "Pull from Server");
+            showWarning(parent, "There are too many trees and buildings on this map to fit in memory.\nThey are left out of the 3D view on " + result.missingObjectCount + " of the " + tileCount + " tiles (128 by 128 blocks).\n\nNothing is lost on the server, and they are kept when you merge.\nTo see them, close other programs, or pull a smaller area.", "Pull from Server");
         }
         if (result.missingCaveCount > 0) {
-            beepAndShowWarning(parent, "There are too many caves on this map to fit in memory.\nThey are left out of the 3D view on " + result.missingCaveCount + " of the " + tileCount + " tiles (128 by 128 blocks).\n\nNothing is lost on the server, and they are kept when you merge.\nTo see them, pull a smaller area.", "Pull from Server");
+            showWarning(parent, "There are too many caves on this map to fit in memory.\nThey are left out of the 3D view on " + result.missingCaveCount + " of the " + tileCount + " tiles (128 by 128 blocks).\n\nNothing is lost on the server, and they are kept when you merge.\nTo see them, pull a smaller area.", "Pull from Server");
         }
     }
 

@@ -259,7 +259,7 @@ final class TileObjects {
                 parts = parts.clone();
                 parts[4] = Arrays.stream(parts[4]).filter(block -> {
                     final int shape = palette.getBlock(getMaterialId(block)) >>> 24;
-                    return ! (columns.get(getIndex(block)) && ((shape == BlockShapes.PLANT) || (shape == BlockShapes.FLOWER)));
+                    return ! (columns.get(getIndex(block)) && BlockShapes.isPlant(shape));
                 }).toArray();
             }
             return new TileObjects(parts, (length > 0) ? offsets : null, (length > 0) ? Arrays.copyOf(caves, length) : null, openings);

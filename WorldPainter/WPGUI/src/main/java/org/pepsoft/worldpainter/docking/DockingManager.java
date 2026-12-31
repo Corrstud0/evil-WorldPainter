@@ -19,16 +19,20 @@ import static org.pepsoft.worldpainter.docking.DockContext.DOCK_SIDE_WEST;
  */
 public class DockingManager {
     public DockingManager(Container container) {
-        final JTabbedPane tools = createSection(true), toolSettings = createSection(false, TOOL_SETTINGS_HEIGHT), paints = createSection();
-        final JTabbedPane brushes = createSection(), details = createSection();
-        sections = new JTabbedPane[][] {{tools, toolSettings, paints}, {brushes, details}};
-        final JSplitPane westColumn = split(tools, split(toolSettings, paints, 0.4), 0.0);
+        // What to do and with what is on the left hand side, and how to do it on the right hand side
+        final JTabbedPane tools = createSection(true, 0, Integer.MAX_VALUE), paints = createSection(false, 0, Integer.MAX_VALUE);
+        final JTabbedPane brushes = createSection(true, 0, MAX_BRUSHES_HEIGHT), toolSettings = createSection(false, TOOL_SETTINGS_HEIGHT, TOOL_SETTINGS_HEIGHT);
+        // Its contents depend on the selected tool, and that should not change the width of the map
+        toolSettings.putClientProperty(KEY_IGNORE_WIDTH, true);
+        final JTabbedPane details = createSection(false, 0, MAX_DETAILS_HEIGHT);
+        sections = new JTabbedPane[][] {{tools, paints}, {brushes, toolSettings, details}};
+        final JSplitPane westColumn = split(tools, paints, 0.0);
         if (AxiomLaf.isActive()) {
             // A hairline between the panels and the workspace, like the ones below the tabs
             westColumn.setBorder(BorderFactory.createMatteBorder(0, 0, 0, 1, UIManager.getColor("DockingManager.lineColor")));
         }
         container.add(westColumn, BorderLayout.WEST);
-        container.add(split(brushes, details, 0.5), BorderLayout.EAST);
+        container.add(split(brushes, split(toolSettings, details, 0.4), 0.0), BorderLayout.EAST);
     }
 
     public void addFrame(DockableFrame frame) {
@@ -91,20 +95,13 @@ public class DockingManager {
         }
     }
 
-    private static JTabbedPane createSection() {
-        return createSection(false, 0);
-    }
-
-    private static JTabbedPane createSection(boolean keepHeight) {
-        return createSection(keepHeight, 0);
-    }
-
     /**
      * @param keepHeight Whether to prevent the section from becoming too small to show its contents, for instance on
      *                   small screens.
-     * @param initialHeight The height that the section should initially have at least.
+     * @param minHeight The height that the section should initially have at least.
+     * @param maxHeight The height that the section should initially have at most.
      */
-    private static JTabbedPane createSection(boolean keepHeight, int initialHeight) {
+    private static JTabbedPane createSection(boolean keepHeight, int minHeight, int maxHeight) {
         final JTabbedPane section = new JTabbedPane(JTabbedPane.TOP, JTabbedPane.SCROLL_TAB_LAYOUT) {
             @Override
             public Dimension getMinimumSize() {
@@ -118,7 +115,10 @@ public class DockingManager {
             @Override
             public Dimension getPreferredSize() {
                 final Dimension preferredSize = super.getPreferredSize();
-                preferredSize.height = Math.max(preferredSize.height, Math.round(initialHeight * getUIScale()));
+                preferredSize.height = (int) Math.max(Math.min(preferredSize.height, maxHeight * getUIScale()), minHeight * getUIScale());
+                if (getClientProperty(KEY_IGNORE_WIDTH) != null) {
+                    preferredSize.width = 0;
+                }
                 return preferredSize;
             }
         };
@@ -167,7 +167,8 @@ public class DockingManager {
         return splitPane;
     }
 
-    private static final int MIN_COLUMN_WIDTH = 280, TOOL_SETTINGS_HEIGHT = 200;
+    private static final String KEY_IGNORE_WIDTH = "org.pepsoft.worldpainter.docking.ignoreWidth";
+    private static final int MIN_COLUMN_WIDTH = 288, TOOL_SETTINGS_HEIGHT = 235, MAX_BRUSHES_HEIGHT = 200, MAX_DETAILS_HEIGHT = 220;
 
     private final JTabbedPane[][] sections;
     private final List<DockableFrame> frames = new ArrayList<>();

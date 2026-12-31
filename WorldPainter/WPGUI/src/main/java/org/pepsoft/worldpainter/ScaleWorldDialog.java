@@ -83,6 +83,7 @@ public class ScaleWorldDialog extends WorldPainterDialog {
                 return null;
             }
         }, NOT_CANCELABLE);
+        App.getInstance().mapTransformed(affectedDimensions, transform);
         if (affectedDimensions.stream().flatMap(dimension -> dimension.getOverlays().stream()).anyMatch(overlay -> ! overlay.getFile().canRead())) {
             beepAndShowWarning(this, "One or more overlay image files could not be read,\nand have therefore not been scaled.\nYou will need to scale these manually.", "Not All Overlays Scaled");
         }

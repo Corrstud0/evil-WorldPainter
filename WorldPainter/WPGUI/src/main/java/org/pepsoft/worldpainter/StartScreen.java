@@ -1,7 +1,8 @@
 package org.pepsoft.worldpainter;
 
 import org.pepsoft.util.IconUtils;
-import org.pepsoft.worldpainter.sync.PullDialog;
+import org.pepsoft.worldpainter.sync.ServerStatus;
+import org.pepsoft.worldpainter.sync.StatusDot;
 
 import javax.swing.*;
 import javax.swing.border.EmptyBorder;
@@ -17,6 +18,7 @@ import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.time.format.FormatStyle;
 import java.util.List;
+import javax.swing.Timer;
 import java.util.*;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -89,19 +91,26 @@ final class StartScreen extends JPanel {
         buttonBack.setEnabled(canClose);
         checkBoxShow.setSelected(showAtStart);
         content.removeAll();
-        final Map<List<String>, List<Card>> cardsPerServer = new LinkedHashMap<>();
-        final JPanel serverCards = new CardPanel();
+        addTitle("Server worlds");
+        final Map<List<String>, ServerPanel> previousServers = new HashMap<>(servers);
+        servers.values().forEach(ServerPanel::stop);
+        servers.clear();
         for (Map<String, String> serverWorld: serverWorlds) {
             final String area = serverWorld.get("area");
-            final Card card = new Card(serverWorld.get("world"), serverWorld.get("address"), ((area != null) ? "Part of the map, pulled " : "Pulled ") + getTime(Long.parseLong(serverWorld.get("time"))), WorldPreview.load(getKey(serverWorld)));
-            card.setToolTipText("Pull this world and open it, as it is on the server now");
+            final Card card = new Card(serverWorld.get("world"), null, ((area != null) ? "Part of the map, pulled " : "Pulled ") + getTime(Long.parseLong(serverWorld.get("time"))), WorldPreview.load(getKey(serverWorld)));
+            card.world = serverWorld.get("world");
             card.addActionListener(e -> listener.pull(serverWorld));
             card.setComponentPopupMenu(createMenu(() -> listener.remove(serverWorld)));
-            serverCards.add(card);
-            cardsPerServer.computeIfAbsent(Arrays.asList(serverWorld.get("address"), serverWorld.get("key")), key -> new ArrayList<>()).add(card);
-            card.world = serverWorld.get("world");
+            servers.computeIfAbsent(Arrays.asList(serverWorld.get("address"), serverWorld.get("key")), ServerPanel::new).cards.add(card);
         }
-        addSection("Server worlds", serverCards, "Worlds that you pull from a server appear here. Use \"Pull from server\" to get one.");
+        if (servers.isEmpty()) {
+            addEmptyText("Worlds that you pull from a server appear here. Use \"Pull from server\" to get one.");
+        }
+        servers.forEach((server, panel) -> {
+            addTo(content, panel, 24);
+            panel.start(previousServers.get(server));
+        });
+        addTitle("Recent worlds");
         final JPanel fileCards = new CardPanel();
         for (File file: files) {
             if (! file.isFile()) {
@@ -114,10 +123,13 @@ final class StartScreen extends JPanel {
             card.setComponentPopupMenu(createMenu(() -> listener.remove(file)));
             fileCards.add(card);
         }
-        addSection("Recent worlds", fileCards, "Worlds that you save or open on this computer appear here.");
+        if (fileCards.getComponentCount() > 0) {
+            addTo(content, fileCards, 24);
+        } else {
+            addEmptyText("Worlds that you save or open on this computer appear here.");
+        }
         revalidate();
         repaint();
-        checkServers(cardsPerServer);
     }
 
     static String getKey(File file) {
@@ -128,41 +140,16 @@ final class StartScreen extends JPanel {
         return "server|" + serverWorld.get("address") + "|" + serverWorld.get("world") + "|" + serverWorld.get("area");
     }
 
-    /**
-     * Find out in the background which servers can be reached.
-     */
-    private void checkServers(Map<List<String>, List<Card>> cardsPerServer) {
-        final ExecutorService executor = Executors.newCachedThreadPool(runnable -> {
-            final Thread thread = new Thread(runnable, "Server Status Checker");
-            thread.setDaemon(true);
-            return thread;
-        });
-        cardsPerServer.forEach((server, cards) -> executor.execute(() -> {
-            final Set<String> worlds = PullDialog.getAvailableWorlds(server.get(0), server.get(1));
-            SwingUtilities.invokeLater(() -> cards.forEach(card -> {
-                if (worlds == null) {
-                    card.setStatus("Offline", OFFLINE);
-                } else if (worlds.contains(card.world)) {
-                    card.setStatus("Online", ONLINE);
-                } else {
-                    card.setStatus("World not there", OFFLINE);
-                }
-            }));
-        }));
-        executor.shutdown();
-    }
-
-    private void addSection(String title, JPanel cards, String emptyText) {
+    private void addTitle(String title) {
         final JLabel label = new JLabel(title);
         label.setFont(label.getFont().deriveFont(Font.BOLD, label.getFont().getSize2D() * 1.25f));
         addTo(content, label, 10);
-        if (cards.getComponentCount() > 0) {
-            addTo(content, cards, 24);
-        } else {
-            final JLabel emptyLabel = new JLabel(emptyText);
-            emptyLabel.setForeground(SECONDARY_TEXT);
-            addTo(content, emptyLabel, 28);
-        }
+    }
+
+    private void addEmptyText(String text) {
+        final JLabel label = new JLabel(text);
+        label.setForeground(SECONDARY_TEXT);
+        addTo(content, label, 28);
     }
 
     private static void addTo(JPanel panel, JComponent component, int gap) {
@@ -205,11 +192,13 @@ final class StartScreen extends JPanel {
 
     private final Listener listener;
     private final JPanel content = new JPanel();
+    /** The servers that are shown, by address and key. */
+    private final Map<List<String>, ServerPanel> servers = new LinkedHashMap<>();
     private final JButton buttonBack = createMenuButton("Back to the map", "Continue with the world that is open", null);
     private final JCheckBox checkBoxShow = new JCheckBox("Show this at startup");
 
     private static final Color BACKGROUND = new Color(0x141414), MENU_BACKGROUND = new Color(0x1c1c1c), CARD = new Color(0x222a35), CARD_ACTIVE = new Color(0x24466f), ACCENT = new Color(0x4296fa),
-            SECONDARY_TEXT = new Color(0xa0a6ae), ONLINE = new Color(0x5fd068), OFFLINE = new Color(0xe0705a);
+            SECONDARY_TEXT = new Color(0xa0a6ae);
 
     interface Listener {
         void newWorld();
@@ -270,6 +259,117 @@ final class StartScreen extends JPanel {
         private static final String VERSION = "evil WorldPainter " + Version.RELEASE;
     }
 
+    /** A server and the worlds that were pulled from it. Keeps checking whether the server can be reached while it is visible. */
+    private static final class ServerPanel extends JPanel {
+        ServerPanel(List<String> server) {
+            super(new BorderLayout(0, scale(8)));
+            this.server = server;
+            setOpaque(false);
+            final JPanel header = new JPanel();
+            header.setLayout(new BoxLayout(header, BoxLayout.LINE_AXIS));
+            header.setOpaque(false);
+            header.add(new JLabel(server.get(0)));
+            header.add(Box.createHorizontalStrut(scale(12)));
+            statusLabel.setIconTextGap(scale(6));
+            header.add(statusLabel);
+            add(header, BorderLayout.NORTH);
+            add(cards, BorderLayout.CENTER);
+            timer.setRepeats(false);
+        }
+
+        /**
+         * @param previous The panel that this one replaces, if any.
+         */
+        void start(ServerPanel previous) {
+            if ((previous != null) && (previous.status != null) && (System.nanoTime() - previous.checked < MAX_AGE)) {
+                setStatus(previous.status);
+                checked = previous.checked;
+            } else {
+                statusLabel.setText("Checking...");
+                statusLabel.setIcon(new StatusDot(null));
+            }
+            check();
+        }
+
+        void stop() {
+            stopped = true;
+            timer.stop();
+        }
+
+        private void check() {
+            if (stopped) {
+                return;
+            }
+            if (! isWorthChecking()) {
+                // Look again soon, so that it is up to date quickly when the user returns
+                again(RETRY_INTERVAL);
+                return;
+            }
+            executor.execute(() -> {
+                final ServerStatus newStatus = ServerStatus.check(server.get(0), server.get(1));
+                SwingUtilities.invokeLater(() -> {
+                    if (stopped) {
+                        return;
+                    }
+                    if ((status != null) && status.isOnline() && newStatus.isTemporaryProblem() && (! doubtful)) {
+                        // It may just be busy, so make sure before saying that it is gone
+                        doubtful = true;
+                        again(RETRY_INTERVAL);
+                        return;
+                    }
+                    doubtful = false;
+                    checked = System.nanoTime();
+                    setStatus(newStatus);
+                    again(INTERVAL);
+                });
+            });
+        }
+
+        private void again(int delay) {
+            timer.setInitialDelay(delay);
+            timer.restart();
+        }
+
+        /** Not if nobody can see it. */
+        private boolean isWorthChecking() {
+            final Window window = SwingUtilities.getWindowAncestor(this);
+            return (status == null) || (isShowing() && ((! (window instanceof Frame)) || ((((Frame) window).getExtendedState() & Frame.ICONIFIED) == 0)));
+        }
+
+        private void setStatus(ServerStatus status) {
+            this.status = status;
+            statusLabel.setText(status.getText());
+            statusLabel.setIcon(new StatusDot(status));
+            statusLabel.setToolTipText(toHtml(status.getDescription()));
+            for (Component component: cards.getComponents()) {
+                final Card card = (Card) component;
+                card.setProblem((status.isOnline() && (! status.hasWorld(card.world))) ? "World not there" : null);
+            }
+        }
+
+        private static String toHtml(String text) {
+            return "<html>" + text.replace("&", "&amp;").replace("<", "&lt;").replace("\n", "<br>") + "</html>";
+        }
+
+        private final List<String> server;
+        private final JLabel statusLabel = new JLabel();
+        final CardPanel cards = new CardPanel();
+        private final Timer timer = new Timer(0, e -> check());
+        private ServerStatus status;
+        private long checked;
+        private boolean stopped, doubtful;
+
+        /** In milliseconds. */
+        private static final int INTERVAL = 15000, RETRY_INTERVAL = 2000;
+        /** How long a result can still be shown when the menu is opened again, in nanoseconds. */
+        private static final long MAX_AGE = 60_000_000_000L;
+        private static final ExecutorService executor = Executors.newCachedThreadPool(runnable -> {
+            final Thread thread = new Thread(runnable, "Server Status Checker");
+            thread.setDaemon(true);
+            return thread;
+        });
+    }
+
     /** Puts as many cards next to each other as there is room for. */
     private static final class CardPanel extends JPanel {
         CardPanel() {
@@ -323,9 +423,12 @@ final class StartScreen extends JPanel {
             setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
         }
 
-        void setStatus(String status, Color colour) {
-            this.status = status;
-            statusColour = colour;
+        /**
+         * @param problem What is wrong with the world on the server, or {@code null} if nothing is.
+         */
+        void setProblem(String problem) {
+            this.problem = problem;
+            setToolTipText((problem != null) ? "The server has no world with this name any more, or it is not loaded" : "Pull this world and open it, as it is on the server now");
             repaint();
         }
 
@@ -356,21 +459,15 @@ final class StartScreen extends JPanel {
                     g2.draw(outline);
                 }
                 final Font small = getFont().deriveFont(getFont().getSize2D() * 0.88f);
-                if (status != null) {
-                    g2.setFont(small);
-                    final FontMetrics metrics = g2.getFontMetrics();
-                    final int statusWidth = metrics.stringWidth(status) + scale(22), statusHeight = metrics.getHeight() + scale(4), left = width - statusWidth - scale(6), top = scale(6), dot = scale(7);
-                    g2.setColor(new Color(0xd0101010, true));
-                    g2.fillRoundRect(left, top, statusWidth, statusHeight, scale(8), scale(8));
-                    g2.setColor(statusColour);
-                    g2.fillOval(left + scale(6), top + (statusHeight - dot) / 2, dot, dot);
-                    g2.setColor(Color.WHITE);
-                    g2.drawString(status, left + scale(17), top + scale(2) + metrics.getAscent());
-                }
                 int y = imageHeight + scale(6);
                 y = drawLine(g2, getText(), getFont().deriveFont(Font.BOLD), Color.WHITE, margin, y, width - margin * 2);
-                y = drawLine(g2, place, small, SECONDARY_TEXT, margin, y, width - margin * 2);
-                drawLine(g2, time, small, SECONDARY_TEXT, margin, y, width - margin * 2);
+                if (place != null) {
+                    y = drawLine(g2, place, small, SECONDARY_TEXT, margin, y, width - margin * 2);
+                }
+                y = drawLine(g2, time, small, SECONDARY_TEXT, margin, y, width - margin * 2);
+                if (problem != null) {
+                    drawLine(g2, problem, small, StatusDot.PROBLEM, margin, y, width - margin * 2);
+                }
             } finally {
                 g2.dispose();
             }
@@ -388,8 +485,7 @@ final class StartScreen extends JPanel {
 
         private final String place, time;
         private final BufferedImage image;
-        private String world, status;
-        private Color statusColour;
+        private String world, problem;
 
         private static final Icon PLACEHOLDER = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/shovel-icon_32.png");
     }

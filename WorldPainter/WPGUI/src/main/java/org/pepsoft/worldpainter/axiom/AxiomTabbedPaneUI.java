@@ -1,6 +1,7 @@
 package org.pepsoft.worldpainter.axiom;
 
 import com.formdev.flatlaf.ui.FlatTabbedPaneUI;
+import com.formdev.flatlaf.util.UIScale;
 
 import javax.swing.*;
 import javax.swing.plaf.ComponentUI;
@@ -8,7 +9,7 @@ import java.awt.*;
 import java.awt.geom.Path2D;
 
 /**
- * Paints tabs with a slanted right hand edge.
+ * Paints tabs of which the top corners are rounded.
  */
 public class AxiomTabbedPaneUI extends FlatTabbedPaneUI {
     @SuppressWarnings("unused") // Invoked by Swing
@@ -30,12 +31,13 @@ public class AxiomTabbedPaneUI extends FlatTabbedPaneUI {
         try {
             g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
             g2.setColor(background);
-            final float slant = h * 0.4f;
+            final float radius = UIScale.scale(4f);
             final Path2D shape = new Path2D.Float();
             shape.moveTo(x, y + h);
-            shape.lineTo(x, y + 2);
-            shape.quadTo(x, y, x + 2, y);
-            shape.lineTo(x + w - slant, y);
+            shape.lineTo(x, y + radius);
+            shape.quadTo(x, y, x + radius, y);
+            shape.lineTo(x + w - radius, y);
+            shape.quadTo(x + w, y, x + w, y + radius);
             shape.lineTo(x + w, y + h);
             shape.closePath();
             g2.fill(shape);

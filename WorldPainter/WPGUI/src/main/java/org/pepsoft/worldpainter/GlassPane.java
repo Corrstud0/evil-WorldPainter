@@ -40,20 +40,28 @@ public class GlassPane extends javax.swing.JPanel {
             jLabel2.setIcon(IconUtils.loadScaledIcon("org/pepsoft/worldpainter/north_arrow_up.png")); // NOI18N
         }
         if (AxiomLaf.isActive()) {
-            // The north arrow is black, which would be invisible
-            jLabel2.setIcon(new ImageIcon(invert(IconUtils.loadScaledImage("org/pepsoft/worldpainter/north_arrow_up.png"))));
+            jLabel1.setIcon(new ScaleBar());
+            jLabel1.setForeground(Color.WHITE);
+            jLabel2.setIcon(new Compass(0.0));
         }
 //        jPanel2.add(miniMap, BorderLayout.CENTER);
     }
     
-    public static BufferedImage invert(BufferedImage image) {
-        final BufferedImage result = new BufferedImage(image.getWidth(), image.getHeight(), BufferedImage.TYPE_INT_ARGB);
-        for (int x = 0; x < image.getWidth(); x++) {
-            for (int y = 0; y < image.getHeight(); y++) {
-                result.setRGB(x, y, image.getRGB(x, y) ^ 0x00ffffff);
+    @Override
+    protected void paintComponent(Graphics g) {
+        super.paintComponent(g);
+        if (AxiomLaf.isActive()) {
+            // Make sure that the scale can be read on any map
+            final Graphics2D g2 = (Graphics2D) g.create();
+            try {
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                g2.setColor(Compass.BACKGROUND);
+                final int margin = Math.round(4 * getUIScale());
+                g2.fillRoundRect(jLabel1.getX() - margin, jLabel1.getY() - margin / 2, jLabel1.getWidth() + margin * 2, jLabel1.getHeight() + margin, margin * 2, margin * 2);
+            } finally {
+                g2.dispose();
             }
         }
-        return result;
     }
 
     public void setScale(float scale) {
@@ -222,4 +230,26 @@ public class GlassPane extends javax.swing.JPanel {
     private static final BufferedImage PROHIBITED_SIGN_BACKGROUND = IconUtils.loadScaledImage("org/pepsoft/worldpainter/icons/prohibited_sign_background.png");
     private static final BufferedImage PROHIBITED_SIGN_FOREGROUND = IconUtils.loadScaledImage("org/pepsoft/worldpainter/icons/prohibited_sign_foreground.png");
     private static final long serialVersionUID = 1L;
+
+    /** A line which is as long as a hundred pixels are at a UI scale of one. */
+    private static final class ScaleBar implements Icon {
+        @Override
+        public void paintIcon(Component c, Graphics g, int x, int y) {
+            final int thickness = Math.max(Math.round(1.5f * getUIScale()), 1), width = getIconWidth(), height = getIconHeight();
+            g.setColor(Color.WHITE);
+            g.fillRect(x, y, thickness, height);
+            g.fillRect(x + width - thickness, y, thickness, height);
+            g.fillRect(x, y + (height - thickness) / 2, width, thickness);
+        }
+
+        @Override
+        public int getIconWidth() {
+            return Math.round(100 * getUIScale());
+        }
+
+        @Override
+        public int getIconHeight() {
+            return Math.round(8 * getUIScale());
+        }
+    }
 }

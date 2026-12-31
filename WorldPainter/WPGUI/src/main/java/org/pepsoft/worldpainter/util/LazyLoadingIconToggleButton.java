@@ -36,6 +36,14 @@ public class LazyLoadingIconToggleButton extends JToggleButton {
 
     @Override
     public void paintComponent(Graphics g) {
+        loadIcon();
+        super.paintComponent(g);
+    }
+
+    /**
+     * Start loading the icon, if that has not been done yet.
+     */
+    public void loadIcon() {
         if (state == NOT_LOADED) {
             state = LOADING;
             iconLoader.submit(() -> {
@@ -46,7 +54,6 @@ public class LazyLoadingIconToggleButton extends JToggleButton {
                 });
             });
         }
-        super.paintComponent(g);
     }
 
     private static Icon getEmptyIcon(int size) {

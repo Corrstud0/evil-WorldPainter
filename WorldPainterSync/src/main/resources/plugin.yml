@@ -1,5 +1,5 @@
 name: WorldPainterSync
-version: 1.11.0
+version: 1.13.0
 main: org.pepsoft.worldpainter.syncplugin.SyncPlugin
 api-version: '26.1'
 description: Exchanges maps with WorldPainter without restarting the server

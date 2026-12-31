@@ -1,0 +1,91 @@
+# The icons of the Axiom look and feel, on a grid of 16 by 16. See LineIcon for the format. The names are those of the images
+# that they replace.
+
+# Files
+main_menu = M 1.5 8 L 8 2 L 14.5 8 M 3.5 6.5 V 14 H 12.5 V 6.5 M 6.5 14 V 10 H 9.5 V 14
+page_white = M 3 1.5 H 9.5 L 13 5 V 14.5 H 3 Z M 8 6.5 V 11.5 M 5.5 9 H 10.5
+folder_page_white = M 1.5 13 V 3 H 6 L 7.5 5 H 13 V 7 M 1.5 13 L 4 7 H 15 L 12.75 13 Z
+disk = M 2 2 H 11.5 L 14 4.5 V 14 H 2 Z M 5 2 V 5.5 H 10.5 V 2 M 4.75 14 V 9.5 H 11.25 V 14
+map_go = M 8.5 2.5 H 2 V 13.5 H 8.5 M 6 8 H 14.5 M 11.5 5 L 14.5 8 L 11.5 11
+arrow_up = M 8 10.5 V 2 M 4.5 5.5 L 8 2 L 11.5 5.5 M 2 11 V 14 H 14 V 11
+arrow_down = M 8 2 V 10.5 M 4.5 7 L 8 10.5 L 11.5 7 M 2 11 V 14 H 14 V 11
+arrow_down_quick = M 5.5 2 V 10.5 M 2 7 L 5.5 10.5 L 9 7 M 2 14 H 14 | #ffd24a M 13 2 L 10.75 6 H 14 L 11.75 10
+door_in = M 4 14 V 2 H 12 V 14 M 2 14 H 14 | fill O 9.75 8.25 0.8
+
+# Edit and view
+arrow_undo = M 5.5 2.75 L 2 6.25 L 5.5 9.75 M 2 6.25 H 10 C 15.5 6.25 15.5 13.25 10 13.25 H 6
+arrow_redo = M 10.5 2.75 L 14 6.25 L 10.5 9.75 M 14 6.25 H 6 C 0.5 6.25 0.5 13.25 6 13.25 H 10
+magnifier = O 6.75 6.75 4.75 M 10.25 10.25 L 14.5 14.5
+magnifier_zoom_in = O 6.75 6.75 4.75 M 10.25 10.25 L 14.5 14.5 M 6.75 4.75 V 8.75 M 4.75 6.75 H 8.75
+magnifier_zoom_out = O 6.75 6.75 4.75 M 10.25 10.25 L 14.5 14.5 M 4.75 6.75 H 8.75
+grid = M 5.5 2 V 14 M 10.5 2 V 14 M 2 5.5 H 14 M 2 10.5 H 14
+contours = M 8 1.75 C 13 1.25 15.25 6 13.75 9.5 C 12 13.75 6 15.5 3.25 12.75 C 0.25 9.5 3 2.25 8 1.75 Z M 8.5 5.25 C 11 5.25 11.75 8 10.75 9.5 C 9.5 11.5 6.25 11.75 5.5 9.75 C 4.75 7.75 6.25 5.25 8.5 5.25 Z
+photo = M 1.75 3 H 14.25 V 13 H 1.75 Z M 1.75 11 L 5.5 7.5 L 8.75 10.75 L 11 8.75 L 14.25 11.5 | fill O 10.75 5.75 1
+eye = M 1.25 8 C 4 3 12 3 14.75 8 C 12 13 4 13 1.25 8 Z O 8 8 2
+user_go = O 5.75 4.5 2.5 M 1.25 14 C 1.25 9 10.25 9 10.25 14 M 10.5 7 H 14.75 M 12.75 5 L 14.75 7 L 12.75 9
+arrow_rotate_lightbulb_anticlockwise = M 2.25 2 V 5.5 H 5.75 M 2.5 5.25 A 8 8 6 152 -300 | fill O 8 8 2.25
+arrow_rotate_lightbulb_clockwise = M 13.75 2 V 5.5 H 10.25 M 13.5 5.25 A 8 8 6 28 300 | fill O 8 8 2.25
+map_display = M 1.5 4 L 5.75 2.25 L 10.25 4 L 14.5 2.25 V 12 L 10.25 13.75 L 5.75 12 L 1.5 13.75 Z M 5.75 2.25 V 12 M 10.25 4 V 13.75
+spawn_red = M 4 14.5 V 2 M 4 2.25 H 13 L 10.5 5.5 L 13 8.75 H 4
+arrow_in = O 8 8 4 M 8 1.25 V 5.5 M 8 10.5 V 14.75 M 1.25 8 H 5.5 M 10.5 8 H 14.75
+
+# The world
+application_form = M 1.75 4 H 14.25 M 1.75 8 H 14.25 M 1.75 12 H 14.25 | fill O 5 4 1.9 O 10.75 8 1.9 O 6.5 12 1.9
+arrow_up_down = M 5 13.5 V 2.5 M 2 5.5 L 5 2.5 L 8 5.5 M 11 2.5 V 13.5 M 8 10.5 L 11 13.5 L 14 10.5
+arrow_rotate_anticlockwise = M 2.25 2 V 5.5 H 5.75 M 2.5 5.25 A 8 8 6 152 -300
+arrow_rotate_clockwise = M 13.75 2 V 5.5 H 10.25 M 13.5 5.25 A 8 8 6 28 300
+arrow_cross = M 8 1.5 V 14.5 M 1.5 8 H 14.5 M 6 3.5 L 8 1.5 L 10 3.5 M 6 12.5 L 8 14.5 L 10 12.5 M 3.5 6 L 1.5 8 L 3.5 10 M 12.5 6 L 14.5 8 L 12.5 10
+arrow_out = M 9.5 2 H 14 V 6.5 M 14 2 L 9.25 6.75 M 6.5 14 H 2 V 9.5 M 2 14 L 6.75 9.25
+plugin = M 2 2 H 6.5 V 6.5 H 2 Z M 9.5 2 H 14 V 6.5 H 9.5 Z M 2 9.5 H 6.5 V 14 H 2 Z M 11.75 9.25 V 14.25 M 9.25 11.75 H 14.25
+
+# 3D view
+lock = M 5 1.75 H 11 M 6.25 1.75 V 6.75 L 3.75 9.75 H 12.25 L 9.75 6.75 V 1.75 M 8 9.75 V 14.5
+picture_save = M 1.75 5 H 5 L 6.25 3 H 9.75 L 11 5 H 14.25 V 13 H 1.75 Z O 8 8.75 2.25
+dock = M 14.25 1.75 L 8 8 M 8 3.5 V 8 H 12.5 M 6 3 H 2 V 14 H 13 V 10
+undock = M 9.5 1.75 H 14.25 V 6.5 M 14.25 1.75 L 7.5 8.5 M 6 3 H 2 V 14 H 13 V 10
+fullscreen = M 2 5.75 V 2 H 5.75 M 10.25 2 H 14 V 5.75 M 14 10.25 V 14 H 10.25 M 5.75 14 H 2 V 10.25
+fullscreen_exit = M 5.75 2 V 5.75 H 2 M 14 5.75 H 10.25 V 2 M 10.25 14 V 10.25 H 14 M 2 10.25 H 5.75 V 14
+close = M 3.5 3.5 L 12.5 12.5 M 12.5 3.5 L 3.5 12.5
+view_beside = M 1.5 2.5 H 14.5 V 13.5 H 1.5 Z | fill M 8 2.5 H 14.5 V 13.5 H 8 Z
+view_instead = M 8 1.25 L 14 4.5 V 11.5 L 8 14.75 L 2 11.5 V 4.5 Z M 2 4.5 L 8 7.75 L 14 4.5 M 8 7.75 V 14.75
+
+# Tools for painting
+spraypaint = M 6.75 8 Q 6.75 6.5 8.25 6.5 H 11.75 Q 13.25 6.5 13.25 8 V 14.25 H 6.75 Z M 8.5 6.5 V 3.75 H 11.5 V 6.5 | fill O 5.75 4 0.8 O 3.5 2.25 0.8 O 3.5 5.75 0.8 O 1.5 4 0.8
+pencil = M 10.75 2.25 L 13.75 5.25 L 5.25 13.75 L 1.75 14.25 L 2.25 10.75 Z M 8.75 4.25 L 11.75 7.25
+fill = M 5 1.75 L 12.25 8.5 L 6.75 13.75 L 1.25 8.25 L 7 3.75 M 1.5 8.5 H 12 | fill M 14 9.75 C 14 9.75 12.5 11.75 12.5 12.9 C 12.5 14.9 15.5 14.9 15.5 12.9 C 15.5 11.75 14 9.75 14 9.75 Z
+text = M 3 4.75 V 2.5 H 13 V 4.75 M 8 2.5 V 13.5 M 6 13.5 H 10
+eyedropper = M 8.25 5.25 L 2.75 10.75 L 2 14 L 5.25 13.25 L 10.75 7.75 M 7 4 L 12 9 | fill M 9.5 5.25 L 11.5 2.75 C 13 1 15.25 3 13.25 4.75 L 10.75 6.5 Z
+globals = O 8 8 6.25 M 1.75 8 H 14.25 M 8 1.75 C 4.25 5.5 4.25 10.5 8 14.25 C 11.75 10.5 11.75 5.5 8 1.75
+
+# Tools for shaping
+height = M 1.25 14 C 5 14 5.25 9.5 8 9.5 C 10.75 9.5 11 14 14.75 14 M 8 7 V 1.5 M 5.75 3.75 L 8 1.5 L 10.25 3.75
+flatten = M 1.5 8 H 14.5 M 8 1 V 5.25 M 6 3.25 L 8 5.25 L 10 3.25 M 8 15 V 10.75 M 6 12.75 L 8 10.75 L 10 12.75
+smooth = M 1.5 12.5 C 9 12.5 7 3.75 14.5 3.75
+mountain = M 1 13.5 L 6 3.5 L 9 9.25 L 10.75 6.5 L 15 13.5 Z
+raise_pyramid = M 2.25 2.25 H 13.75 V 13.75 H 2.25 Z L 13.75 13.75 M 13.75 2.25 L 2.25 13.75
+raise_rotated_pyramid = M 8 1.25 L 14.75 8 L 8 14.75 L 1.25 8 Z V 14.75 M 1.25 8 H 14.75
+extrude = M 1.5 13.75 H 4.5 V 9 H 11.5 V 13.75 H 14.5 M 8 6.5 V 1.5 M 5.75 3.75 L 8 1.5 L 10.25 3.75
+fill_hole = M 1.5 7.5 H 4 V 14 H 12 V 7.5 H 14.5 M 8 1.5 V 10.5 M 5.75 8.25 L 8 10.5 L 10.25 8.25
+slope = M 1.5 13 H 14.5 V 4 Z
+
+# Tools for water
+flood = #3fa0ff fill M 8 1.25 C 8 1.25 3 7 3 10 C 3 16.25 13 16.25 13 10 C 13 7 8 1.25 8 1.25 Z | M 8 1.25 C 8 1.25 3 7 3 10 C 3 16.25 13 16.25 13 10 C 13 7 8 1.25 8 1.25 Z
+flood_with_lava = #ff8a1e fill M 8 1.25 C 8 1.25 3 7 3 10 C 3 16.25 13 16.25 13 10 C 13 7 8 1.25 8 1.25 Z | M 8 1.25 C 8 1.25 3 7 3 10 C 3 16.25 13 16.25 13 10 C 13 7 8 1.25 8 1.25 Z
+sponge = M 8 1.5 C 8 1.5 3.25 7 3.25 10 C 3.25 16 12.75 16 12.75 10 C 12.75 7 8 1.5 8 1.5 Z M 1.75 2.75 L 14 14.5
+
+# Tools for selections, builds and the world
+edit_selection = M 2 4.5 V 2 H 4.5 M 6.9 2 H 9.1 M 11.5 2 H 14 V 4.5 M 14 6.9 V 9.1 M 14 11.5 V 14 H 11.5 M 9.1 14 H 6.9 M 4.5 14 H 2 V 11.5 M 2 9.1 V 6.9
+copy_selection = M 6 6 H 14 V 14 H 6 Z M 3.5 10 H 2 V 2 H 10 V 3.5
+clear_selection = M 2 4.5 V 2 H 4.5 M 11.5 2 H 14 V 4.5 M 14 11.5 V 14 H 11.5 M 4.5 14 H 2 V 11.5 M 5.25 5.25 L 10.75 10.75 M 10.75 5.25 L 5.25 10.75
+builds = M 1.75 6 L 7.5 1.25 L 13.25 6 M 3.5 4.75 V 9.75 H 11.5 V 4.75 M 2 13 H 14 M 12 11 L 14 13 L 12 15
+spawn = M 4 14.5 V 2 M 4 2.25 H 13 L 10.5 5.5 L 13 8.75 H 4
+plus = M 8 3 V 13 M 3 8 H 13
+
+# Settings of tools
+paintbrush = M 13.75 2.25 L 7.5 8.5 M 5.75 8.75 C 2.5 8.5 4 12 1.75 13.25 C 5 14.75 8.5 13 7.75 10 C 7.5 9.25 6.5 8.75 5.75 8.75 Z
+raise = M 1.5 14 H 14.5 M 8 11 V 2 M 4.75 5.25 L 8 2 L 11.25 5.25
+lower = M 1.5 2 H 14.5 M 8 5 V 14 M 4.75 10.75 L 8 14 L 11.25 10.75
+
+# The columns of the list of layers
+show_layer = M 1.25 8 C 4 3 12 3 14.75 8 C 12 13 4 13 1.25 8 Z O 8 8 2
+solo_layer = M 2 5 V 2 H 5 M 11 2 H 14 V 5 M 14 11 V 14 H 11 M 5 14 H 2 V 11 | fill O 8 8 2.75

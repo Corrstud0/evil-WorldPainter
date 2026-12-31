@@ -18,7 +18,8 @@ public class MaterialTableCellRenderer extends DefaultTableCellRenderer {
         super.getTableCellRendererComponent(table, value, isSelected, hasFocus, row, column);
         if (value instanceof Material) {
             if (! isSelected) {
-                setForeground(Color.BLUE);
+                final Color linkColour = UIManager.getColor("Component.linkColor");
+                setForeground((linkColour != null) ? linkColour : Color.BLUE);
             }
             if (nameBased) {
                 setText("<html><u>" + value + "</u></html>");

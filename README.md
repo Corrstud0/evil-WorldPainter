@@ -8,16 +8,18 @@ Download `WorldPainter-Windows.zip` from the [latest release](https://github.com
 
 ## What is different
 
-* A real 3D view which you can fly through, with trees, buildings, textures and shadows, using the graphics card if possible. The caves and overhangs of a world that was pulled from a server are shown too, and can be flown into
+* A real 3D view which you can fly through, with trees, buildings, textures and shadows, using the graphics card if possible. The caves and overhangs of a world that was pulled from a server are shown too, and can be flown into. It can be next to the map, take the place of the map, or have its own window, which can fill the screen
+* Blocks in the 3D view with the shapes and textures of your own Minecraft installation, including blocks from mods and the textures of resource packs, also the one of your server. The name of the block you are looking at is shown, in the style of the Jade mod
+* Tabs, each of which remembers its own place on the map and in the 3D view
 * Synchronising with a Minecraft server: send your world to the server, merge it with what has been built there, pull a world from the server (after the first time only what has changed), let WorldPainter follow what changes on the server while you work, show the players and chat of the server in your 3D view, or show the camera of your 3D view to the players on the server, who can also look through it. This needs the `WorldPainterSync` plugin on the server (Paper 26.1 or newer); see its [README](WorldPainterSync/README.txt)
 * The tools can be used directly in the 3D view
 * An extrude tool, which raises or lowers a connected area at the same height as a whole
 * A slope tool, which makes an even slope between two points
 * A tool to move, copy and delete the buildings and trees of a world that was pulled from a server
 * A preview in the 3D view of the caves that WorldPainter will make
-* A main menu with your recent worlds and server worlds
+* A main menu with your recent worlds and server worlds, which shows whether the server is online
 * A hole filler tool, which fills a hole or pit up to its rim
-* A dark theme inspired by the Axiom mod, and a larger user interface
+* A dark theme inspired by the Axiom mod with its own icons, a larger user interface, a search field for layers, and settings windows in clear groups
 * Less memory use for very tall worlds
 * Automatic updates from this repository
 * No dependency on the commercial JIDE Docking Framework, so it can be built with just Maven

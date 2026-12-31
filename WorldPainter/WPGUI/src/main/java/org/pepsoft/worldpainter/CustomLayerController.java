@@ -2,12 +2,12 @@ package org.pepsoft.worldpainter;
 
 import com.google.common.collect.Lists;
 import com.google.common.util.concurrent.AtomicDouble;
+import org.pepsoft.worldpainter.axiom.LineIcon;
 import org.pepsoft.worldpainter.docking.DockContext;
 import org.pepsoft.worldpainter.docking.DockableFrame;
 import org.jetbrains.annotations.NotNull;
 import org.pepsoft.minecraft.Material;
 import org.pepsoft.util.DesktopUtils;
-import org.pepsoft.util.IconUtils;
 import org.pepsoft.util.MathUtils;
 import org.pepsoft.util.swing.BetterJPopupMenu;
 import org.pepsoft.worldpainter.importing.CustomItemsTreeModel;
@@ -333,7 +333,7 @@ public class CustomLayerController implements PropertyChangeListener {
         // Show the palette if it is not showing yet
         if (palette != null) {
             app.dockingManager.addFrame(palette.getDockableFrame());
-            app.dockingManager.dockFrame(palette.getDockableFrame().getKey(), DockContext.DOCK_SIDE_WEST, 3);
+            app.dockingManager.dockFrame(palette.getDockableFrame().getKey(), DockContext.DOCK_SIDE_WEST, 2);
             if (activate) {
                 app.dockingManager.activateFrame(palette.getDockableFrame().getKey());
             }
@@ -896,7 +896,7 @@ public class CustomLayerController implements PropertyChangeListener {
             }
             Palette destPalette = paletteManager.create(name);
             app.dockingManager.addFrame(destPalette.getDockableFrame());
-            app.dockingManager.dockFrame(destPalette.getDockableFrame().getKey(), DockContext.DOCK_SIDE_WEST, 3);
+            app.dockingManager.dockFrame(destPalette.getDockableFrame().getKey(), DockContext.DOCK_SIDE_WEST, 2);
             moveLayerToPalette(layer, destPalette);
             app.dockingManager.activateFrame(destPalette.getDockableFrame().getKey());
             destPalette.addPropertyChangeListener(this);
@@ -990,6 +990,6 @@ public class CustomLayerController implements PropertyChangeListener {
     private static final ResourceBundle strings = ResourceBundle.getBundle("org.pepsoft.worldpainter.resources.strings"); // NOI18N
     private static final String EDITING_FLOOR_DIMENSION_KEY_2 = "org.pepsoft.worldpainter.TunnelLayer.editingFloorDimension.2";
     private static final String LAYER_PALETTE_TIP_KEY = "org.pepsoft.worldpainter.layerPaletteTip";
-    private static final Icon ADD_CUSTOM_LAYER_BUTTON_ICON = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/plus.png");
+    private static final Icon ADD_CUSTOM_LAYER_BUTTON_ICON = LineIcon.load("plus");
     private static final Logger logger = LoggerFactory.getLogger(CustomLayerController.class);
 }

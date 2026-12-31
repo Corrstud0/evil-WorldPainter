@@ -71,6 +71,7 @@ public class ShiftWorldDialog extends WorldPainterDialog {
                 return null;
             }
         }, NOT_CANCELABLE);
+        App.getInstance().mapTransformed(affectedDimensions, transform);
         ok();
     }
     

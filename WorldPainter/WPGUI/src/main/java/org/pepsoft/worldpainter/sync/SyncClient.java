@@ -30,6 +30,7 @@ import org.pepsoft.worldpainter.layers.NotPresent;
 import org.pepsoft.worldpainter.layers.ReadOnly;
 import org.pepsoft.worldpainter.platforms.JavaPlatformProvider;
 import org.pepsoft.worldpainter.plugins.PlatformManager;
+import org.pepsoft.worldpainter.sync.ServerStatus.Problem;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -84,15 +85,15 @@ final class SyncClient {
         try {
             final URI uri = new URI("http://" + address);
             if ((uri.getHost() == null) || (uri.getUserInfo() != null) || (! uri.getRawAuthority().equals(address))) {
-                throw new SyncException("\"" + address + "\" is not a valid server address.");
+                throw new SyncException("\"" + address + "\" is not a valid server address.", Problem.UNKNOWN_ADDRESS);
             }
             baseUrl = "http://" + address + ((uri.getPort() == -1) ? (":" + DEFAULT_PORT) : "");
         } catch (URISyntaxException e) {
-            throw new SyncException("\"" + address + "\" is not a valid server address.");
+            throw new SyncException("\"" + address + "\" is not a valid server address.", Problem.UNKNOWN_ADDRESS);
         }
         this.key = key.trim();
         if (this.key.isEmpty()) {
-            throw new SyncException("Enter the key of the server. Type \"wpsync key\" on the server console to see it.");
+            throw new SyncException("Enter the key of the server. Type \"wpsync key\" on the server console to see it.", Problem.WRONG_KEY);
         }
     }
 
@@ -144,7 +145,7 @@ final class SyncClient {
 
     private static void checkCurrent(Properties status) throws SyncException {
         if (! isCurrent(status)) {
-            throw new SyncException(OLD_PLUGIN_MESSAGE);
+            throw new SyncException(OLD_PLUGIN_MESSAGE, Problem.OLD_PLUGIN);
         }
     }
 
@@ -347,7 +348,7 @@ final class SyncClient {
         final Properties response = request("GET", "/wpsync/changes/" + encode(origin.get("world")) + "?since=" + since + "&client=" + origin.get("client")
                 + (origin.containsKey("area") ? ("&area=" + origin.get("area")) : "") + "&list=1", null, null, null);
         if (response.getProperty("chunks") == null) {
-            throw new SyncException(OLD_PLUGIN_MESSAGE);
+            throw new SyncException(OLD_PLUGIN_MESSAGE, Problem.OLD_PLUGIN);
         }
         return new ChangedChunks(response);
     }
@@ -402,7 +403,7 @@ final class SyncClient {
                 return repeat(method, path, version);
             }
             if (compareVersions(getStatus().getProperty("plugin", "0"), version) < 0) {
-                throw new SyncException(OLD_PLUGIN_MESSAGE);
+                throw new SyncException(OLD_PLUGIN_MESSAGE, Problem.OLD_PLUGIN);
             }
             throw e;
         }
@@ -602,7 +603,7 @@ final class SyncClient {
      */
     static List<String> getMergeWorlds(Properties status) throws SyncException {
         if (status.getProperty("mergeWorlds") == null) {
-            throw new SyncException(OLD_PLUGIN_MESSAGE);
+            throw new SyncException(OLD_PLUGIN_MESSAGE, Problem.OLD_PLUGIN);
         }
         return Arrays.asList(status.getProperty("mergeWorlds").split("/"));
     }
@@ -736,7 +737,7 @@ final class SyncClient {
      */
     static List<String> getPullWorlds(Properties status) throws SyncException {
         if (status.getProperty("pullWorlds") == null) {
-            throw new SyncException(OLD_PLUGIN_MESSAGE);
+            throw new SyncException(OLD_PLUGIN_MESSAGE, Problem.OLD_PLUGIN);
         }
         final List<String> worlds = new ArrayList<>(Arrays.asList(status.getProperty("pullWorlds").split("/")));
         worlds.remove("");
@@ -1221,17 +1222,26 @@ final class SyncClient {
 
     private static SyncException translate(IOException e) {
         if (e instanceof UnknownHostException) {
-            return new SyncException("There is no server with that address.");
+            return new SyncException("There is no server with that address.", Problem.UNKNOWN_ADDRESS);
+        } else if ((e instanceof SocketTimeoutException) && (! isConnectTimeout(e))) {
+            return new SyncException("The server did not answer in time.\nIt may be busy or still starting. Try again in a minute.", Problem.NO_ANSWER);
         } else if ((e instanceof ConnectException) || (e instanceof SocketTimeoutException) || (e instanceof NoRouteToHostException)) {
-            return new SyncException("Could not connect to the server.\nCheck that the server is running with the WorldPainterSync plugin,\nand that the port is open in its firewall.");
+            return new SyncException("Could not connect to the server.\nCheck that the server is running with the WorldPainterSync plugin,\nand that the port is open in its firewall.", Problem.OFFLINE);
         } else {
-            return new SyncException("The connection to the server was lost (" + e.getMessage() + ").");
+            return new SyncException("The connection to the server was lost (" + e.getMessage() + ").", Problem.NO_ANSWER);
         }
+    }
+
+    /**
+     * Whether no connection could be made, as opposed to getting no answer after that. There is no other way to tell.
+     */
+    private static boolean isConnectTimeout(IOException e) {
+        return (e.getMessage() != null) && e.getMessage().toLowerCase(Locale.ROOT).contains("connect");
     }
 
     private HttpURLConnection connect(String method, String path) throws IOException {
         final HttpURLConnection connection = (HttpURLConnection) new URL(baseUrl + path).openConnection(Proxy.NO_PROXY);
-        connection.setConnectTimeout(10000);
+        connection.setConnectTimeout(Math.min(timeout, 10000));
         connection.setReadTimeout(timeout);
         connection.setInstanceFollowRedirects(false);
         connection.setUseCaches(false);
@@ -1265,7 +1275,7 @@ final class SyncClient {
             }
             final Properties response = readResponse(connection);
             if ((challenge == null) && (response.getProperty("challenge") == null)) {
-                throw new SyncException("What is running at that address is not the WorldPainterSync plugin.");
+                throw new SyncException("What is running at that address is not the WorldPainterSync plugin.", Problem.NO_ANSWER);
             }
             return response;
         } finally {
@@ -1281,12 +1291,12 @@ final class SyncClient {
                 response.load(new ByteArrayInputStream(in.readNBytes(1 << 24)));
             }
         } catch (IllegalArgumentException e) {
-            throw new SyncException("What is running at that address is not the WorldPainterSync plugin.");
+            throw new SyncException("What is running at that address is not the WorldPainterSync plugin.", Problem.NO_ANSWER);
         }
         if (response.getProperty("error") != null) {
-            throw new SyncException(response.getProperty("error"));
+            throw new SyncException(response.getProperty("error"), (status == HttpURLConnection.HTTP_UNAUTHORIZED) ? Problem.WRONG_KEY : Problem.OTHER);
         } else if (status != 200) {
-            throw new SyncException("What is running at that address is not the WorldPainterSync plugin.");
+            throw new SyncException("What is running at that address is not the WorldPainterSync plugin.", Problem.NO_ANSWER);
         }
         return response;
     }
@@ -1445,8 +1455,15 @@ final class SyncClient {
      */
     static class SyncException extends Exception {
         SyncException(String message) {
-            super(message);
+            this(message, Problem.OTHER);
         }
+
+        SyncException(String message, Problem problem) {
+            super(message);
+            this.problem = problem;
+        }
+
+        final Problem problem;
 
         private static final long serialVersionUID = 1L;
     }

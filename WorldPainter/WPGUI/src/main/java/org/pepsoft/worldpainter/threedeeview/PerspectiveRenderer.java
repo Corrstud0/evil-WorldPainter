@@ -1,5 +1,6 @@
 package org.pepsoft.worldpainter.threedeeview;
 
+import org.pepsoft.minecraft.Material;
 import org.pepsoft.worldpainter.operations.Highlight;
 import java.util.concurrent.ForkJoinPool;
 import java.util.function.BooleanSupplier;
@@ -97,6 +98,21 @@ final class PerspectiveRenderer {
         return hit.distance;
     }
 
+    /**
+     * Find the block at a location in the view.
+     *
+     * @return The block, or {@code null} if there is none, or if it is too far away to know which one it is.
+     */
+    Target getTarget(Scene scene, Camera camera, double x, double y, int width, int height) {
+        final double focalLength = height / 2.0 / Math.tan(FIELD_OF_VIEW / 2);
+        final Hit hit = new Hit();
+        // Look through the openings in the textures
+        hit.textures = true;
+        trace(scene, camera, (x - width / 2.0) / focalLength, (height / 2.0 - y) / focalLength, hit);
+        final Material material = ((hit.distance != Double.POSITIVE_INFINITY) && (hit.material != 0)) ? palette.getMaterial(hit.material) : null;
+        return (material != null) ? new Target(material, hit.x, hit.y, hit.z - palette.getPartOffset(hit.material)) : null;
+    }
+
     private int trace(Scene scene, Camera camera, double sx, double sy, Hit hit) {
         double dx = camera.forwardX + sx * camera.rightX + sy * camera.upX;
         double dy = camera.forwardY + sx * camera.rightY + sy * camera.upY;
@@ -174,6 +190,7 @@ final class PerspectiveRenderer {
         boolean waterFromAbove = false, crossedX = false;
         int colour = 0;
         hit.distance = Double.POSITIVE_INFINITY;
+        hit.material = 0;
         trace:
         while (t < maxDistance) {
             final double z = oz + dz * t;
@@ -228,6 +245,8 @@ final class PerspectiveRenderer {
                                     material = tile.caves[cave + 1] >>> 16;
                                 }
                                 if ((tHit >= 0) && (! hit.shadowRay)) {
+                                    hit.material = (material != 0) ? material : tile.stoneMaterial;
+                                    hit.z = (hit.face == FACE_TOP) ? (floor - 1) : ceiling;
                                     colour = (material != 0) ? (palette.getBlock(material) & 0xffffff) : tile.stoneColour;
                                     final int textureColour = applyTexture(material, hit.face, colour, ox + dx * tHit - x, oy + dy * tHit - y, 1.0, dx, dy, dz, tHit, hit);
                                     colour = shade((textureColour != -1) ? textureColour : colour, getShade(hit.face));
@@ -238,8 +257,10 @@ final class PerspectiveRenderer {
                                 final int blockZ = Math.min((int) Math.floor(columnZ), top);
                                 hit.face = crossedX ? FACE_EAST_WEST : FACE_NORTH_SOUTH;
                                 colour = (blockZ == top) ? tile.colours[index] : tile.getSideColour(index, blockZ);
+                                hit.z = blockZ;
                                 if (hit.textures && (lod == 0)) {
                                     final int material = (blockZ == top) ? (tile.topMaterials[index] & 0xffff) : tile.getSideMaterial(index, blockZ);
+                                    hit.material = material;
                                     final int textureColour = applyTexture(material, hit.face, colour, ox + dx * t - x, oy + dy * t - y, columnZ - blockZ, dx, dy, dz, t, hit);
                                     colour = (textureColour != -1) ? textureColour : colour;
                                 }
@@ -253,6 +274,8 @@ final class PerspectiveRenderer {
                                         && traceObjects(tile, x, y, index, ox, oy, oz, dx, dy, dz, t, (tHit >= 0) ? tHit : tExit, crossedX, hit)) {
                                     tHit = hit.objectDistance;
                                     colour = hit.objectColour;
+                                    hit.material = hit.objectMaterial;
+                                    hit.z = hit.objectZ;
                                     hit.face = hit.objectFace;
                                 } else if (tHit >= 0) {
                                     float shade = 1.0f;
@@ -261,7 +284,9 @@ final class PerspectiveRenderer {
                                     }
                                     hit.face = FACE_TOP;
                                     colour = tile.colours[index];
+                                    hit.z = top;
                                     if (hit.textures && (lod == 0)) {
+                                        hit.material = tile.topMaterials[index] & 0xffff;
                                         final int textureColour = applyTexture(tile.topMaterials[index] & 0xffff, FACE_TOP, colour, ox + dx * tHit - x, oy + dy * tHit - y, 1.0, dx, dy, dz, tHit, hit);
                                         colour = (textureColour != -1) ? textureColour : colour;
                                     }
@@ -289,6 +314,8 @@ final class PerspectiveRenderer {
                             }
                             if (tHit >= 0) {
                                 hit.distance = tHit;
+                                hit.x = x;
+                                hit.y = y;
                                 break trace;
                             }
                         }
@@ -372,6 +399,9 @@ final class PerspectiveRenderer {
             }
             final int shape = block >>> 24;
             final int material = tile.objectMaterials[offset + 2 + z - lowest] & 0xffff;
+            // In case this is the one
+            hit.objectMaterial = material;
+            hit.objectZ = z;
             if ((shape == BlockShapes.PLANT) || (shape == BlockShapes.FLOWER)) {
                 if ((! hit.shadowRay) && tracePlant(block, material, x, y, z, ox, oy, oz, dx, dy, dz, t1, t2, hit)) {
                     return true;
@@ -399,6 +429,16 @@ final class PerspectiveRenderer {
                 hit.objectFace = face;
                 hit.objectColour = shade(colour, getShade(face));
                 return true;
+            } else if ((shape == BlockShapes.MODEL) || (shape == BlockShapes.PLANT_MODEL)) {
+                if (traceModel(palette.getModel(material), block, x, y, z, ox, oy, oz, dx, dy, dz, t1, t2, hit)) {
+                    return true;
+                }
+            } else if (hit.shadowRay && BlockShapes.isFlat(shape)) {
+                continue;
+            } else if ((shape >= BlockShapes.SLOPE) && (shape < BlockShapes.SLOPE + 4)) {
+                if (traceSlope(shape - BlockShapes.SLOPE, block, material, x, y, z, ox, oy, oz, dx, dy, dz, t1, t2, hit)) {
+                    return true;
+                }
             } else if (traceBoxes(BlockShapes.BOXES[shape], block, material, x, y, z, ox, oy, oz, dx, dy, dz, t1, t2, hit)) {
                 return true;
             }
@@ -410,6 +450,7 @@ final class PerspectiveRenderer {
      * Trace a block which consists of one or more boxes.
      */
     private boolean traceBoxes(double[][] boxes, int block, int material, int x, int y, int z, double ox, double oy, double oz, double dx, double dy, double dz, double t1, double t2, Hit hit) {
+        final boolean flat = BlockShapes.isFlat(block >>> 24);
         double nearest = Double.MAX_VALUE;
         for (double[] box: boxes) {
             double tIn = 0.0, tOut = t2 + 1e-9;
@@ -430,7 +471,7 @@ final class PerspectiveRenderer {
                 }
                 tOut = Math.min(tOut, tFar);
             }
-            if ((tIn >= tOut) || (face == -1) || (Math.max(tIn, t1) >= nearest)) {
+            if ((tIn >= tOut) || (face == -1) || (Math.max(tIn, t1) >= nearest) || (flat && ((face == FACE_EAST_WEST) || (face == FACE_NORTH_SOUTH)))) {
                 continue;
             }
             final double t = Math.max(tIn, t1);
@@ -443,6 +484,76 @@ final class PerspectiveRenderer {
         }
         hit.objectDistance = nearest;
         return nearest != Double.MAX_VALUE;
+    }
+
+    /**
+     * Trace a block which consists of rectangles in any orientation.
+     */
+    private boolean traceModel(BlockModel model, int block, int x, int y, int z, double ox, double oy, double oz, double dx, double dy, double dz, double t1, double t2, Hit hit) {
+        double nearest = Double.MAX_VALUE;
+        final double startX = ox - x, startY = oy - y, startZ = oz - z;
+        for (BlockModel.Quad quad: model.quads) {
+            final float[] data = quad.data;
+            final double angle = data[0] * dx + data[1] * dy + data[2] * dz;
+            if ((angle >= -1e-6) || (hit.shadowRay && (! quad.castsShadow))) {
+                // Seen from behind
+                continue;
+            }
+            final double t = -(data[0] * startX + data[1] * startY + data[2] * startZ + data[3]) / angle;
+            // The last one of several in the same place is on top
+            if ((t <= 0) || (t < t1 - MARGIN) || (t > t2 + MARGIN) || (t > nearest + 1e-5)) {
+                continue;
+            }
+            final double hitX = startX + dx * t, hitY = startY + dy * t, hitZ = startZ + dz * t;
+            final double a = data[4] * hitX + data[5] * hitY + data[6] * hitZ + data[7], b = data[8] * hitX + data[9] * hitY + data[10] * hitZ + data[11];
+            if ((a < -MARGIN) || (a > 1 + MARGIN) || (b < -MARGIN) || (b > 1 + MARGIN)) {
+                continue;
+            }
+            int colour = block & 0xffffff;
+            if (! hit.shadowRay) {
+                final double size = t * hit.pixelSize * data[19] / Math.sqrt(Math.max(-angle, 0.05));
+                final int textureColour = quad.texture.apply(colour, data[12] + a * data[13] + b * data[14], data[15] + a * data[16] + b * data[17], size);
+                if (textureColour == -1) {
+                    continue;
+                }
+                colour = hit.textures ? textureColour : colour;
+            }
+            nearest = t;
+            hit.objectFace = quad.face;
+            hit.objectColour = shade(colour, data[18]);
+        }
+        hit.objectDistance = nearest;
+        return nearest != Double.MAX_VALUE;
+    }
+
+    /**
+     * Trace a sheet that goes up from one side of a block to the other.
+     *
+     * @param direction The side where it is highest: 0 for north, 1 for east, 2 for south and 3 for west.
+     */
+    private boolean traceSlope(int direction, int block, int material, int x, int y, int z, double ox, double oy, double oz, double dx, double dy, double dz, double t1, double t2, Hit hit) {
+        final boolean alongX = (direction & 1) != 0, increasing = (direction == 1) || (direction == 2);
+        final double origin = alongX ? (ox - x) : (oy - y), speed = alongX ? dx : dy;
+        final double height = increasing ? origin : (1.0 - origin), climb = increasing ? speed : -speed;
+        if (dz == climb) {
+            return false;
+        }
+        final double t = (height + z - oz) / (dz - climb);
+        if ((t <= 0) || (t < t1) || (t > t2)) {
+            return false;
+        }
+        final double hitHeight = height + climb * t;
+        if ((hitHeight < 0) || (hitHeight > 1)) {
+            return false;
+        }
+        final int colour = applyTexture(material, FACE_TOP, block & 0xffffff, ox + dx * t - x, oy + dy * t - y, hitHeight, dx, dy, dz, t, hit);
+        if (colour == -1) {
+            return false;
+        }
+        hit.objectDistance = t;
+        hit.objectFace = FACE_TOP;
+        hit.objectColour = shade(colour, getShade(FACE_TOP));
+        return true;
     }
 
     /**
@@ -587,13 +698,13 @@ final class PerspectiveRenderer {
         double occlusion = 0.0;
         final int sideX = (fractionX < 0.5) ? x - 1 : x + 1, sideY = (fractionY < 0.5) ? y - 1 : y + 1;
         final double distanceX = Math.min(fractionX, 1.0 - fractionX), distanceY = Math.min(fractionY, 1.0 - fractionY);
-        if (scene.getTop(sideX, y) > top) {
+        if (scene.isGround(sideX, y, top + 1)) {
             occlusion = 0.5 - distanceX;
         }
-        if (scene.getTop(x, sideY) > top) {
+        if (scene.isGround(x, sideY, top + 1)) {
             occlusion += 0.5 - distanceY;
         }
-        if ((occlusion == 0.0) && (scene.getTop(sideX, sideY) > top)) {
+        if ((occlusion == 0.0) && scene.isGround(sideX, sideY, top + 1)) {
             occlusion = 0.5 - Math.max(distanceX, distanceY);
         }
         return (float) (1.0 - 0.6 * Math.max(0.0, Math.min(occlusion, 0.7)));
@@ -617,6 +728,9 @@ final class PerspectiveRenderer {
     }
 
     private final BlockPalette palette;
+
+    /** Make sure that nothing falls in between two columns. */
+    private static final double MARGIN = 1e-4;
     private final int waterColour, skyColour, horizonColour;
     private volatile boolean textures, shadows;
 
@@ -627,13 +741,26 @@ final class PerspectiveRenderer {
     static final double FIELD_OF_VIEW = Math.toRadians(60);
 
     private static final double WATER_SURFACE = 0.875, OCCLUSION_DISTANCE = 200;
-    private static final float SHADE_NORTH_SOUTH = 0.8f, SHADE_EAST_WEST = 0.65f, SHADE_BOTTOM = 0.55f;
+    static final float SHADE_NORTH_SOUTH = 0.8f, SHADE_EAST_WEST = 0.65f, SHADE_BOTTOM = 0.55f;
     private static final double SHADOW = 0.68, SHADOW_DISTANCE = 1000, SHADOW_LENGTH = 200, SHADOW_OFFSET = 0.001;
     /** The direction of the sun, which is in the northwest, like in the 2D view. */
     private static final double SUN_X = -0.5145, SUN_Y = -0.3430, SUN_Z = 0.7859;
     private static final int STEM_COLOUR = 0x4a7a2c;
     // Leave a processor free for the rest of the application
     private static final ForkJoinPool POOL = new ForkJoinPool(Math.max(1, Runtime.getRuntime().availableProcessors() - 1));
+
+    static final class Target {
+        Target(Material material, int x, int y, int z) {
+            this.material = material;
+            this.x = x;
+            this.y = y;
+            this.z = z;
+        }
+
+        final Material material;
+        /** The location in world coordinates, where Z is the height. */
+        final int x, y, z;
+    }
 
     private static final class Hit {
         Highlight highlight;
@@ -645,7 +772,9 @@ final class PerspectiveRenderer {
         double pixelSize;
         // Results
         double distance, objectDistance, waterStart, waterLength;
-        int face, objectColour, objectFace;
+        int face, objectColour, objectFace, objectMaterial, objectZ;
+        /** The number of the material (zero if it is not known) and the location of the block. */
+        int material, x, y, z;
         boolean waterFromAbove;
         /** For tracing shadows. */
         Hit shadow;
@@ -733,14 +862,18 @@ final class PerspectiveRenderer {
             return new Scene(tileX, tileY, size, newTiles, minHeight, viewDistance);
         }
 
-        /** Get the level of the highest solid block, or {@link Integer#MIN_VALUE} if it is not known. */
-        int getTop(int x, int y) {
+        /** Determine whether there is solid ground somewhere, and not air or a cave or space below an overhang. */
+        boolean isGround(int x, int y, int z) {
             final int column = (x >> TILE_SIZE_BITS) - tileX, row = (y >> TILE_SIZE_BITS) - tileY;
             if ((column < 0) || (row < 0) || (column >= size) || (row >= size)) {
-                return Integer.MIN_VALUE;
+                return false;
             }
             final TerrainTile tile = tiles[column + row * size];
-            return (tile != null) ? tile.tops[((x & TILE_SIZE_MASK) >> tile.lod) | (((y & TILE_SIZE_MASK) >> tile.lod) << (TILE_SIZE_BITS - tile.lod))] : Integer.MIN_VALUE;
+            if (tile == null) {
+                return false;
+            }
+            final int index = ((x & TILE_SIZE_MASK) >> tile.lod) | (((y & TILE_SIZE_MASK) >> tile.lod) << (TILE_SIZE_BITS - tile.lod));
+            return (z <= tile.tops[index]) && ((tile.lod != 0) || (tile.findCave(index, z) < 0));
         }
 
         final int tileX, tileY, size, minHeight, max;

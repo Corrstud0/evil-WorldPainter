@@ -170,6 +170,10 @@ final class SyncServer {
         response.setProperty("plugin", plugin.getPluginMeta().getVersion());
         response.setProperty("time", Long.toString(System.currentTimeMillis()));
         response.setProperty("minecraft", Bukkit.getMinecraftVersion());
+        // Empty if there is none
+        response.setProperty("resourcePack", Objects.requireNonNullElse(Bukkit.getResourcePack(), ""));
+        response.setProperty("resourcePackHash", Objects.requireNonNullElse(Bukkit.getResourcePackHash(), ""));
+        plugin.getPlayers().count(response);
         response.setProperty("dataVersion", Integer.toString(swapper.getDataVersion()));
         response.setProperty("worlds", String.join("/", plugin.getWorlds()));
         for (String name: plugin.getWorlds()) {

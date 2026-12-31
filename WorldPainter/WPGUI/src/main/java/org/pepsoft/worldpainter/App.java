@@ -18,6 +18,8 @@ import org.pepsoft.util.undo.UndoManager;
 import org.pepsoft.worldpainter.Dimension.Anchor;
 import org.pepsoft.worldpainter.biomeschemes.BiomeHelper;
 import org.pepsoft.worldpainter.axiom.AxiomLaf;
+import org.pepsoft.worldpainter.TileRenderer.LightOrigin;
+import org.pepsoft.worldpainter.axiom.LineIcon;
 import org.pepsoft.worldpainter.docking.DockableFrame;
 import org.pepsoft.worldpainter.docking.DockingManager;
 import org.pepsoft.worldpainter.biomeschemes.BiomeSchemeManager;
@@ -62,6 +64,8 @@ import org.pepsoft.worldpainter.update.Updater;
 import org.pepsoft.worldpainter.sync.SyncDialog;
 import org.pepsoft.worldpainter.sync.SyncMonitor;
 import org.pepsoft.worldpainter.threedeeview.ThreeDeeFrame;
+import org.pepsoft.worldpainter.threedeeview.ThreeDeePanel;
+import org.pepsoft.worldpainter.threedeeview.ThreeDeePanel.Placement;
 import org.pepsoft.worldpainter.tools.BiomesViewerFrame;
 import org.pepsoft.worldpainter.tools.Eyedropper.PaintType;
 import org.pepsoft.worldpainter.tools.Eyedropper.SelectionListener;
@@ -81,6 +85,8 @@ import javax.swing.Box;
 import javax.swing.Timer;
 import javax.swing.border.BevelBorder;
 import javax.swing.border.Border;
+import javax.swing.event.MenuEvent;
+import javax.swing.event.MenuListener;
 import java.awt.*;
 import java.awt.event.*;
 import java.awt.image.BufferedImage;
@@ -272,6 +278,12 @@ public final class App extends JFrame implements BrushControl,
             }
         };
         addWindowListener(windowAdapter);
+        addWindowFocusListener(new WindowAdapter() {
+            @Override
+            public void windowGainedFocus(WindowEvent e) {
+                setToolSettingsIn3DView(false);
+            }
+        });
 
         // Log some information about the graphics environment
         GraphicsDevice graphicsDevice = GraphicsEnvironment.getLocalGraphicsEnvironment().getDefaultScreenDevice();
@@ -323,6 +335,7 @@ public final class App extends JFrame implements BrushControl,
             lastSavedState = lastAutosavedState = -1;
 
             setDimension(null);
+            layerSearch.clear();
 
             if (currentUndoManager != null) {
                 currentUndoManager.unregisterActions();
@@ -389,9 +402,15 @@ public final class App extends JFrame implements BrushControl,
 
             extendedBlockIdsMenuItem.setSelected(world.isExtendedBlockIds());
 
+            editorViews.load(world);
+            final EditorView editorView = editorViews.getActive();
+            final Dimension viewedDimension = (editorView.anchor != null) ? world.getDimension(editorView.anchor) : null;
             final Dimension surfaceDimension = world.getDimension(NORMAL_DETAIL);
             final Dimension masterDimension = world.getDimension(NORMAL_MASTER);
-            if ((masterDimension != null) && (surfaceDimension.getTileCount() == 0)) {
+            if (viewedDimension != null) {
+                setDimension(viewedDimension);
+                restoreView(editorView);
+            } else if ((masterDimension != null) && (surfaceDimension.getTileCount() == 0)) {
                 setDimension(masterDimension);
 
                 doLaterOnEventThread(() -> JOptionPane.showMessageDialog(App.this,
@@ -443,6 +462,10 @@ public final class App extends JFrame implements BrushControl,
         if ((world != null) && (dimension != null) && dimension.getAnchor().equals(NORMAL_DETAIL) && PullDialog.isSameWorld(world, newWorld)) {
             // Keep looking at the same place
             newWorld.getDimension(NORMAL_DETAIL).setLastViewPosition(view.getViewCentreInWorldCoords());
+        }
+        if ((world != null) && (dimension != null) && PullDialog.isSameWorld(world, newWorld)) {
+            captureView();
+            editorViews.store(newWorld);
         }
         clearWorld();
         // Not marked as saved, so that the user is asked to save it
@@ -545,10 +568,14 @@ public final class App extends JFrame implements BrushControl,
         getJMenuBar().setVisible(true);
         validate();
         repaint();
-        view.requestFocusInWindow();
-        if (threeDeeFrame != null) {
-            threeDeeFrame.setVisible(true);
+        if (get3DViewPlacement() == Placement.INSTEAD_OF_MAP) {
+            threeDeePanel.focusView();
         } else {
+            view.requestFocusInWindow();
+        }
+        if (threeDeeFrame != null) {
+            threeDeeFrame.setVisible(! threeDeeHidden);
+        } else if (threeDeePanel == null) {
             doLaterOnEventThread(this::open3DViewBesideEditor);
         }
     }
@@ -571,46 +598,575 @@ public final class App extends JFrame implements BrushControl,
     };
 
     private void show3DView() {
-        Point focusPoint = view.getViewCentreInWorldCoords();
-        if (threeDeeFrame != null) {
-            threeDeeFrame.requestFocus();
-            threeDeeFrame.moveTo(focusPoint);
+        if (dimension == null) {
+            DesktopUtils.beep();
+        } else if (get3DViewPlacement() != null) {
+            if (threeDeeFrame != null) {
+                threeDeeFrame.requestFocus();
+            }
+            threeDeePanel.focusView();
+            threeDeePanel.moveTo(view.getViewCentreInWorldCoords());
         } else {
-            logger.info("Opening 3D view");
-            threeDeeFrame = new ThreeDeeFrame(dimension, view.getColourScheme(), customBiomeManager, focusPoint);
-            threeDeeFrame.setHiddenLayers(hiddenLayers);
-            threeDeeFrame.setDefaultCloseOperation(JFrame.DO_NOTHING_ON_CLOSE);
-            threeDeeFrame.addWindowListener(new WindowAdapter() {
-                @Override
-                public void windowClosing(WindowEvent e) {
-                    // TODO not sure how this can be null, but at least one error has been reported by a user where
-                    //  it was
-                    if (threeDeeFrame != null) {
-                        threeDeeFrame.dispose();
-                        threeDeeFrame = null;
-                    }
-                }
-            });
-            threeDeeFrame.setLocationRelativeTo(App.this);
-            threeDeeFrame.setVisible(true);
+            set3DViewPlacement(getPreferred3DViewPlacement());
         }
     }
+
+    /**
+     * Show the 3D view somewhere. If it is already open it is moved there, and keeps looking at the same thing.
+     *
+     * @param placement Where to show it, or {@code null} to close it.
+     */
+    private void set3DViewPlacement(Placement placement) {
+        set3DViewPlacement(placement, false);
+    }
+
+    /**
+     * @param switchingViews Whether this is because the user went to another {@link EditorView view}. In that case the 3D view
+     *                       is hidden instead of closed, so that it doesn't have to be loaded again when the user goes back.
+     */
+    private void set3DViewPlacement(Placement placement, boolean switchingViews) {
+        if ((placement != null) && (dimension == null)) {
+            DesktopUtils.beep();
+            placement = null;
+        }
+        final Placement previousPlacement = get3DViewPlacement();
+        final boolean closeHidden = threeDeeHidden && (placement == null) && (! switchingViews);
+        if ((placement == previousPlacement) && (! closeHidden)) {
+            update3DViewActions();
+            return;
+        }
+        if (! switchingViews) {
+            editorViews.getActive().placement = placement;
+            editorViews.getActive().threeDeeState = null;
+        }
+        if (previousPlacement == Placement.BESIDE_MAP) {
+            dividerLocation = (double) workspace.getDividerLocation() / Math.max(workspace.getWidth() - workspace.getDividerSize(), 1);
+        }
+        if ((placement == null) && switchingViews) {
+            hide3DView();
+            return;
+        }
+        final boolean open = threeDeePanel == null, wasHidden = threeDeeHidden;
+        // Where it is now, even if it is hidden
+        final Placement currentPlacement = open ? null : threeDeePanel.getPlacement();
+        // Whether it can stay where it is, so that it doesn't have to be loaded again
+        final boolean inPlace = (placement != null) && (! open) && ((placement == currentPlacement) || ((placement != Placement.WINDOW) && (currentPlacement != Placement.WINDOW)));
+        if (open) {
+            logger.info("Opening 3D view");
+            threeDeePanel = new ThreeDeePanel(dimension, view.getColourScheme(), customBiomeManager, view.getViewCentreInWorldCoords(), threeDeeHost);
+            threeDeePanel.setHiddenLayers(hiddenLayers);
+        }
+
+        threeDeeHidden = false;
+        threeDeePanel.setSuspended(false);
+        threeDeePanel.setVisible(true);
+
+        if (! inPlace) {
+            if ((! open) && (placement != null)) {
+                threeDeePanel.setMoving(true);
+            }
+            // Remove it from where it is
+            if (threeDeeFrame != null) {
+                close3DFrame();
+            }
+            workspace.setRightComponent(null);
+        }
+
+        if (placement == null) {
+            threeDeePanel.dispose();
+            threeDeePanel = null;
+            threeDeeFullScreen = false;
+        } else {
+            if (! switchingViews) {
+                Preferences.userNodeForPackage(App.class).put(PREF_3D_VIEW_PLACEMENT, placement.name());
+            }
+            if (placement != currentPlacement) {
+                threeDeePanel.setPlacement(placement);
+            }
+            if (wasHidden && (! switchingViews)) {
+                // It was looking at what belongs to another view
+                threeDeePanel.moveTo(view.getViewCentreInWorldCoords());
+            }
+        }
+        mapContainer.setVisible(placement != Placement.INSTEAD_OF_MAP);
+        if (inPlace) {
+            if (threeDeeFrame != null) {
+                threeDeeHost.toolsChanged();
+                threeDeeFrame.setVisible(true);
+            }
+        } else if (placement == Placement.WINDOW) {
+            if (threeDeeToolPanel == null) {
+                threeDeeToolPanel = create3DToolPanel();
+                showToolSettings(activeOperation);
+            }
+            open3DFrame(open);
+        } else if (placement != null) {
+            workspace.setRightComponent(threeDeePanel);
+        }
+        if (threeDeePanel != null) {
+            threeDeePanel.setMoving(false);
+        }
+        workspace.revalidate();
+        validate();
+        if (placement == Placement.BESIDE_MAP) {
+            workspace.setDividerLocation((dividerLocation > 0.0) ? Math.min(dividerLocation, 0.9) : 0.5);
+            validate();
+        }
+        repaint();
+        if ((placement != null) && (placement != Placement.WINDOW)) {
+            if (open) {
+                threeDeePanel.opened();
+            }
+            if ((placement == Placement.INSTEAD_OF_MAP) && (getMouseOperation() != null)) {
+                threeDeePanel.useTools();
+            }
+            threeDeePanel.focusView();
+        } else if (placement == null) {
+            view.requestFocusInWindow();
+        }
+        update3DViewActions();
+    }
+
+    /**
+     * @param opened Whether the 3D view is new, rather than having been somewhere else before.
+     */
+    private void open3DFrame(boolean opened) {
+        threeDeeFrame = new ThreeDeeFrame(threeDeePanel, threeDeeToolPanel, new ViewTabs(editorViews, viewController), threeDeeFullScreen ? get3DFrameScreen() : null);
+        threeDeeFrame.setDefaultCloseOperation(JFrame.DO_NOTHING_ON_CLOSE);
+        threeDeeFrame.addWindowListener(new WindowAdapter() {
+            @Override
+            public void windowClosing(WindowEvent e) {
+                set3DViewPlacement(null);
+            }
+
+            @Override
+            public void windowOpened(WindowEvent e) {
+                // Otherwise it should keep looking at what it was looking at
+                if (opened && (threeDeePanel != null)) {
+                    threeDeePanel.opened();
+                }
+            }
+        });
+        threeDeeFrame.addWindowFocusListener(new WindowAdapter() {
+            @Override
+            public void windowGainedFocus(WindowEvent e) {
+                if ((threeDeeFrame != null) && threeDeeFrame.isToolPanelVisible()) {
+                    threeDeeToolPanel.updatePaints();
+                    setToolSettingsIn3DView(true);
+                }
+            }
+        });
+        threeDeePanel.setFullScreen(threeDeeFullScreen);
+        threeDeeFrame.setAlwaysOnTop(threeDeePanel.isAlwaysOnTop());
+        if (threeDeeFullScreen) {
+            // It already has the right size
+        } else if (isOnScreen(threeDeeFrameBounds)) {
+            threeDeeFrame.setBounds(threeDeeFrameBounds);
+            if (threeDeeFrameMaximised) {
+                threeDeeFrame.setExtendedState(MAXIMIZED_BOTH);
+            }
+        } else {
+            threeDeeFrame.setLocationRelativeTo(App.this);
+        }
+        threeDeeHost.toolsChanged();
+        threeDeeFrame.setVisible(true);
+    }
+
+    private void remember3DFrameBounds() {
+        if (! threeDeeFrame.isFullScreen()) {
+            threeDeeFrameBounds = threeDeeFrame.getBounds();
+            threeDeeFrameMaximised = (threeDeeFrame.getExtendedState() & MAXIMIZED_BOTH) == MAXIMIZED_BOTH;
+        }
+    }
+
+    private void close3DFrame() {
+        setToolSettingsIn3DView(false);
+        remember3DFrameBounds();
+        threeDeeFrame.setVisible(false);
+        threeDeeFrame.getContentPane().removeAll();
+        threeDeeFrame.dispose();
+        threeDeeFrame = null;
+    }
+
+    /** Get the screen that contains most of the window of the 3D view. */
+    private GraphicsConfiguration get3DFrameScreen() {
+        GraphicsConfiguration result = getGraphicsConfiguration();
+        if (threeDeeFrameBounds != null) {
+            int largest = 0;
+            for (GraphicsDevice screen: GraphicsEnvironment.getLocalGraphicsEnvironment().getScreenDevices()) {
+                final Rectangle visible = screen.getDefaultConfiguration().getBounds().intersection(threeDeeFrameBounds);
+                if ((! visible.isEmpty()) && (visible.width * visible.height > largest)) {
+                    largest = visible.width * visible.height;
+                    result = screen.getDefaultConfiguration();
+                }
+            }
+        }
+        return result;
+    }
+
+    /**
+     * Make the window of the 3D view fill the screen, without a title bar, or put it back to how it was. A window can only lose
+     * its title bar by making a new one.
+     */
+    private void toggle3DFullScreen() {
+        if ((threeDeeFrame == null) || (threeDeePanel == null) || threeDeeHidden) {
+            return;
+        }
+        final ThreeDeeFrame previousFrame = threeDeeFrame;
+        threeDeePanel.setMoving(true);
+        try {
+            remember3DFrameBounds();
+            threeDeeFullScreen = ! threeDeeFullScreen;
+            open3DFrame(false);
+        } finally {
+            threeDeePanel.setMoving(false);
+        }
+        // Not before the new one is there, so that the main window doesn't get the focus in between
+        previousFrame.setVisible(false);
+        previousFrame.getContentPane().removeAll();
+        previousFrame.dispose();
+        threeDeeFrame.toFront();
+        threeDeeFrame.requestFocus();
+        threeDeePanel.focusView();
+    }
+
+    private void hide3DView() {
+        threeDeeHidden = true;
+        threeDeePanel.setSuspended(true);
+        if (threeDeeFrame != null) {
+            setToolSettingsIn3DView(false);
+            threeDeeFrame.setVisible(false);
+        } else {
+            threeDeePanel.setVisible(false);
+        }
+        mapContainer.setVisible(true);
+        validate();
+        repaint();
+        view.requestFocusInWindow();
+        update3DViewActions();
+    }
+
+    /**
+     * Get where the 3D view is, or {@code null} if it is closed or hidden.
+     */
+    private Placement get3DViewPlacement() {
+        return ((threeDeePanel != null) && (! threeDeeHidden)) ? threeDeePanel.getPlacement() : null;
+    }
+
+    /**
+     * Indicates whether enough of a window would be visible, since a screen may have been disconnected.
+     */
+    private static boolean isOnScreen(Rectangle bounds) {
+        if (bounds != null) {
+            for (GraphicsDevice screen: GraphicsEnvironment.getLocalGraphicsEnvironment().getScreenDevices()) {
+                final Rectangle visible = screen.getDefaultConfiguration().getBounds().intersection(bounds);
+                if ((visible.width >= 100) && (visible.height >= 100)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // Views
+
+    /**
+     * Remember what the user is looking at in the current view.
+     */
+    private void captureView() {
+        if (dimension == null) {
+            return;
+        }
+        final EditorView editorView = editorViews.getActive();
+        editorView.anchor = dimension.getAnchor();
+        editorView.mapPosition = view.getViewCentreInWorldCoords();
+        editorView.mapZoom = view.getZoom();
+        editorView.placement = get3DViewPlacement();
+        editorView.threeDeeState = (editorView.placement != null) ? threeDeePanel.getViewState() : null;
+    }
+
+    private void selectView(EditorView editorView) {
+        if ((dimension == null) || (editorView == editorViews.getActive())) {
+            return;
+        }
+        captureView();
+        showView(editorView);
+    }
+
+    private void showView(EditorView editorView) {
+        editorViews.setActive(editorView);
+        if ((editorView.anchor != null) && (! editorView.anchor.equals(dimension.getAnchor())) && (world.getDimension(editorView.anchor) != null)) {
+            setDimension(world.getDimension(editorView.anchor));
+        }
+        set3DViewPlacement(editorView.placement, true);
+        restoreView(editorView);
+    }
+
+    /**
+     * Look at what the user was looking at in a view, after everything has been put in the right place.
+     */
+    private void restoreView(EditorView editorView) {
+        if ((editorView.anchor == null) || (! editorView.anchor.equals(dimension.getAnchor()))) {
+            // The dimension no longer exists
+            return;
+        }
+        if ((get3DViewPlacement() != null) && (editorView.threeDeeState != null)) {
+            threeDeePanel.setViewState(editorView.threeDeeState);
+        }
+        view.setZoom(editorView.mapZoom);
+        view.moveTo(editorView.mapPosition);
+        updateZoomLabel();
+    }
+
+    private void addView() {
+        if (dimension == null) {
+            DesktopUtils.beep();
+            return;
+        }
+        captureView();
+        // It starts with the same things, so there is nothing to change
+        editorViews.setActive(editorViews.add(editorViews.getActive()));
+        viewsChanged();
+    }
+
+    private void renameView(EditorView editorView) {
+        if (dimension == null) {
+            DesktopUtils.beep();
+            return;
+        }
+        final Window parent = ((threeDeeFrame != null) && threeDeeFrame.isActive()) ? threeDeeFrame : this;
+        final String name = EditorView.cleanName((String) JOptionPane.showInputDialog(parent, "Name of the view:", "Rename View", PLAIN_MESSAGE, null, null, editorView.name));
+        if ((name != null) && (! name.equals(editorView.name)) && editorViews.getViews().contains(editorView)) {
+            editorViews.rename(editorView, name);
+            viewsChanged();
+        }
+    }
+
+    private void closeView(EditorView editorView) {
+        final List<EditorView> views = editorViews.getViews();
+        if ((dimension == null) || (views.size() < 2)) {
+            DesktopUtils.beep();
+            return;
+        }
+        if (editorView == editorViews.getActive()) {
+            final int index = views.indexOf(editorView);
+            showView(views.get((index > 0) ? (index - 1) : 1));
+        }
+        editorViews.remove(editorView);
+        viewsChanged();
+    }
+
+    /**
+     * The map has been shifted, rotated or scaled, so that everything the views are looking at is now somewhere else.
+     */
+    void mapTransformed(List<Dimension> dimensions, CoordinateTransform transform) {
+        if ((dimension == null) || (! editorViews.isCustomised())) {
+            return;
+        }
+        captureView();
+        editorViews.transform(dimensions.stream().map(Dimension::getAnchor).collect(toSet()), transform);
+        // After the window that did it has closed and everything has been updated
+        SwingUtilities.invokeLater(() -> {
+            if (dimension != null) {
+                restoreView(editorViews.getActive());
+            }
+        });
+    }
+
+    private void switchView(int distance) {
+        final List<EditorView> views = editorViews.getViews();
+        selectView(views.get(Math.floorMod(views.indexOf(editorViews.getActive()) + distance, views.size())));
+    }
+
+    /**
+     * The user has changed the views themselves, so that the world should be saved.
+     */
+    private void viewsChanged() {
+        final boolean unchanged = (world == pulledWorld) && (world.getChangeNo() == pulledState);
+        storeViews();
+        if (unchanged) {
+            // The views are kept when the world is pulled again, so that is still possible without saving it
+            pulledState = world.getChangeNo();
+        }
+    }
+
+    private void storeViews() {
+        if ((world != null) && (dimension != null)) {
+            captureView();
+            editorViews.store(world);
+        }
+    }
+
+    private JMenu createViewsMenu() {
+        final JMenu menu = new JMenu("Tabs");
+        menu.setToolTipText("The tabs above the map, each of which remembers what you are looking at");
+        menu.add("New tab").addActionListener(e -> addView());
+        final JMenuItem renameItem = menu.add("Rename tab..."), closeItem = menu.add("Close tab");
+        renameItem.addActionListener(e -> renameView(editorViews.getActive()));
+        closeItem.addActionListener(e -> closeView(editorViews.getActive()));
+        menu.addSeparator();
+        final JMenuItem nextItem = menu.add("Next tab"), previousItem = menu.add("Previous tab");
+        nextItem.setAccelerator(getKeyStroke(VK_PAGE_DOWN, PLATFORM_COMMAND_MASK));
+        nextItem.addActionListener(e -> switchView(1));
+        previousItem.setAccelerator(getKeyStroke(VK_PAGE_UP, PLATFORM_COMMAND_MASK));
+        previousItem.addActionListener(e -> switchView(-1));
+        return menu;
+    }
+
+    private final EditorViews editorViews = new EditorViews();
+    private final ViewTabs.Controller viewController = new ViewTabs.Controller() {
+        @Override
+        public void selectView(EditorView editorView) {
+            App.this.selectView(editorView);
+        }
+
+        @Override
+        public void addView() {
+            App.this.addView();
+        }
+
+        @Override
+        public void renameView(EditorView editorView) {
+            App.this.renameView(editorView);
+        }
+
+        @Override
+        public void moveView(EditorView editorView, int distance) {
+            editorViews.move(editorView, distance);
+            viewsChanged();
+        }
+
+        @Override
+        public void closeView(EditorView editorView) {
+            App.this.closeView(editorView);
+        }
+    };
+
+    /** The user has selected a tool, which can only be used in the 3D view if the map is not visible. */
+    private void toolSelected() {
+        if (get3DViewPlacement() == Placement.INSTEAD_OF_MAP) {
+            threeDeePanel.useTools();
+            threeDeePanel.focusView();
+        }
+    }
+
+    private void update3DViewActions() {
+        final Placement placement = get3DViewPlacement();
+        threeDeeActions.forEach((actionPlacement, action) -> action.putValue(Action.SELECTED_KEY, actionPlacement == placement));
+    }
+
+    private Placement getPreferred3DViewPlacement() {
+        try {
+            return Placement.valueOf(Preferences.userNodeForPackage(App.class).get(PREF_3D_VIEW_PLACEMENT, Placement.WINDOW.name()));
+        } catch (IllegalArgumentException e) {
+            return Placement.WINDOW;
+        }
+    }
+
+    /**
+     * Create an action that shows the 3D view somewhere, or closes it if it is already there.
+     */
+    private Action create3DViewAction(Placement placement, String name, String description, String icon) {
+        final Action action = new AbstractAction(name, loadScaledIcon(icon)) {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                set3DViewPlacement((get3DViewPlacement() == placement) ? null : placement);
+            }
+        };
+        action.putValue(Action.SHORT_DESCRIPTION, description);
+        action.putValue(Action.SELECTED_KEY, false);
+        return action;
+    }
+
+    private ThreeDeeToolPanel create3DToolPanel() {
+        final JPanel tools = new JPanel(new GridBagLayout());
+        for (ToolGroup group: toolGroups) {
+            addToolGroup(tools, group.title, group.columns, Arrays.stream(group.buttons).map(ThreeDeeToolPanel::link).toArray(AbstractButton[]::new));
+        }
+        final ThreeDeeToolPanel panel = new ThreeDeeToolPanel(this, tools, Collections.list(brushButtonGroup.getElements()), paintButtonGroup, levelSlider, brushRotationSlider);
+        panel.setRadius(radius);
+        return panel;
+    }
+
+    /**
+     * Show the settings of the tool in the window of the 3D view instead of this one, or the other way around. They can only
+     * be in one place at a time.
+     */
+    private void setToolSettingsIn3DView(boolean toolSettingsIn3DView) {
+        if (toolSettingsIn3DView != this.toolSettingsIn3DView) {
+            this.toolSettingsIn3DView = toolSettingsIn3DView;
+            showToolSettings(activeOperation);
+        }
+    }
+
+    private final ThreeDeePanel.Host threeDeeHost = new ThreeDeePanel.Host() {
+        @Override
+        public void setPlacement(Placement placement) {
+            set3DViewPlacement(placement);
+        }
+
+        @Override
+        public void toggleFullScreen() {
+            toggle3DFullScreen();
+        }
+
+        @Override
+        public void toolsChanged() {
+            if ((threeDeeFrame != null) && (threeDeePanel != null)) {
+                final boolean visible = threeDeePanel.isUsingTools() && isToolPanelEnabled();
+                threeDeeFrame.setToolPanelVisible(visible);
+                setToolSettingsIn3DView(visible && threeDeeFrame.isFocused());
+            }
+        }
+
+        @Override
+        public boolean isToolPanelEnabled() {
+            return Preferences.userNodeForPackage(App.class).getBoolean(PREF_3D_TOOL_PANEL, true);
+        }
+
+        @Override
+        public void setToolPanelEnabled(boolean toolPanelEnabled) {
+            Preferences.userNodeForPackage(App.class).putBoolean(PREF_3D_TOOL_PANEL, toolPanelEnabled);
+            toolsChanged();
+        }
+
+        @Override
+        public void switchView(int distance) {
+            App.this.switchView(distance);
+        }
+    };
 
     private boolean isOpen3DViewWithWorld() {
         return Preferences.userNodeForPackage(App.class).getBoolean(PREF_OPEN_3D_VIEW, true);
     }
 
     /**
-     * Opens the 3D preview along the right hand side of the main window, leaving the 2D editor usable.
+     * Opens the 3D view where it was the last time. If that is in its own window, put it along the right hand side of the main
+     * window, leaving the 2D editor usable.
      */
     private void open3DViewBesideEditor() {
-        if ((dimension == null) || (threeDeeFrame != null) || startScreenVisible || (! isOpen3DViewWithWorld())) {
+        if ((dimension == null) || (threeDeePanel != null) || startScreenVisible || (! isOpen3DViewWithWorld())) {
             return;
         }
-        show3DView();
-        final Rectangle bounds = getBounds();
-        final int width = bounds.width * 2 / 5;
-        threeDeeFrame.setBounds(bounds.x + bounds.width - width, bounds.y, width, bounds.height);
+        final EditorView editorView = editorViews.getActive();
+        if (editorViews.isCustomised() && (editorView.anchor != null)) {
+            // Restore what the user was looking at in the view
+            if (editorView.placement == null) {
+                return;
+            }
+            final ThreeDeePanel.ViewState state = editorView.threeDeeState;
+            set3DViewPlacement(editorView.placement, true);
+            if ((state != null) && editorView.anchor.equals(dimension.getAnchor())) {
+                threeDeePanel.setViewState(state);
+            }
+        } else {
+            show3DView();
+        }
+        if ((threeDeeFrame != null) && (threeDeeFrameBounds == null)) {
+            final Rectangle bounds = getBounds();
+            final int width = bounds.width * 2 / 5;
+            threeDeeFrame.setBounds(bounds.x + bounds.width - width, bounds.y, width, bounds.height);
+        }
     }
 
     public Dimension getDimension() {
@@ -749,6 +1305,7 @@ public final class App extends JFrame implements BrushControl,
                 view.setBackgroundDimension(null, -1, null);
             }
             view.moveTo(dimension.getLastViewPosition());
+            viewTabs.setVisible(true);
 
             configureForPlatform();
             currentUndoManager = undoManagers.get(anchor);
@@ -769,8 +1326,8 @@ public final class App extends JFrame implements BrushControl,
                 currentUndoManager.registerActions(ACTION_UNDO, ACTION_REDO);
             }
             dimension.armSavePoint();
-            if (threeDeeFrame != null) {
-                threeDeeFrame.setDimension(dimension);
+            if (threeDeePanel != null) {
+                threeDeePanel.setDimension(dimension);
             }
                 
             // Add the custom object layers from the world
@@ -884,10 +1441,9 @@ public final class App extends JFrame implements BrushControl,
             ACTION_OVERLAYS.setSelected(false);
             
             // Close the 3D view
-            if (threeDeeFrame != null) {
-                threeDeeFrame.dispose();
-                threeDeeFrame = null;
-            }
+            set3DViewPlacement(null);
+            viewTabs.setVisible(false);
+            editorViews.load(null);
 
             // Clear status bar
             locationLabel.setText(strings.getString("location-"));
@@ -1019,6 +1575,9 @@ public final class App extends JFrame implements BrushControl,
     }
 
     private void updateRadiusLabel() {
+        if (threeDeeToolPanel != null) {
+            threeDeeToolPanel.setRadius(radius);
+        }
         if ((dimension != null) && (activeOperation instanceof BrushOperation)) {
             final float scale = dimension.getScale();
             setTextIfDifferent(radiusLabel, MessageFormat.format(strings.getString("radius.0"), round(radius * scale)));
@@ -1351,8 +1910,8 @@ public final class App extends JFrame implements BrushControl,
         dialog.setVisible(true);
         if (! dialog.isCancelled()) {
             view.refreshTiles();
-            if (threeDeeFrame != null) {
-                threeDeeFrame.refresh(false);
+            if (threeDeePanel != null) {
+                threeDeePanel.refresh(false);
             }
             brushOptions.setMinHeight(dimension.getMinHeight());
             brushOptions.setMaxHeight(dimension.getMaxHeight());
@@ -1375,8 +1934,8 @@ public final class App extends JFrame implements BrushControl,
             dialog.setVisible(true);
             if (! dialog.isCancelled()) {
                 currentUndoManager.armSavePoint();
-                if (threeDeeFrame != null) {
-                    threeDeeFrame.refresh(true);
+                if (threeDeePanel != null) {
+                    threeDeePanel.refresh(true);
                 }
             }
         } finally {
@@ -1397,8 +1956,8 @@ public final class App extends JFrame implements BrushControl,
             dialog.setVisible(true);
             if (! dialog.isCancelled()) {
                 currentUndoManager.armSavePoint();
-                if (threeDeeFrame != null) {
-                    threeDeeFrame.refresh(true);
+                if (threeDeePanel != null) {
+                    threeDeePanel.refresh(true);
                 }
             }
         } finally {
@@ -1419,8 +1978,8 @@ public final class App extends JFrame implements BrushControl,
             dialog.setVisible(true);
             if (! dialog.isCancelled()) {
                 currentUndoManager.armSavePoint();
-                if (threeDeeFrame != null) {
-                    threeDeeFrame.refresh(true);
+                if (threeDeePanel != null) {
+                    threeDeePanel.refresh(true);
                 }
             }
         } finally {
@@ -1477,8 +2036,8 @@ public final class App extends JFrame implements BrushControl,
     }
 
     void reset3DViewAlwaysOnTop() {
-        if (threeDeeFrame != null) {
-            threeDeeFrame.resetAlwaysOnTop();
+        if (threeDeePanel != null) {
+            threeDeePanel.resetAlwaysOnTop();
         }
     }
 
@@ -1741,8 +2300,8 @@ public final class App extends JFrame implements BrushControl,
             customMaterialButtons[customMaterialIndex].setIcon(new ImageIcon(material.getIcon(selectedColourScheme)));
             customMaterialButtons[customMaterialIndex].setToolTipText(MessageFormat.format(strings.getString("customMaterial.0.right.click.to.change"), material));
             view.refreshTiles();
-            if (threeDeeFrame != null) {
-                threeDeeFrame.refresh(false);
+            if (threeDeePanel != null) {
+                threeDeePanel.refresh(false);
             }
             return true;
         }
@@ -1959,6 +2518,7 @@ public final class App extends JFrame implements BrushControl,
 
     public void selectPaintOnMap(Set<PaintType> paintTypes, SelectionListener selectionListener) {
         mapSelectionController.selectPaintOnMap(paintTypes, selectionListener);
+        toolSelected();
     }
 
     public void cancelPaintSelection() {
@@ -2099,7 +2659,7 @@ public final class App extends JFrame implements BrushControl,
         Terrain.setCustomMaterial(index, customMaterial);
 
         if (customTerrainPanel == null) {
-            dockingManager.addFrame(new DockableFrameBuilder(createCustomTerrainPanel(), "Custom Terrain", DOCK_SIDE_WEST, 3).withId("customTerrain").scrollable().build());
+            dockingManager.addFrame(new DockableFrameBuilder(createCustomTerrainPanel(), "Custom Terrain", DOCK_SIDE_WEST, 2).withId("customTerrain").scrollable().build());
         }
 
         JToggleButton newButton = createTerrainButton(Terrain.getCustomTerrain(index));
@@ -2502,6 +3062,7 @@ public final class App extends JFrame implements BrushControl,
             if (dimension != null) {
                 this.dimension.setLastViewPosition(view.getViewCentreInWorldCoords());
             }
+            storeViews();
 
             final Configuration config = Configuration.getInstance();
             ProgressDialog.executeTask(this, new ProgressTask<java.lang.Void>() {
@@ -2671,6 +3232,7 @@ public final class App extends JFrame implements BrushControl,
             if (dimension != null) {
                 this.dimension.setLastViewPosition(view.getViewCentreInWorldCoords());
             }
+            storeViews();
 
             ProgressDialog.executeTask(this, new ProgressTask<java.lang.Void>() {
                 @Override
@@ -2937,7 +3499,21 @@ public final class App extends JFrame implements BrushControl,
         JPanel contentContainer = new JPanel(new BorderLayout());
         editorPane.add(contentContainer, BorderLayout.CENTER);
         dockingManager = new DockingManager(contentContainer);
-        contentContainer.add(viewContainer, BorderLayout.CENTER);
+        mapContainer = viewContainer;
+        workspace = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT, viewContainer, null);
+        workspace.setBorder(null);
+        workspace.setResizeWeight(0.5);
+        // Neither should be able to keep the other one from becoming larger
+        viewContainer.setMinimumSize(new java.awt.Dimension(0, 0));
+        viewTabs = new ViewTabs(editorViews, viewController);
+        viewTabs.setVisible(false);
+        final JPanel workspaceContainer = new JPanel(new BorderLayout());
+        workspaceContainer.add(viewTabs, BorderLayout.NORTH);
+        workspaceContainer.add(workspace, BorderLayout.CENTER);
+        contentContainer.add(workspaceContainer, BorderLayout.CENTER);
+        threeDeeActions.put(Placement.BESIDE_MAP, create3DViewAction(Placement.BESIDE_MAP, "3D view next to the map", "Show the 3D view next to the map, or close it", "view_beside"));
+        threeDeeActions.put(Placement.INSTEAD_OF_MAP, create3DViewAction(Placement.INSTEAD_OF_MAP, "3D view instead of the map", "Show the 3D view instead of the map, or go back to the map", "view_instead"));
+        threeDeeActions.put(Placement.WINDOW, create3DViewAction(Placement.WINDOW, "3D view in its own window", "Show the 3D view in its own window, or close it", "undock"));
 
         setJMenuBar(createMenuBar());
         
@@ -2949,16 +3525,20 @@ public final class App extends JFrame implements BrushControl,
 
         dockingManager.addFrame(new DockableFrameBuilder(createToolPanel(), "Tools", DOCK_SIDE_WEST, 1).build());
 
-        dockingManager.addFrame(new DockableFrameBuilder(createToolSettingsPanel(), "Tool Settings", DOCK_SIDE_WEST, 2).expand().scrollable().build());
+        dockingManager.addFrame(new DockableFrameBuilder(createToolSettingsPanel(), "Tool Settings", DOCK_SIDE_EAST, 2).expand().scrollable().build());
 
-        dockingManager.addFrame(new DockableFrameBuilder(createLayerPanel(), "Layers", DOCK_SIDE_WEST, 3).build());
+        layerSearch = new LayerSearch(() -> customLayerController.paletteManager.getPalettes(), layer -> {
+            dockingManager.activateFrame(customLayerController.paletteManager.getPaletteContaining(layer).getDockableFrame().getKey());
+            customLayerController.paletteManager.activate(layer);
+        });
+        dockingManager.addFrame(new DockableFrameBuilder(createLayerPanel(), "Layers", DOCK_SIDE_WEST, 2).withHeader(layerSearch).build());
 
-        dockingManager.addFrame(new DockableFrameBuilder(createTerrainPanel(), "Terrain", DOCK_SIDE_WEST, 3).build());
+        dockingManager.addFrame(new DockableFrameBuilder(createTerrainPanel(), "Terrain", DOCK_SIDE_WEST, 2).build());
 
-        biomesPanelFrame = new DockableFrameBuilder(createBiomesPanelContainer(), "Biomes", DOCK_SIDE_WEST, 3).scrollable().build();
+        biomesPanelFrame = new DockableFrameBuilder(createBiomesPanelContainer(), "Biomes", DOCK_SIDE_WEST, 2).scrollable().build();
         dockingManager.addFrame(biomesPanelFrame);
 
-        dockingManager.addFrame(new DockableFrameBuilder(createAnnotationsPanel(), "Annotations", DOCK_SIDE_WEST, 3).build());
+        dockingManager.addFrame(new DockableFrameBuilder(createAnnotationsPanel(), "Annotations", DOCK_SIDE_WEST, 2).build());
 
         dockingManager.addFrame(new DockableFrameBuilder(createBrushPanel(), "Brushes", DOCK_SIDE_EAST, 1).build());
 
@@ -2972,10 +3552,10 @@ public final class App extends JFrame implements BrushControl,
             dockingManager.addFrame(new DockableFrameBuilder(createCustomBrushPanel(entry.getKey(), entry.getValue()), entry.getKey(), DOCK_SIDE_EAST, 1).withId("customBrushes." + entry.getKey()).scrollable().build());
         }
         
-        dockingManager.addFrame(new DockableFrameBuilder(createBrushSettingsPanel(), "Brush Settings", DOCK_SIDE_EAST, 2).withId("brushSettings").build());
+        dockingManager.addFrame(new DockableFrameBuilder(createBrushSettingsPanel(), "Brush Settings", DOCK_SIDE_EAST, 3).withId("brushSettings").build());
 
         infoPanel = createInfoPanel();
-        dockingManager.addFrame(new DockableFrameBuilder(infoPanel, "Info", DOCK_SIDE_EAST, 2).withId("infoPanel").expand().withIcon(loadScaledIcon("information")).build());
+        dockingManager.addFrame(new DockableFrameBuilder(infoPanel, "Info", DOCK_SIDE_EAST, 3).withId("infoPanel").expand().withIcon(loadScaledIcon("information")).build());
 
         MouseAdapter viewListener = new MouseAdapter() {
             @Override
@@ -3220,8 +3800,8 @@ public final class App extends JFrame implements BrushControl,
 
             @Override
             public void tilesUpdated(Set<Point> tiles) {
-                if (threeDeeFrame != null) {
-                    threeDeeFrame.refresh(tiles);
+                if (threeDeePanel != null) {
+                    threeDeePanel.refresh(tiles);
                 }
             }
         });
@@ -3315,24 +3895,13 @@ public final class App extends JFrame implements BrushControl,
     /**
      * Create a layout for a grid of buttons, with space between the buttons if the theme calls for it.
      */
-    private static GridLayout createButtonGridLayout(int columns) {
+    static GridLayout createButtonGridLayout(int columns) {
         final int gap = AxiomLaf.isActive() ? Math.round(3 * getUIScale()) : 0;
         return new GridLayout(0, columns, gap, gap);
     }
 
     private JPanel createToolPanel() {
-        JPanel toolPanel = new JPanel();
-        final int columns = AxiomLaf.isActive() ? 6 : 4;
-        toolPanel.setLayout(createButtonGridLayout(columns));
         // TODO: use function keys as accelerators?
-        toolPanel.add(createButtonForOperation(new SprayPaint(view), 'r'));
-        toolPanel.add(createButtonForOperation(new Pencil(view), 'p'));
-        toolPanel.add(createButtonForOperation(new Fill(view), 'l'));
-        toolPanel.add(createButtonForOperation(new Text(view), 'x'));
-
-        toolPanel.add(createButtonForOperation(new Flood(view, false), 'f'));
-        toolPanel.add(createButtonForOperation(new Flood(view, true)));
-        toolPanel.add(createButtonForOperation(new Sponge(view)));
         eyedropperToggleButton = new JToggleButton(loadScaledIcon("eyedropper"));
         eyedropperToggleButton.setMnemonic('y');
         eyedropperToggleButton.setMargin(App.BUTTON_INSETS);
@@ -3346,7 +3915,7 @@ public final class App extends JFrame implements BrushControl,
                 DesktopUtils.beep();
                 return;
             }
-            mapSelectionController.selectPaintOnMap(null, new SelectionListener() {
+            selectPaintOnMap(null, new SelectionListener() {
                 @Override
                 public void terrainSelected(Terrain terrain) {
                     eyedropperToggleButton.setSelected(false);
@@ -3370,34 +3939,14 @@ public final class App extends JFrame implements BrushControl,
         });
         eyedropperToggleButton.setToolTipText("Eyedropper: Select a paint from the map (Alt+y)");
         eyedropperToggleButton.putClientProperty(KEY_HELP_KEY, "Operation/Eyedropper");
-        toolPanel.add(eyedropperToggleButton);
-
-        toolPanel.add(createButtonForOperation(new Height(view), 'h'));
-        toolPanel.add(createButtonForOperation(new Flatten(view), 'a'));
-        toolPanel.add(createButtonForOperation(new Smooth(view), 's'));
-        // Disabled because it does not work well enough yet
-//        toolPanel.add(createButtonForOperation(new Roughen(view)));
-        toolPanel.add(createButtonForOperation(new RaiseMountain(view), 'm'));
-
-//        toolPanel.add(createButtonForOperation(new Erode(view, this, mapDragControl), 'm'));
-        toolPanel.add(createButtonForOperation(new SetSpawnPoint(view)));
-        final JButton button = new JButton(loadScaledIcon("globals"));
-        button.setMargin(App.BUTTON_INSETS);
-        button.addActionListener(e -> showGlobalOperations());
-        button.setToolTipText(strings.getString("global.operations.fill.or.clear.the.world.with.a.terrain.biome.or.layer"));
-        button.putClientProperty(KEY_HELP_KEY, "Operation/GlobalOperations");
-        toolPanel.add(button);
-        toolPanel.add(createButtonForOperation(new RaiseRotatedPyramid(view)));
-        toolPanel.add(createButtonForOperation(new RaisePyramid(view)));
-        toolPanel.add(createButtonForOperation(new Extrude(view)));
-        toolPanel.add(createButtonForOperation(new FillHole(view)));
-        toolPanel.add(createButtonForOperation(new Slope(view)));
-        toolPanel.add(createButtonForOperation(new EditBuilds(view)));
+        final JButton globalOperationsButton = new JButton(loadScaledIcon("globals"));
+        globalOperationsButton.setMargin(App.BUTTON_INSETS);
+        globalOperationsButton.addActionListener(e -> showGlobalOperations());
+        globalOperationsButton.setToolTipText(strings.getString("global.operations.fill.or.clear.the.world.with.a.terrain.biome.or.layer"));
+        globalOperationsButton.putClientProperty(KEY_HELP_KEY, "Operation/GlobalOperations");
 
         final AbstractButton copySelectionButton = createButtonForOperation(new CopySelectionOperation(view));
         copySelectionButton.setEnabled(selectionState.getValue());
-        toolPanel.add(createButtonForOperation(new EditSelectionOperation(view, selectionState)));
-        toolPanel.add(copySelectionButton);
         final JButton clearSelectionButton = new JButton(loadScaledIcon("clear_selection"));
         clearSelectionButton.setEnabled(selectionState.getValue());
         clearSelectionButton.setMargin(App.BUTTON_INSETS);
@@ -3429,60 +3978,169 @@ public final class App extends JFrame implements BrushControl,
             clearSelectionButton.setEnabled((boolean) selectionMayBePresent);
         });
         clearSelectionButton.putClientProperty(KEY_HELP_KEY, "Operation/ClearSelection");
-        toolPanel.add(clearSelectionButton);
 
-        while ((toolPanel.getComponentCount() % columns) != 0) {
-            toolPanel.add(Box.createGlue());
-        }
-        for (Operation operation: operations) {
-            operation.setView(view);
-            toolPanel.add(createButtonForOperation(operation));
+        final JPanel toolPanel = new JPanel(new GridBagLayout());
+        final int margin = Math.round(2 * getUIScale());
+        toolPanel.setBorder(BorderFactory.createEmptyBorder(0, margin, 0, margin));
+        addToolGroup("Paint", TOOL_COLUMNS,
+                createButtonForOperation(new SprayPaint(view), 'r'),
+                createButtonForOperation(new Pencil(view), 'p'),
+                createButtonForOperation(new Fill(view), 'l'),
+                createButtonForOperation(new Text(view), 'x'),
+                eyedropperToggleButton,
+                globalOperationsButton);
+        // Roughen and Erode are disabled because they do not work well enough yet
+        addToolGroup("Shape", TOOL_COLUMNS,
+                createButtonForOperation(new Height(view), 'h'),
+                createButtonForOperation(new Flatten(view), 'a'),
+                createButtonForOperation(new Smooth(view), 's'),
+                createButtonForOperation(new RaiseMountain(view), 'm'),
+                createButtonForOperation(new RaisePyramid(view)),
+                createButtonForOperation(new RaiseRotatedPyramid(view)),
+                createButtonForOperation(new Extrude(view)),
+                createButtonForOperation(new FillHole(view)),
+                createButtonForOperation(new Slope(view)));
+        addToolGroup("Water", TOOL_COLUMNS / 2,
+                createButtonForOperation(new Flood(view, false), 'f'),
+                createButtonForOperation(new Flood(view, true)),
+                createButtonForOperation(new Sponge(view)));
+        addToolGroup("Selection", TOOL_COLUMNS / 2,
+                createButtonForOperation(new EditSelectionOperation(view, selectionState)),
+                copySelectionButton,
+                clearSelectionButton);
+        addToolGroup("World", TOOL_COLUMNS,
+                createButtonForOperation(new EditBuilds(view)),
+                createButtonForOperation(new SetSpawnPoint(view)));
+        if (! operations.isEmpty()) {
+            final List<AbstractButton> buttons = new ArrayList<>();
+            for (Operation operation: operations) {
+                operation.setView(view);
+                buttons.add(createButtonForOperation(operation));
+            }
+            addToolGroup("Plugins", TOOL_COLUMNS, buttons.toArray(new AbstractButton[0]));
         }
 
+        for (ToolGroup group: toolGroups) {
+            addToolGroup(toolPanel, group.title, group.columns, group.buttons);
+        }
         return toolPanel;
+    }
+
+    private void addToolGroup(String title, int columns, AbstractButton... buttons) {
+        toolGroups.add(new ToolGroup(title, columns, buttons));
+    }
+
+    /**
+     * Create a panel with a title above something.
+     */
+    static JPanel createGroup(String title, Component component) {
+        final JLabel titleLabel = new SectionTitle(title);
+        final JPanel group = new JPanel(new BorderLayout(0, Math.round(2 * getUIScale())));
+        group.add(titleLabel, BorderLayout.NORTH);
+        group.add(component, BorderLayout.CENTER);
+        return group;
+    }
+
+    /**
+     * Add tools with a title above them.
+     *
+     * @param columns The width of the group. Groups which are half as wide as the panel are placed next to each other.
+     */
+    private static void addToolGroup(JPanel toolPanel, String title, int columns, AbstractButton... buttons) {
+        final int gap = Math.round(3 * getUIScale());
+        final JPanel buttonPanel = new JPanel(createButtonGridLayout(columns));
+        for (AbstractButton button: buttons) {
+            buttonPanel.add(button);
+        }
+        for (int i = buttons.length; i < columns; i++) {
+            buttonPanel.add(Box.createGlue());
+        }
+        final JPanel group = createGroup(title, buttonPanel);
+
+        // Find the first free place
+        int column = 0, row = 0;
+        if (toolPanel.getComponentCount() > 0) {
+            final GridBagConstraints previous = ((GridBagLayout) toolPanel.getLayout()).getConstraints(toolPanel.getComponent(toolPanel.getComponentCount() - 1));
+            column = previous.gridx + previous.gridwidth;
+            row = previous.gridy;
+            if (column + columns > TOOL_COLUMNS) {
+                column = 0;
+                row++;
+            }
+        }
+        final GridBagConstraints constraints = new GridBagConstraints();
+        constraints.gridx = column;
+        constraints.gridy = row;
+        constraints.gridwidth = columns;
+        constraints.weightx = columns;
+        constraints.fill = HORIZONTAL;
+        constraints.anchor = GridBagConstraints.FIRST_LINE_START;
+        constraints.insets = new Insets(gap, (column > 0) ? gap : 0, 0, 0);
+        toolPanel.add(group, constraints);
     }
 
     private JPanel createToolSettingsPanel() {
         toolSettingsPanel = new JPanel(new BorderLayout());
+        showToolSettings(null);
         return toolSettingsPanel;
     }
-    
+
+    /**
+     * Show the settings of a tool.
+     *
+     * @param operation The tool, or {@code null} if none is selected.
+     */
+    private void showToolSettings(Operation operation) {
+        final JPanel panel = toolSettingsIn3DView ? threeDeeToolPanel.getToolSettingsPanel() : toolSettingsPanel;
+        if (threeDeeToolPanel != null) {
+            final JPanel otherPanel = toolSettingsIn3DView ? toolSettingsPanel : threeDeeToolPanel.getToolSettingsPanel();
+            showToolSettings(otherPanel, null, "Click in this window to see the settings of the tool");
+        }
+        showToolSettings(panel, (operation != null) ? operation.getOptionsPanel() : null, (operation != null) ? (operation.getName() + " has no settings of its own") : "Select a tool to see its settings");
+    }
+
+    private static void showToolSettings(JPanel panel, JPanel optionsPanel, String message) {
+        panel.removeAll();
+        if (optionsPanel != null) {
+            panel.add(optionsPanel, BorderLayout.CENTER);
+        } else {
+            final JLabel label = new JLabel(message);
+            label.setEnabled(false);
+            label.setBorder(BorderFactory.createEmptyBorder(3, 3, 3, 3));
+            panel.add(label, BorderLayout.NORTH);
+        }
+        panel.revalidate();
+        panel.repaint();
+    }
+
+    private void addLayerRow(JPanel layerPanel, GridBagConstraints constraints, Layer layer, List<Component> components) {
+        LayoutUtils.addRowOfComponents(layerPanel, constraints, components);
+        layerSearch.addRow(layer.getName(), components);
+    }
+
     private JPanel createLayerPanel() {
         final JPanel layerPanel = new JPanel();
         layerPanel.setLayout(new GridBagLayout());
         GridBagConstraints constraints = new GridBagConstraints();
         constraints.insets = new Insets(1, 1, 1, 1);
 
-        JideLabel label = new JideLabel("Show");
-        label.setOrientation(SwingConstants.VERTICAL);
-        label.setClockwise(false);
-        label.setMinimumSize(label.getPreferredSize());
-        constraints.anchor = GridBagConstraints.SOUTH;
-        layerPanel.add(label, constraints);
-        label = new JideLabel("Solo");
-        label.setOrientation(SwingConstants.VERTICAL);
-        label.setClockwise(false);
-        label.setMinimumSize(label.getPreferredSize());
-        layerPanel.add(label, constraints);
-        constraints.gridwidth = GridBagConstraints.REMAINDER;
-        constraints.weightx = 1.0;
-        layerPanel.add(new JLabel(), constraints);
-        
         Configuration config = Configuration.getInstance();
         constraints.anchor = GridBagConstraints.WEST;
         constraints.weightx = 0.0;
+        constraints.fill = HORIZONTAL;
         List<Component> terrainComponents = createTerrainDropDown();
         terrainSoloCheckBox = (JCheckBox) terrainComponents.get(1);
         terrainModeComboBox = (JComboBox<TerrainMode>) terrainComponents.get(2);
-        LayoutUtils.addRowOfComponents(layerPanel, constraints, terrainComponents);
-        LayoutUtils.addRowOfComponents(layerPanel, constraints, createLayerButton(FLUIDS_AS_LAYER, (char) 0, false, false));
+        addLayerRow(layerPanel, constraints, TERRAIN_AS_LAYER, terrainComponents);
+        addLayerRow(layerPanel, constraints, FLUIDS_AS_LAYER, createLayerButton(FLUIDS_AS_LAYER, (char) 0, false, false));
         for (Layer layer: layers) {
-            LayoutUtils.addRowOfComponents(layerPanel, constraints, createLayerButton(layer, layer.getMnemonic()));
+            addLayerRow(layerPanel, constraints, layer, createLayerButton(layer, layer.getMnemonic()));
         }
         if (! config.isEasyMode()) {
-            LayoutUtils.addRowOfComponents(layerPanel, constraints, createLayerButton(Populate.INSTANCE, 'p'));
+            addLayerRow(layerPanel, constraints, Populate.INSTANCE, createLayerButton(Populate.INSTANCE, 'p'));
         }
-        LayoutUtils.addRowOfComponents(layerPanel, constraints, createLayerButton(ReadOnly.INSTANCE, 'o'));
+        addLayerRow(layerPanel, constraints, ReadOnly.INSTANCE, createLayerButton(ReadOnly.INSTANCE, 'o'));
+        LayoutUtils.addRowOfComponents(layerPanel, constraints, Collections.singletonList(layerSearch.getOtherLayers()));
 
         final JButton addLayerButton = new JButton(loadScaledIcon("plus"));
         addLayerButton.setToolTipText(strings.getString("add.a.custom.layer"));
@@ -3500,6 +4158,7 @@ public final class App extends JFrame implements BrushControl,
             }
         });
         JPanel spacer = new JPanel();
+        constraints.fill = GridBagConstraints.NONE;
         constraints.gridwidth = 1;
         constraints.weightx = 0.0;
         layerPanel.add(spacer, constraints);
@@ -3508,6 +4167,8 @@ public final class App extends JFrame implements BrushControl,
         constraints.gridwidth = GridBagConstraints.REMAINDER;
         constraints.weightx = 1.0;
         layerPanel.add(addLayerButton, constraints);
+        // Not while searching
+        layerSearch.addRow("", Collections.singletonList(addLayerButton));
 
         layerPanel.putClientProperty(KEY_ICON, ICON_LAYERS);
 
@@ -3705,6 +4366,7 @@ public final class App extends JFrame implements BrushControl,
             button.putClientProperty(KEY_PAINT_ID, createDiscreteLayerPaintId(Annotations.INSTANCE, layerValue));
             colourGrid.add(button);
         }
+        constraints.weightx = 1.0;
         layerPanel.add(colourGrid, constraints);
 
         layerControls.put(Annotations.INSTANCE, new LayerControls(Annotations.INSTANCE, checkBox, soloCheckBox));
@@ -3860,7 +4522,7 @@ public final class App extends JFrame implements BrushControl,
     private JPanel createBrushPanel() {
         JPanel optionsPanel = new JPanel();
         optionsPanel.setLayout(new GridBagLayout());
-        JPanel brushPanel = new JPanel(createButtonGridLayout(3));
+        JPanel brushPanel = new JPanel(createButtonGridLayout(BRUSH_COLUMNS));
         brushPanel.add(createBrushButton(SymmetricBrush.SPIKE_CIRCLE));
         brushPanel.add(createBrushButton(SymmetricBrush.SPIKE_SQUARE));
         brushPanel.add(createBrushButton(new BitmapBrush(App.class.getResourceAsStream("resources/brush_noise.png"), strings.getString("noise"))));
@@ -3895,7 +4557,7 @@ public final class App extends JFrame implements BrushControl,
     private JPanel createCustomBrushPanel(String title, BrushGroup brushGroup) {
         JPanel customBrushesPanel = new JPanel();
         customBrushesPanel.setLayout(new GridBagLayout());
-        JPanel customBrushPanel = new JPanel(createButtonGridLayout(3));
+        JPanel customBrushPanel = new JPanel(createButtonGridLayout(BRUSH_COLUMNS));
         for (Brush customBrush: brushGroup.brushes) {
             customBrushPanel.add(createBrushButton(customBrush));
         }
@@ -3998,7 +4660,13 @@ public final class App extends JFrame implements BrushControl,
         
         constraints.fill = GridBagConstraints.NONE;
         constraints.insets = new Insets(3, 1, 1, 1);
-        brushSettingsPanel.add(new JLabel("Where to paint (nothing ticked = everywhere)"), constraints);
+        final JLabel whereLabel = new JLabel("Where to paint");
+        whereLabel.setToolTipText("If nothing is ticked, you can paint everywhere");
+        brushSettingsPanel.add(whereLabel, constraints);
+        final JLabel everywhereLabel = new JLabel("Tick nothing to paint everywhere");
+        everywhereLabel.setEnabled(false);
+        constraints.insets = new Insets(0, 1, 1, 1);
+        brushSettingsPanel.add(everywhereLabel, constraints);
         
         constraints.insets = new Insets(1, 1, 1, 1);
         brushSettingsPanel.add(brushOptions, constraints);
@@ -4465,6 +5133,11 @@ public final class App extends JFrame implements BrushControl,
         }
         menu.add(colourSchemeMenu);
 
+        mapDisplayIconsMenuItem = new JCheckBoxMenuItem("Map display icons in the top bar");
+        mapDisplayIconsMenuItem.setToolTipText("Show an icon for the grid, contours, image overlays, distances and light, instead of one button with a menu");
+        mapDisplayIconsMenuItem.addActionListener(e -> setMapDisplayIconsVisible(mapDisplayIconsMenuItem.isSelected()));
+        menu.add(mapDisplayIconsMenuItem);
+
         menuItem = new JMenuItem(strings.getString("configure.view") + "...");
         menuItem.addActionListener(e -> {
             if (dimension == null) {
@@ -4489,6 +5162,12 @@ public final class App extends JFrame implements BrushControl,
         menuItem.setMnemonic('3');
         menuItem.setAccelerator(getKeyStroke(VK_3, PLATFORM_COMMAND_MASK));
         menu.add(menuItem);
+
+        for (Action action: threeDeeActions.values()) {
+            menu.add(new JCheckBoxMenuItem(action));
+        }
+
+        menu.add(createViewsMenu());
 
         final JCheckBoxMenuItem auto3DItem = new JCheckBoxMenuItem("Open 3D view with each world", isOpen3DViewWithWorld());
         auto3DItem.addActionListener(e -> Preferences.userNodeForPackage(App.class).putBoolean(PREF_OPEN_3D_VIEW, auto3DItem.isSelected()));
@@ -4866,28 +5545,91 @@ public final class App extends JFrame implements BrushControl,
         toolBar.add(ACTION_MOVE_TO_SPAWN);
         toolBar.add(ACTION_MOVE_TO_ORIGIN);
         toolBar.addSeparator();
-        JToggleButton button = new JToggleButton(ACTION_GRID);
-        button.setHideActionText(true);
-        toolBar.add(button);
-        button = new JToggleButton(ACTION_CONTOURS);
-        button.setHideActionText(true);
-        toolBar.add(button);
-        button = new JToggleButton(ACTION_OVERLAYS);
-        button.setHideActionText(true);
-        toolBar.add(button);
-        button = new JToggleButton(ACTION_VIEW_DISTANCE);
-        button.setHideActionText(true);
-        toolBar.add(button);
-        button = new JToggleButton(ACTION_WALKING_DISTANCE);
-        button.setHideActionText(true);
-        toolBar.add(button);
-        toolBar.add(ACTION_ROTATE_LIGHT_LEFT);
-        toolBar.add(ACTION_ROTATE_LIGHT_RIGHT);
+        mapDisplayButton = new DropDownButton(loadScaledIcon("map_display"), "What to show on the map", createMapDisplayMenu());
+        toolBar.add(mapDisplayButton);
+        JToggleButton button;
+        for (Action action: new Action[] {ACTION_GRID, ACTION_CONTOURS, ACTION_OVERLAYS, ACTION_VIEW_DISTANCE, ACTION_WALKING_DISTANCE}) {
+            button = new JToggleButton(action);
+            button.setHideActionText(true);
+            toolBar.add(button);
+            mapDisplayIcons.add(button);
+        }
+        mapDisplayIcons.add(toolBar.add(ACTION_ROTATE_LIGHT_LEFT));
+        mapDisplayIcons.add(toolBar.add(ACTION_ROTATE_LIGHT_RIGHT));
+        setMapDisplayIconsVisible(isMapDisplayIconsVisible());
+        toolBar.addSeparator();
+        for (Placement placement: new Placement[] {Placement.BESIDE_MAP, Placement.INSTEAD_OF_MAP, Placement.WINDOW}) {
+            button = new JToggleButton(threeDeeActions.get(placement));
+            button.setHideActionText(true);
+            toolBar.add(button);
+        }
 //        toolBar.add(Box.createHorizontalGlue());
 //        toolBar.add(ACTION_SHOW_HELP_PICKER);
         return toolBar;
     }
     
+    /**
+     * Create the menu with the things that can be shown on the map, for the button that takes the place of their icons.
+     */
+    private JPopupMenu createMapDisplayMenu() {
+        final JPopupMenu menu = new JPopupMenu();
+        for (Action action: new Action[] {ACTION_GRID, ACTION_CONTOURS, ACTION_OVERLAYS, ACTION_VIEW_DISTANCE, ACTION_WALKING_DISTANCE}) {
+            final JCheckBoxMenuItem menuItem = new JCheckBoxMenuItem(action);
+            // So that you can change several of them at once
+            menuItem.putClientProperty("CheckBoxMenuItem.doNotCloseOnMouseClick", true);
+            menu.add(menuItem);
+        }
+
+        menu.addSeparator();
+        final JMenu lightMenu = new JMenu("Light from");
+        final Map<LightOrigin, JRadioButtonMenuItem> lightMenuItems = new EnumMap<>(LightOrigin.class);
+        final ButtonGroup lightButtonGroup = new ButtonGroup();
+        for (LightOrigin lightOrigin: LightOrigin.values()) {
+            final JRadioButtonMenuItem menuItem = new JRadioButtonMenuItem(I18nHelper.m(lightOrigin));
+            menuItem.putClientProperty("RadioButtonMenuItem.doNotCloseOnMouseClick", true);
+            menuItem.addActionListener(e -> view.setLightOrigin(lightOrigin));
+            lightButtonGroup.add(menuItem);
+            lightMenu.add(menuItem);
+            lightMenuItems.put(lightOrigin, menuItem);
+        }
+        lightMenu.addSeparator();
+        lightMenu.add(ACTION_ROTATE_LIGHT_LEFT);
+        lightMenu.add(ACTION_ROTATE_LIGHT_RIGHT);
+        lightMenu.addMenuListener(new MenuListener() {
+            @Override
+            public void menuSelected(MenuEvent e) {
+                lightMenuItems.get(view.getLightOrigin()).setSelected(true);
+            }
+
+            @Override public void menuDeselected(MenuEvent e) {}
+            @Override public void menuCanceled(MenuEvent e) {}
+        });
+        menu.add(lightMenu);
+
+        menu.addSeparator();
+        final JMenuItem menuItem = new JMenuItem("Show these as icons in the top bar");
+        menuItem.setToolTipText("You can change this back in the View menu");
+        menuItem.addActionListener(e -> setMapDisplayIconsVisible(true));
+        menu.add(menuItem);
+        return menu;
+    }
+
+    private boolean isMapDisplayIconsVisible() {
+        return Preferences.userNodeForPackage(App.class).getBoolean(PREF_MAP_DISPLAY_ICONS, false);
+    }
+
+    /**
+     * Choose whether there is an icon in the top bar for everything that can be shown on the map, or one button with a menu.
+     */
+    private void setMapDisplayIconsVisible(boolean visible) {
+        if (visible != isMapDisplayIconsVisible()) {
+            Preferences.userNodeForPackage(App.class).putBoolean(PREF_MAP_DISPLAY_ICONS, visible);
+        }
+        mapDisplayButton.setVisible(! visible);
+        mapDisplayIcons.forEach(icon -> icon.setVisible(visible));
+        mapDisplayIconsMenuItem.setSelected(visible);
+    }
+
     private void addStatisticsTo(MenuElement menuElement, @NonNls final String key, final EventLogger eventLogger) {
         if ((menuElement instanceof JMenuItem) && (! (menuElement instanceof JMenu))) {
             JMenuItem menuItem = (JMenuItem) menuElement;
@@ -5108,14 +5850,15 @@ public final class App extends JFrame implements BrushControl,
     }
 
     private AbstractButton createButtonForOperation(final Operation operation, char mnemonic) {
-        BufferedImage icon = operation.getIcon();
+        final Icon icon = (operation instanceof AbstractOperation) ? ((AbstractOperation) operation).getButtonIcon()
+                : ((operation.getIcon() != null) ? new ImageIcon(operation.getIcon()) : null);
         AbstractButton button = (operation instanceof GlobalOperation) ? new JButton() : new JToggleButton();
         if (operation instanceof SetSpawnPoint) {
             setSpawnPointToggleButton = (JToggleButton) button;
         }
         button.setMargin(App.BUTTON_INSETS);
         if (icon != null) {
-            button.setIcon(new ImageIcon(icon));
+            button.setIcon(icon);
         }
         final StringBuilder tooltip = new StringBuilder();
         tooltip.append(operation.getName());
@@ -5141,7 +5884,6 @@ public final class App extends JFrame implements BrushControl,
             });
         } else {
             button.addItemListener(event -> {
-                boolean refreshOptionsPanel = false;
                 if (event.getStateChange() == ItemEvent.DESELECTED) {
                     if (operation instanceof BrushOperation) {
                         view.setDrawBrush(false);
@@ -5152,10 +5894,7 @@ public final class App extends JFrame implements BrushControl,
                         logger.error("Property veto exception while deactivating operation " + operation, e);
                     }
                     activeOperation = null;
-                    if (toolSettingsPanel.getComponentCount() > 0) {
-                        toolSettingsPanel.removeAll();
-                        refreshOptionsPanel = true;
-                    }
+                    showToolSettings(null);
                 } else {
                     mapSelectionController.cancelPaintSelection(true, false);
                     if (operation instanceof PaintOperation) {
@@ -5225,15 +5964,8 @@ public final class App extends JFrame implements BrushControl,
                         DesktopUtils.beep();
                         return;
                     }
-                    JPanel optionsPanel = operation.getOptionsPanel();
-                    if (optionsPanel != null) {
-                        toolSettingsPanel.add(optionsPanel, BorderLayout.CENTER);
-                        refreshOptionsPanel = true;
-                    }
-                }
-                if (refreshOptionsPanel) {
-                    toolSettingsPanel.revalidate();
-                    toolSettingsPanel.repaint();
+                    showToolSettings(operation);
+                    toolSelected();
                 }
             });
             toolButtonGroup.add(button);
@@ -5267,9 +5999,10 @@ public final class App extends JFrame implements BrushControl,
     private List<Component> createLayerButton(final Layer layer, final char mnemonic, final boolean createSoloCheckbox, final boolean createButton) {
         if (createButton) {
             final JToggleButton button = new JToggleButton();
-            button.setMargin(new Insets(2, 2, 2, 2));
+            button.setMargin(LAYER_BUTTON_INSETS);
+            button.setHorizontalAlignment(SwingConstants.LEADING);
             if (layer.getIcon() != null) {
-                button.setIcon(new ImageIcon(layer.getIcon()));
+                button.setIcon(createLayerIcon(layer));
             }
             button.setToolTipText(layer.getName() + ": " + layer.getDescription());
             // TODO: make this work again, but with Ctrl + Alt or something
@@ -5291,10 +6024,29 @@ public final class App extends JFrame implements BrushControl,
             button.putClientProperty(KEY_PAINT_ID, createLayerPaintId(layer));
             return createLayerRow(layer, true, createSoloCheckbox, button);
         } else {
-            JLabel label = new JLabel(layer.getName(), new ImageIcon(layer.getIcon()), JLabel.LEADING);
+            JLabel label = new JLabel(layer.getName(), createLayerIcon(layer), JLabel.LEADING);
             label.putClientProperty(KEY_HELP_KEY, "Layer/" + layer.getId());
             return createLayerRow(layer, true, createSoloCheckbox, label);
         }
+    }
+
+    /**
+     * Create an icon for a layer which is as wide as all the others, so that the names are lined up.
+     */
+    static Icon createLayerIcon(Layer layer) {
+        final BufferedImage image = layer.getIcon();
+        final int width = Math.max(Math.round(16 * getUIScale()), image.getWidth());
+        return new ImageIcon(image) {
+            @Override
+            public synchronized void paintIcon(Component c, Graphics g, int x, int y) {
+                super.paintIcon(c, g, x + (width - image.getWidth()) / 2, y);
+            }
+
+            @Override
+            public int getIconWidth() {
+                return width;
+            }
+        };
     }
 
     private List<Component> createLayerRow(final Layer layer, final boolean createShowCheckbox, final boolean createSoloCheckbox, final JComponent layerComponent) {
@@ -5438,8 +6190,8 @@ public final class App extends JFrame implements BrushControl,
 
         // Hide the selected layers
         view.setHiddenLayers(targetHiddenLayers);
-        if (threeDeeFrame != null) {
-            threeDeeFrame.setHiddenLayers(targetHiddenLayers);
+        if (threeDeePanel != null) {
+            threeDeePanel.setHiddenLayers(targetHiddenLayers);
         }
 
         // Configure the glass pane to show the right icons
@@ -5512,7 +6264,7 @@ public final class App extends JFrame implements BrushControl,
     }
 
     private static Icon loadScaledIcon(@NonNls String name) {
-        return IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/" + name + ".png");
+        return LineIcon.load(name);
     }
 
     private void configureForPlatform() {
@@ -6346,8 +7098,8 @@ public final class App extends JFrame implements BrushControl,
                 ExportWorldDialog dialog = new ExportWorldDialog(App.this, world, selectedColourScheme, customBiomeManager, hiddenLayers, false, 10, view.getLightOrigin(), view);
                 dialog.setVisible(() -> {
                     view.refreshTiles();
-                    if (threeDeeFrame != null) {
-                        threeDeeFrame.refresh(false);
+                    if (threeDeePanel != null) {
+                        threeDeePanel.refresh(false);
                     }
                 });
             } finally {
@@ -6384,9 +7136,9 @@ public final class App extends JFrame implements BrushControl,
                     view.setInhibitUpdates(false);
                 }
                 syncMonitor.reset();
-                if (threeDeeFrame != null) {
+                if (threeDeePanel != null) {
                     // What is on the server might have changed
-                    threeDeeFrame.refresh(false);
+                    threeDeePanel.refresh(false);
                 }
             } finally {
                 resumeAutosave();
@@ -6739,14 +7491,14 @@ public final class App extends JFrame implements BrushControl,
             final DimensionPropertiesDialog dialog = new DimensionPropertiesDialog(App.this, dimension, selectedColourScheme, customBiomeManager);
             dialog.setVisible(true);
             if (! dialog.isCancelled()) {
-                if (threeDeeFrame != null) {
+                if (threeDeePanel != null) {
                     final boolean newAnnotationsExport = (dimension.getLayerSettings(Annotations.INSTANCE) != null) && ((AnnotationsExporter.AnnotationsSettings) dimension.getLayerSettings(Annotations.INSTANCE)).isExport();
                     if ((dimension.isCoverSteepTerrain() != previousCoverSteepTerrain)
                             || (dimension.getTopLayerMinDepth() != previousTopLayerMinDepth)
                             || (dimension.getTopLayerVariation() != previousTopLayerVariation)
                             || (dimension.getTopLayerAnchor() != previousTopLayerAnchor)
                             || (newAnnotationsExport != previousAnnotationsExport)) {
-                        threeDeeFrame.refresh(false);
+                        threeDeePanel.refresh(false);
                     }
                 }
                 if ((dimension.getBorder() != previousBorder)
@@ -6975,6 +7727,7 @@ public final class App extends JFrame implements BrushControl,
         }
     };
 
+    private LayerSearch layerSearch;
     final Map<Layer, LayerControls> layerControls = new HashMap<>();
     final Map<Layer, JCheckBox> layerSoloCheckBoxes = new HashMap<>();
     final Set<CustomLayer> layersWithNoButton = new HashSet<>();
@@ -6996,6 +7749,9 @@ public final class App extends JFrame implements BrushControl,
     private final List<Operation> operations;
     private final BrushOptions brushOptions;
     private final CustomBiomeManager customBiomeManager = new CustomBiomeManager();
+    private final List<JComponent> mapDisplayIcons = new ArrayList<>();
+    private DropDownButton mapDisplayButton;
+    private JCheckBoxMenuItem mapDisplayIconsMenuItem;
     private final ObservableBoolean selectionState = new ObservableBoolean(true);
     private final boolean darkMode;
     private final MapSelectionController mapSelectionController;
@@ -7037,9 +7793,26 @@ public final class App extends JFrame implements BrushControl,
     private ColourScheme selectedColourScheme;
     private BiomeHelper biomeHelper;
     private SortedMap<String, BrushGroup> customBrushes;
-    private static final String PREF_OPEN_3D_VIEW = "open3DViewWithWorld", PREF_SHOW_START_SCREEN = "showMainMenuAtStart";
+    private static final String PREF_OPEN_3D_VIEW = "open3DViewWithWorld", PREF_MAP_DISPLAY_ICONS = "mapDisplayIcons", PREF_SHOW_START_SCREEN = "showMainMenuAtStart",
+            PREF_3D_VIEW_PLACEMENT = "threeDeeViewPlacement", PREF_3D_TOOL_PANEL = "threeDeeToolPanel";
 
+    /** The 3D view, or {@code null} if it is closed. */
+    private ThreeDeePanel threeDeePanel;
+    /** The window of the 3D view, or {@code null} if it is not in a window of its own. */
     private ThreeDeeFrame threeDeeFrame;
+    private ThreeDeeToolPanel threeDeeToolPanel;
+    private boolean toolSettingsIn3DView;
+    /** The map and the 3D view, if that is not in a window of its own. */
+    private JSplitPane workspace;
+    private Component mapContainer;
+    private double dividerLocation;
+    /** Whether the 3D view is open, but not visible because it is closed in the current {@link EditorView view}. */
+    private boolean threeDeeHidden;
+    /** Where the window of the 3D view was the last time. */
+    private Rectangle threeDeeFrameBounds;
+    private boolean threeDeeFrameMaximised, threeDeeFullScreen;
+    private ViewTabs viewTabs;
+    private final Map<Placement, Action> threeDeeActions = new EnumMap<>(Placement.class);
     private BiomesViewerFrame biomesViewerFrame;
     private BiomesPanel biomesPanel;
     private DockableFrame biomesPanelFrame;
@@ -7050,6 +7823,7 @@ public final class App extends JFrame implements BrushControl,
     };
     private JMenu recentMenu;
     private JPanel toolSettingsPanel, customTerrainPanel;
+    private final List<ToolGroup> toolGroups = new ArrayList<>();
     private Timer autosaveTimer, otherInstanceTimer;
     private JLabel autosaveWarningLabel;
     private static final int OTHER_INSTANCE_CHECK_INTERVAL = 5000;
@@ -7067,6 +7841,9 @@ public final class App extends JFrame implements BrushControl,
     public static final String KEY_ICON = "org.pepsoft.worldpainter.icon";
     public static final String KEY_THUMBNAIL = "org.pepsoft.worldpainter.thumbnail";
     public static final String KEY_PAINT_ID = "org.pepsoft.worldpainter.paint.id";
+
+    /** Lower than other buttons, so that more layers fit on the screen. */
+    static final Insets LAYER_BUTTON_INSETS = new Insets(0, 2, 0, 2);
 
     public static final Insets BUTTON_INSETS = new Insets(3, 5, 3, 5) {
         @Override
@@ -7100,40 +7877,43 @@ public final class App extends JFrame implements BrushControl,
     
     private static final org.slf4j.Logger logger = org.slf4j.LoggerFactory.getLogger(App.class);
 
-    private static final Icon ICON_NEW_WORLD            = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/page_white.png");
-    private static final Icon ICON_OPEN_WORLD           = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/folder_page_white.png");
-    private static final Icon ICON_SAVE_WORLD           = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/disk.png");
-    private static final Icon ICON_START_SCREEN         = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/main_menu.png");
-    private static final Icon ICON_PULL_WORLD           = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/arrow_down.png");
-    private static final Icon ICON_PULL_AGAIN           = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/arrow_down_quick.png");
-    private static final Icon ICON_SYNC_WORLD           = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/arrow_up.png");
-    private static final Icon ICON_EXPORT_WORLD         = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/map_go.png");
-    private static final Icon ICON_EXIT                 = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/door_in.png");
-    private static final Icon ICON_ZOOM_IN              = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/magnifier_zoom_in.png");
-    private static final Icon ICON_ZOOM_RESET           = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/magnifier.png");
-    private static final Icon ICON_ZOOM_OUT             = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/magnifier_zoom_out.png");
-    private static final Icon ICON_GRID                 = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/grid.png");
-    private static final Icon ICON_CONTOURS             = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/contours.png");
-    private static final Icon ICON_OVERLAY              = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/photo.png");
-    private static final Icon ICON_UNDO                 = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/arrow_undo.png");
-    private static final Icon ICON_REDO                 = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/arrow_redo.png");
-    private static final Icon ICON_EDIT_TILES           = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/plugin.png");
-    private static final Icon ICON_CHANGE_HEIGHT        = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/arrow_up_down.png");
-    private static final Icon ICON_ROTATE_WORLD         = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/arrow_rotate_anticlockwise.png");
-    private static final Icon ICON_DIMENSION_PROPERTIES = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/application_form.png");
-    private static final Icon ICON_VIEW_DISTANCE        = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/eye.png");
-    private static final Icon ICON_WALKING_DISTANCE     = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/user_go.png");
-    private static final Icon ICON_ROTATE_LIGHT_RIGHT   = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/arrow_rotate_lightbulb_clockwise.png");
-    private static final Icon ICON_ROTATE_LIGHT_LEFT    = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/arrow_rotate_lightbulb_anticlockwise.png");
-    private static final Icon ICON_MOVE_TO_SPAWN        = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/spawn_red.png");
-    private static final Icon ICON_MOVE_TO_ORIGIN       = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/arrow_in.png");
-    private static final Icon ICON_SHIFT_WORLD          = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/arrow_cross.png");
-    private static final Icon ICON_SCALE_WORLD          = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/arrow_out.png");
-    private static final Icon ICON_SETTINGS             = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/wrench.png");
-    private static final Icon ICON_ANNOTATIONS          = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/annotations.png");
-    private static final Icon ICON_BIOMES               = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/deciduous_trees_pattern.png");
-    private static final Icon ICON_LAYERS               = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/layers.png");
-    private static final Icon ICON_NO_TERRAIN           = IconUtils.loadScaledIcon("org/pepsoft/worldpainter/icons/edit_selection.png");
+    private static final int TOOL_COLUMNS = 6;
+    private static final int BRUSH_COLUMNS = 6;
+
+    private static final Icon ICON_NEW_WORLD            = loadScaledIcon("page_white");
+    private static final Icon ICON_OPEN_WORLD           = loadScaledIcon("folder_page_white");
+    private static final Icon ICON_SAVE_WORLD           = loadScaledIcon("disk");
+    private static final Icon ICON_START_SCREEN         = loadScaledIcon("main_menu");
+    private static final Icon ICON_PULL_WORLD           = loadScaledIcon("arrow_down");
+    private static final Icon ICON_PULL_AGAIN           = loadScaledIcon("arrow_down_quick");
+    private static final Icon ICON_SYNC_WORLD           = loadScaledIcon("arrow_up");
+    private static final Icon ICON_EXPORT_WORLD         = loadScaledIcon("map_go");
+    private static final Icon ICON_EXIT                 = loadScaledIcon("door_in");
+    private static final Icon ICON_ZOOM_IN              = loadScaledIcon("magnifier_zoom_in");
+    private static final Icon ICON_ZOOM_RESET           = loadScaledIcon("magnifier");
+    private static final Icon ICON_ZOOM_OUT             = loadScaledIcon("magnifier_zoom_out");
+    private static final Icon ICON_GRID                 = loadScaledIcon("grid");
+    private static final Icon ICON_CONTOURS             = loadScaledIcon("contours");
+    private static final Icon ICON_OVERLAY              = loadScaledIcon("photo");
+    private static final Icon ICON_UNDO                 = loadScaledIcon("arrow_undo");
+    private static final Icon ICON_REDO                 = loadScaledIcon("arrow_redo");
+    private static final Icon ICON_EDIT_TILES           = loadScaledIcon("plugin");
+    private static final Icon ICON_CHANGE_HEIGHT        = loadScaledIcon("arrow_up_down");
+    private static final Icon ICON_ROTATE_WORLD         = loadScaledIcon("arrow_rotate_anticlockwise");
+    private static final Icon ICON_DIMENSION_PROPERTIES = loadScaledIcon("application_form");
+    private static final Icon ICON_VIEW_DISTANCE        = loadScaledIcon("eye");
+    private static final Icon ICON_WALKING_DISTANCE     = loadScaledIcon("user_go");
+    private static final Icon ICON_ROTATE_LIGHT_RIGHT   = loadScaledIcon("arrow_rotate_lightbulb_clockwise");
+    private static final Icon ICON_ROTATE_LIGHT_LEFT    = loadScaledIcon("arrow_rotate_lightbulb_anticlockwise");
+    private static final Icon ICON_MOVE_TO_SPAWN        = loadScaledIcon("spawn_red");
+    private static final Icon ICON_MOVE_TO_ORIGIN       = loadScaledIcon("arrow_in");
+    private static final Icon ICON_SHIFT_WORLD          = loadScaledIcon("arrow_cross");
+    private static final Icon ICON_SCALE_WORLD          = loadScaledIcon("arrow_out");
+    private static final Icon ICON_SETTINGS             = loadScaledIcon("wrench");
+    private static final Icon ICON_ANNOTATIONS          = loadScaledIcon("annotations");
+    private static final Icon ICON_BIOMES               = loadScaledIcon("deciduous_trees_pattern");
+    private static final Icon ICON_LAYERS               = loadScaledIcon("layers");
+    private static final Icon ICON_NO_TERRAIN           = loadScaledIcon("edit_selection");
 
     private static final String CUSTOM_BRUSHES_DEFAULT_TITLE = "Custom Brushes";
 
@@ -7168,6 +7948,18 @@ public final class App extends JFrame implements BrushControl,
 
     interface PaintUpdater {
         void updatePaint();
+    }
+
+    private static final class ToolGroup {
+        ToolGroup(String title, int columns, AbstractButton[] buttons) {
+            this.title = title;
+            this.columns = columns;
+            this.buttons = buttons;
+        }
+
+        final String title;
+        final int columns;
+        final AbstractButton[] buttons;
     }
 
     class SoloCheckboxHandler implements ActionListener {

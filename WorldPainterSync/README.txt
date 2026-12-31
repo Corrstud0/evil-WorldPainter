@@ -6,7 +6,8 @@ Install:
 1. Put WorldPainterSync.jar in the plugins folder of the server and restart the server.
 2. Open TCP port 25580 in the firewall of the server.
 3. Type "wpsync key" on the server console and copy the key.
-4. In WorldPainter: File > Sync to server. Enter the address of the server and the key, and press Connect.
+4. In WorldPainter: File > Sync to server. Enter the address of the server and the key, and press Connect. After that it
+   connects by itself. To use another server or key, press "Change server".
 
 By default the world is called "worldpainter", and is created by the first sync, surrounded by void. To use another
 world, change the list in plugins/WorldPainterSync/config.yml and type "wpsync reload".
@@ -20,8 +21,8 @@ the parts that the server has saved since then, which is much faster for a large
 the five worlds that were pulled the most recently are remembered. After an update of WorldPainter everything is received
 once more. If you ever doubt the result, tick "Receive everything again".
 
-If a world is missing from the list, press Connect first. Then type "wpsync status" on the console: it shows which worlds
-can be pulled, by the name that the server uses for them. The world has to be loaded (/mv load <name>). A dimension from a
+If a world is missing from the list, type "wpsync status" on the console: it shows which worlds can be pulled, by the
+name that the server uses for them. The world has to be loaded (/mv load <name>). A dimension from a
 data pack can be pulled and merged with, but not replaced; its name is like world_mypack_mydimension.
 
 Merge: with a world that was pulled, File > Sync to server can send only what you changed and leave the rest of the world
@@ -45,8 +46,8 @@ Areas: to sync only part of a large map, select it on the server first, as an op
   in the corners and type /wpsync pos1 and /wpsync pos2. On the console: wpsync pos1 <x> <z> <world>.
 - /wpsync area shows the selection, and /wpsync clear removes it. It is rounded to whole chunks (16 x 16 blocks), and
   always goes from the bottom to the top of the world.
-- In WorldPainter, press Connect again and tick "Only the area selected on the server". It works for all three: replacing,
-  merging and pulling.
+- In the window of WorldPainter the area appears by itself within a few seconds. Tick it to use only that area. It works for
+  all three: replacing, merging and pulling.
 
 Large maps are sent, and merged, in parts, one after the other. You don't have to do anything for that. To make merging
 slower but easier on the server, lower max-ms-per-tick in config.yml.
@@ -89,6 +90,14 @@ and chat: false to config.yml and type wpsync reload.
   webhooks) apply to that as well. There is nothing to set up. To turn it off, add the line discord: false to config.yml and
   type wpsync reload. To see whether it is connected, type wpsync status.
 This needs version 1.9.0 or later of this plugin, and for Discord 1.10.0. Tested with DiscordSRV 1.30.6.
+
+Main menu: WorldPainter shows there whether the server is online, and how many players there are. The latter needs version
+1.12.0 or later of this plugin, and is turned off together with show-players.
+
+Resource pack: to see the textures of your server in the 3D view of WorldPainter, choose Options > Mods and resource packs
+and press "Add from server". It gets the pack that is set as resource-pack in server.properties, from the same address as
+the players do. Press it again when the pack has changed. A pack that is sent by another plugin is not found; add that one
+with "Add files". This needs version 1.13.0 or later of this plugin.
 
 Backups: the last three replaced maps, merges and replaced areas are kept in plugins/WorldPainterSync/backups. Stop the
 server before you put one back. The folder of the world is world/dimensions/minecraft/<name of the world>.
