@@ -72,7 +72,7 @@ public class Flood extends MouseOrTabletOperation {
                 return;
             }
             final GeneralQueueLinearFloodFiller.FillMethod fillMethod;
-            if (fluidPresent && (floodWithLava != dimension.getBitLayerValueAt(FloodWithLava.INSTANCE, centreX, centreY))) {
+            if (fluidPresent && (! inverse) && (floodWithLava != dimension.getBitLayerValueAt(FloodWithLava.INSTANCE, centreX, centreY))) {
                 // There is fluid present of a different type; don't change the
                 // height, just change the type
                 if (floodWithLava) {
@@ -110,35 +110,19 @@ public class Flood extends MouseOrTabletOperation {
                 }
                 final int floodToHeight = inverse ? (height - 1): (height + 1);
                 if (inverse) {
-                    if (floodWithLava) {
-                        fillMethod = new FloodFillMethod("Lowering lava level", dimensionBounds) {
-                            @Override public boolean isBoundary(int x, int y) {
-                                final int height = dimension.getIntHeightAt(x, y);
-                                return (height == Integer.MIN_VALUE) // Not on a tile
-                                        || (dimension.getWaterLevelAt(x, y) <= height) // Not flooded
-                                        || (dimension.getWaterLevelAt(x, y) <= floodToHeight); // Already at the required level or lower
-                            }
+                    // Whether it is water or lava does not matter, and stays the same
+                    fillMethod = new FloodFillMethod("Lowering fluid level", dimensionBounds) {
+                        @Override public boolean isBoundary(int x, int y) {
+                            final int height = dimension.getIntHeightAt(x, y);
+                            return (height == Integer.MIN_VALUE) // Not on a tile
+                                    || (dimension.getWaterLevelAt(x, y) <= height) // Not flooded
+                                    || (dimension.getWaterLevelAt(x, y) <= floodToHeight); // Already at the required level or lower
+                        }
 
-                            @Override public void fill(int x, int y) {
-                                dimension.setWaterLevelAt(x, y, floodToHeight);
-                                dimension.setBitLayerValueAt(FloodWithLava.INSTANCE, x, y, true);
-                            }
-                        };
-                    } else {
-                        fillMethod = new FloodFillMethod("Lowering water level", dimensionBounds) {
-                            @Override public boolean isBoundary(int x, int y) {
-                                final int height = dimension.getIntHeightAt(x, y);
-                                return (height == Integer.MIN_VALUE) // Not on a tile
-                                        || (dimension.getWaterLevelAt(x, y) <= height) // Not flooded
-                                        || (dimension.getWaterLevelAt(x, y) <= floodToHeight); // Already at the required level or lower
-                            }
-
-                            @Override public void fill(int x, int y) {
-                                dimension.setWaterLevelAt(x, y, floodToHeight);
-                                dimension.setBitLayerValueAt(FloodWithLava.INSTANCE, x, y, false);
-                            }
-                        };
-                    }
+                        @Override public void fill(int x, int y) {
+                            dimension.setWaterLevelAt(x, y, floodToHeight);
+                        }
+                    };
                 } else {
                     if (floodWithLava) {
                         fillMethod = new FloodFillMethod(fluidPresent ? "Raising lava level" : "Flooding with lava", dimensionBounds) {

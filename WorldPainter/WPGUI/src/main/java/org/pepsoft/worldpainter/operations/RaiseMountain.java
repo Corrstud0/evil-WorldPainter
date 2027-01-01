@@ -11,6 +11,7 @@ import org.pepsoft.worldpainter.WorldPainter;
 import org.pepsoft.worldpainter.brushes.Brush;
 
 import javax.swing.*;
+import java.util.List;
 
 import static org.pepsoft.worldpainter.Constants.MEDIUM_BLOBS;
 
@@ -32,6 +33,16 @@ public class RaiseMountain extends AbstractBrushOperation {
     }
 
     @Override
+    public boolean isSymmetrySupported() {
+        return true;
+    }
+
+    @Override
+    protected boolean changesHeight() {
+        return true;
+    }
+
+    @Override
     protected void tick(int centreX, int centreY, boolean inverse, boolean first, float dynamicLevel) {
         final Dimension dimension = getDimension();
         if (dimension == null) {
@@ -40,7 +51,16 @@ public class RaiseMountain extends AbstractBrushOperation {
         }
         final float adjustment = (float) Math.pow(getLevel() * dynamicLevel * 2, 2.0);
         final int minZ = dimension.getMinHeight(), maxRange = dimension.getMaxHeight() - 1 - minZ;
-        float peakHeight = dimension.getHeightAt(centreX + peakDX, centreY + peakDY) - minZ + (inverse ? -adjustment : adjustment);
+        if (getCopyIndex() == 0) {
+            // Look at the peaks on all sides before changing anything, because they can overlap
+            final List<Symmetry.Turn> turns = Symmetry.getInstance().getTurns();
+            peakHeights = new float[turns.size()];
+            for (int i = 0; i < peakHeights.length; i++) {
+                final Symmetry.Turn turn = turns.get(i);
+                peakHeights[i] = dimension.getHeightAt(turn.getX(centreX + peakDX, centreY + peakDY), turn.getY(centreX + peakDX, centreY + peakDY));
+            }
+        }
+        float peakHeight = peakHeights[getCopyIndex()] - minZ + (inverse ? -adjustment : adjustment);
         if (peakHeight < 0) {
             peakHeight = 0;
         } else if (peakHeight > maxRange) {
@@ -151,7 +171,9 @@ public class RaiseMountain extends AbstractBrushOperation {
     
     private float getNoisyStrength(int x, int y, float strength) {
         float allowableNoiseRange = (0.5f - Math.abs(strength - 0.5f)) / 5;
-        float noise = perlinNoise.getPerlinNoise(x / MEDIUM_BLOBS, y / MEDIUM_BLOBS);
+        // The same on every side if the user wants symmetry
+        final Symmetry.Turn turn = Symmetry.getInstance().getTurnToSource(x, y);
+        float noise = perlinNoise.getPerlinNoise(turn.getX(x, y) / MEDIUM_BLOBS, turn.getY(x, y) / MEDIUM_BLOBS);
         strength = strength + noise * allowableNoiseRange * strength;
         if (strength < 0.0) {
             return 0.0f;
@@ -167,4 +189,5 @@ public class RaiseMountain extends AbstractBrushOperation {
     private final TerrainShapingOptionsPanel optionsPanel;
     private int peakDX, peakDY;
     private float peakFactor;
+    private float[] peakHeights;
 }

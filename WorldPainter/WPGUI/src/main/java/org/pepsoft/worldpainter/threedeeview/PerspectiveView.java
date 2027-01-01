@@ -422,7 +422,7 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
      */
     BufferedImage renderImage(int width, int height) {
         final BufferedImage result = new BufferedImage(width, height, BufferedImage.TYPE_INT_RGB);
-        renderer.render(scene, camera, null, ((DataBufferInt) result.getRaster().getDataBuffer()).getData(), width, height, 3, () -> false);
+        renderer.render(scene, camera, null, null, ((DataBufferInt) result.getRaster().getDataBuffer()).getData(), width, height, 3, () -> false);
         if (upsideDown) {
             final BufferedImage flipped = new BufferedImage(width, height, BufferedImage.TYPE_INT_RGB);
             final Graphics2D g2 = flipped.createGraphics();
@@ -596,9 +596,29 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
                     }
                 });
             }
-            return preview;
+            if ((preview != null) || (brushHighlight == null)) {
+                return isSymmetric(tool) ? copyForSymmetry(preview) : preview;
+            }
         }
-        return ((location != null) && (brushHighlight != null)) ? brushHighlight.move(location.x, location.y) : null;
+        if ((location == null) || (brushHighlight == null)) {
+            return null;
+        }
+        final Highlight highlight = brushHighlight.move(location.x, location.y);
+        return isSymmetric(tool) ? copyForSymmetry(highlight) : highlight;
+    }
+
+    /** Get the mirrors to show, or {@code null} for none. As on the map, only if the tool can be used with them. */
+    private Symmetry.Lines getSymmetryLines() {
+        final Operation tool = this.tool;
+        return ((tools != null) && ((tool == null) || (tool instanceof SetSymmetry) || isSymmetric(tool))) ? Symmetry.getInstance().getLines() : null;
+    }
+
+    private static boolean isSymmetric(Operation tool) {
+        return (tool instanceof MouseOrTabletOperation) && ((MouseOrTabletOperation) tool).isSymmetrySupported();
+    }
+
+    private static Highlight copyForSymmetry(Highlight highlight) {
+        return (highlight != null) ? highlight.copy(Symmetry.getInstance().getTurns()) : null;
     }
 
     private Cursor getNormalCursor() {
@@ -627,6 +647,7 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
             return;
         }
         Skins.addListener(skinsListener);
+        Symmetry.getInstance().addListener(symmetryListener);
         updateSkins();
         dimension.addDimensionListener(this);
         builds = Builds.get(dimension);
@@ -656,6 +677,7 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
             super.removeNotify();
             return;
         }
+        Symmetry.getInstance().removeListener(symmetryListener);
         synchronized (lock) {
             // Makes the threads exit
             currentSession++;
@@ -1796,7 +1818,7 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
                     // The players are painted over it later, and have to match
                     final Scene scene = this.scene;
                     final Camera camera = this.camera;
-                    final boolean completed = render(gpuRenderer, scene, camera, getHighlight(), ((DataBufferInt) image.getRaster().getDataBuffer()).getData(), imageWidth, imageHeight,
+                    final boolean completed = render(gpuRenderer, scene, camera, getHighlight(), getSymmetryLines(), ((DataBufferInt) image.getRaster().getDataBuffer()).getData(), imageWidth, imageHeight,
                             refine, () -> (refine && (frameVersion != version)) || (session != currentSession));
                     if (completed) {
                         synchronized (images) {
@@ -1830,11 +1852,11 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
     /**
      * Render a frame on the graphics card, or if that is not possible, on the processor.
      */
-    private boolean render(GpuRenderer gpuRenderer, Scene scene, Camera camera, Highlight highlight, int[] buffer, int width, int height, boolean refine, BooleanSupplier cancelled) {
+    private boolean render(GpuRenderer gpuRenderer, Scene scene, Camera camera, Highlight highlight, Symmetry.Lines lines, int[] buffer, int width, int height, boolean refine, BooleanSupplier cancelled) {
         final int samples = refine ? REFINE_SAMPLES[quality] : 1;
         if (graphicsCard && (GpuRenderer.getProblem() == null)) {
             try {
-                final boolean completed = gpuRenderer.render(scene, camera, highlight, buffer, width, height, samples, renderer.isTextures(), renderer.isShadows(), refine, cancelled);
+                final boolean completed = gpuRenderer.render(scene, camera, highlight, lines, buffer, width, height, samples, renderer.isTextures(), renderer.isShadows(), refine, cancelled);
                 gpuDetailRadius = gpuRenderer.getDetailRadius();
                 gpuTilesMissing = gpuRenderer.isTilesMissing();
                 return completed;
@@ -1843,7 +1865,7 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
                 repaint();
             }
         }
-        return renderer.render(scene, camera, highlight, buffer, width, height, samples, cancelled);
+        return renderer.render(scene, camera, highlight, lines, buffer, width, height, samples, cancelled);
     }
 
     private static void startThread(String name, Runnable task) {
@@ -2034,6 +2056,10 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
     private Brush brush;
     private int brushRadius;
     private volatile Highlight brushHighlight, preview;
+    private final Runnable symmetryListener = () -> {
+        updateTool();
+        requestRender();
+    };
     private final Consumer<Highlight> previewListener = highlight -> {
         preview = highlight;
         requestRender();

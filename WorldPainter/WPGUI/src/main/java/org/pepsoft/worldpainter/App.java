@@ -206,6 +206,7 @@ public final class App extends JFrame implements BrushControl,
 
         MainFrame.setMainFrame(this);
         initComponents();
+        registerKeyBindings();
 
         getRootPane().putClientProperty(KEY_HELP_KEY, "Main");
 
@@ -392,6 +393,8 @@ public final class App extends JFrame implements BrushControl,
         } else {
             hideStartScreen();
             this.world = world;
+            // The centre would most likely be wrong for another world
+            Symmetry.getInstance().setEnabled(false);
             long now = System.currentTimeMillis();
             if (markClean) {
                 lastSavedState = lastAutosavedState = world.getChangeNo();
@@ -661,6 +664,11 @@ public final class App extends JFrame implements BrushControl,
         if (open) {
             logger.info("Opening 3D view");
             threeDeePanel = new ThreeDeePanel(dimension, view.getColourScheme(), customBiomeManager, view.getViewCentreInWorldCoords(), threeDeeHost);
+            final InputMap inputMap = threeDeePanel.getInputMap(JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT);
+            // The keys without Ctrl or Alt are for the camera there
+            KeyBindings.getInstance().install(threeDeePanel, (command, keyStroke) -> (command.getCategory().equals(KeyBindings.TOOLS) || command.getCategory().equals(KeyBindings.BRUSH_AND_MAP) || command.getId().equals("menu.Edit.Symmetry"))
+                    && ((keyStroke.getModifiers() & (ALT_DOWN_MASK | CTRL_DOWN_MASK | META_DOWN_MASK)) != 0)
+                    && (inputMap.get(keyStroke) == null));
             threeDeePanel.setHiddenLayers(hiddenLayers);
         }
 
@@ -681,6 +689,7 @@ public final class App extends JFrame implements BrushControl,
 
         if (placement == null) {
             threeDeePanel.dispose();
+            KeyBindings.getInstance().uninstall(threeDeePanel);
             threeDeePanel = null;
             threeDeeFullScreen = false;
         } else {
@@ -2762,6 +2771,9 @@ public final class App extends JFrame implements BrushControl,
         }
     }
 
+    /** Turned off for now: it has not been tried enough on real servers. */
+    private static final boolean BLEND_MAP_EDGES_ENABLED = false;
+
     private void blendMapEdges() {
         if ((dimension == null) || (dimension.getTileCount() == 0)) {
             DesktopUtils.beep();
@@ -4012,7 +4024,6 @@ public final class App extends JFrame implements BrushControl,
     private JPanel createToolPanel() {
         // TODO: use function keys as accelerators?
         eyedropperToggleButton = new JToggleButton(loadScaledIcon("eyedropper"));
-        eyedropperToggleButton.setMnemonic('y');
         eyedropperToggleButton.setMargin(App.BUTTON_INSETS);
         eyedropperToggleButton.addActionListener(e -> {
             if (mapSelectionController.isSelectionActive()) {
@@ -4046,7 +4057,7 @@ public final class App extends JFrame implements BrushControl,
                 }
             });
         });
-        eyedropperToggleButton.setToolTipText("Eyedropper: Select a paint from the map (Alt+y)");
+        addToolShortcut("Eyedropper", "Eyedropper", "Eyedropper: Select a paint from the map", eyedropperToggleButton, 'y');
         eyedropperToggleButton.putClientProperty(KEY_HELP_KEY, "Operation/Eyedropper");
         final JButton globalOperationsButton = new JButton(loadScaledIcon("globals"));
         globalOperationsButton.setMargin(App.BUTTON_INSETS);
@@ -4094,6 +4105,7 @@ public final class App extends JFrame implements BrushControl,
         addToolGroup("Paint", TOOL_COLUMNS,
                 createButtonForOperation(new SprayPaint(view), 'r'),
                 createButtonForOperation(new NoisePainter(view)),
+                createButtonForOperation(new GradientPainter(view)),
                 createButtonForOperation(new Blend(view)),
                 createButtonForOperation(new Pencil(view), 'p'),
                 createButtonForOperation(new Fill(view), 'l'),
@@ -4121,12 +4133,15 @@ public final class App extends JFrame implements BrushControl,
                 createButtonForOperation(new Sponge(view)));
         addToolGroup("Selection", TOOL_COLUMNS / 2,
                 createButtonForOperation(new EditSelectionOperation(view, selectionState)),
+                createButtonForOperation(new MagicSelect(view)),
+                createButtonForOperation(new LassoSelect(view)),
                 copySelectionButton,
                 clearSelectionButton);
         addToolGroup("World", TOOL_COLUMNS,
                 createButtonForOperation(new EditBuilds(view)),
                 createButtonForOperation(new SetSpawnPoint(view)),
-                createButtonForOperation(new Ruler(view)));
+                createButtonForOperation(new Ruler(view)),
+                createButtonForOperation(new SetSymmetry(view)));
         if (! operations.isEmpty()) {
             final List<AbstractButton> buttons = new ArrayList<>();
             for (Operation operation: operations) {
@@ -4981,6 +4996,16 @@ public final class App extends JFrame implements BrushControl,
         menuItem.addActionListener(e -> changeWorldHeight(this));
         menu.add(menuItem);
 
+        final JCheckBoxMenuItem symmetryMenuItem = new JCheckBoxMenuItem("Symmetry");
+        symmetryMenuItem.setToolTipText("Do the same on the other side with the painting and shaping tools. Choose where with the Symmetry tool");
+        symmetryMenuItem.setAccelerator(getKeyStroke(VK_M, PLATFORM_COMMAND_MASK | SHIFT_DOWN_MASK));
+        symmetryMenuItem.addActionListener(e -> SetSymmetry.setEnabled(symmetryMenuItem.isSelected(), dimension));
+        Symmetry.getInstance().addListener(() -> {
+            symmetryMenuItem.setSelected(Symmetry.getInstance().isEnabled());
+            view.repaint();
+        });
+        menu.add(symmetryMenuItem);
+
         extendedBlockIdsMenuItem = new JCheckBoxMenuItem("Extended block IDs");
         extendedBlockIdsMenuItem.setToolTipText("Allow block IDs from 0 to 4095 (inclusive) as used by some mods");
         extendedBlockIdsMenuItem.setMnemonic('e');
@@ -5096,11 +5121,13 @@ public final class App extends JFrame implements BrushControl,
         menuItem.setMnemonic('t');
         menu.add(menuItem);
 
-        menuItem = new JMenuItem("Blend Map Edges...");
-        menuItem.addActionListener(event -> blendMapEdges());
-        menuItem.setMnemonic('b');
-        menuItem.setToolTipText("Let the edges of the map run smoothly into the land around it, instead of ending in a cliff");
-        menu.add(menuItem);
+        if (BLEND_MAP_EDGES_ENABLED) {
+            menuItem = new JMenuItem("Blend Map Edges...");
+            menuItem.addActionListener(event -> blendMapEdges());
+            menuItem.setMnemonic('b');
+            menuItem.setToolTipText("Let the edges of the map run smoothly into the land around it, instead of ending in a cliff");
+            menu.add(menuItem);
+        }
 
         menuItem = new JMenuItem("Delete unused layers...");
         menuItem.addActionListener(e -> customLayerController.deleteUnusedLayers());
@@ -5331,6 +5358,27 @@ public final class App extends JFrame implements BrushControl,
         menuItem.setMnemonic('r');
         JMenu menu = new JMenu(strings.getString("tools"));
         menu.setMnemonic('t');
+        menu.add(menuItem);
+
+        menuItem = new JMenuItem("Keyboard shortcuts...");
+        menuItem.setToolTipText("Choose which keys to use for the tools, the brush, the map and everything in the menus");
+        menuItem.setMnemonic('k');
+        menuItem.addActionListener(e -> new KeyBindingsDialog(this).setVisible(true));
+        menu.add(menuItem);
+
+        final JCheckBoxMenuItem waterFlowMenuItem = new JCheckBoxMenuItem("Water flows to lowered ground");
+        waterFlowMenuItem.setToolTipText("When ground next to water is lowered below it with a tool, let the water flow there. Otherwise it stays dry");
+        waterFlowMenuItem.setSelected(Preferences.userNodeForPackage(App.class).getBoolean(PREF_WATER_FLOWS, true));
+        WaterFlow.setEnabled(waterFlowMenuItem.isSelected());
+        waterFlowMenuItem.addActionListener(e -> {
+            WaterFlow.setEnabled(waterFlowMenuItem.isSelected());
+            Preferences.userNodeForPackage(App.class).putBoolean(PREF_WATER_FLOWS, waterFlowMenuItem.isSelected());
+        });
+        menu.add(waterFlowMenuItem);
+
+        menuItem = new JMenuItem("Fill holes in the water...");
+        menuItem.setToolTipText("Let water flow to ground that has been lowered before, and is still dry");
+        menuItem.addActionListener(e -> fillHolesInWater());
         menu.add(menuItem);
 
         menuItem = new JMenuItem(strings.getString("open.custom.brushes.folder"));
@@ -5943,6 +5991,137 @@ public final class App extends JFrame implements BrushControl,
         }
     }
     
+    /**
+     * Make it possible to select a tool with the keyboard.
+     *
+     * @param id      For saving the keys that the user chooses.
+     * @param tooltip The shortcut will be added to it.
+     * @param letter  The key for together with Alt by default, or zero for none.
+     */
+    private static void addToolShortcut(String id, String name, String tooltip, AbstractButton button, char letter) {
+        final Action action = KeyBindings.action(name, () -> {
+            if (button.isEnabled()) {
+                button.doClick();
+            }
+        });
+        action.addPropertyChangeListener(e -> {
+            if (Action.ACCELERATOR_KEY.equals(e.getPropertyName())) {
+                button.setToolTipText((e.getNewValue() != null) ? (tooltip + " (" + KeyBindings.toText((KeyStroke) e.getNewValue()) + ')') : tooltip);
+            }
+        });
+        button.setToolTipText(tooltip);
+        KeyBindings.getInstance().register("tool." + id, name, KeyBindings.TOOLS, action, (letter != 0) ? new KeyStroke[] {getKeyStroke(Character.toUpperCase(letter), ALT_DOWN_MASK)} : new KeyStroke[0]).showAccelerator();
+    }
+
+    /**
+     * Make it possible to choose other shortcuts for the brush, the map and the menus.
+     */
+    private void registerKeyBindings() {
+        final KeyBindings keyBindings = KeyBindings.getInstance();
+        final Map<String, String> names = new LinkedHashMap<>();
+        names.put(ACTION_NAME_INCREASE_RADIUS, "Make the brush larger");
+        names.put(ACTION_NAME_DECREASE_RADIUS, "Make the brush smaller");
+        names.put(ACTION_NAME_INCREASE_RADIUS_BY_ONE, "Make the brush one block larger");
+        names.put(ACTION_NAME_DECREASE_RADIUS_BY_ONE, "Make the brush one block smaller");
+        names.put(ACTION_ROTATE_BRUSH_LEFT.getName(), "Turn the brush left");
+        names.put(ACTION_ROTATE_BRUSH_RIGHT.getName(), "Turn the brush right");
+        names.put(ACTION_ROTATE_BRUSH_RESET.getName(), "Turn the brush back to normal");
+        names.put(ACTION_ROTATE_BRUSH_RIGHT_30_DEGREES.getName(), "Turn the brush 30° right");
+        names.put(ACTION_ROTATE_BRUSH_RIGHT_45_DEGREES.getName(), "Turn the brush 45° right");
+        names.put(ACTION_ROTATE_BRUSH_RIGHT_90_DEGREES.getName(), "Turn the brush 90° right");
+        for (int percentage = 10; percentage <= 100; percentage += 10) {
+            names.put("intensity" + percentage, "Intensity " + percentage + "%");
+        }
+        names.put("rotateLightLeft", "Turn the light left");
+        names.put("rotateLightRight", "Turn the light right");
+        names.put(ACTION_NAME_REDO, "Redo");
+        names.put(ACTION_NAME_ZOOM_IN, "Zoom in");
+        names.put(ACTION_NAME_ZOOM_OUT, "Zoom out");
+        names.put(ACTION_ZOOM_RESET.getName(), "Zoom to 100%");
+        final JRootPane rootPane = getRootPane();
+        keyBindings.adopt(rootPane.getInputMap(JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT), rootPane.getActionMap(), names, KeyBindings.BRUSH_AND_MAP);
+        final JMenuBar menuBar = getJMenuBar();
+        for (int i = 0; i < menuBar.getMenuCount(); i++) {
+            final JMenu menu = menuBar.getMenu(i);
+            if (menu != null) {
+                registerMenu(keyBindings, menu, "Menu: " + menu.getText(), "menu." + menu.getText());
+            }
+        }
+        keyBindings.install(rootPane, (command, keyStroke) -> true);
+    }
+
+    private void registerMenu(KeyBindings keyBindings, JMenu menu, String category, String id) {
+        for (int i = 0; i < menu.getItemCount(); i++) {
+            final JMenuItem item = menu.getItem(i);
+            if ((item == null) || (item == recentMenu) || (item.getText() == null) || item.getText().trim().isEmpty()) {
+                continue;
+            }
+            final String itemName = item.getText().replace("...", "").trim(), itemId = id + '.' + itemName;
+            if (item instanceof JMenu) {
+                registerMenu(keyBindings, (JMenu) item, category, itemId);
+                continue;
+            }
+            final String name = menu.getText().equals(category.substring(6)) ? itemName : (menu.getText() + " > " + itemName);
+            final KeyStroke keyStroke = item.getAccelerator();
+            final KeyStroke[] keyStrokes = (keyStroke != null) ? new KeyStroke[] {keyStroke} : new KeyStroke[0];
+            Action action = item.getAction();
+            if (action == null) {
+                action = KeyBindings.action(name, item::doClick);
+                action.addPropertyChangeListener(e -> {
+                    if (Action.ACCELERATOR_KEY.equals(e.getPropertyName())) {
+                        item.setAccelerator((KeyStroke) e.getNewValue());
+                    }
+                });
+            }
+            keyBindings.register(itemId, name, category, action, keyStrokes).showAccelerator();
+        }
+    }
+
+    /** Only show the mirrors if the tool can be used with them, so that it is clear when it won't do anything there. */
+    private void updateSymmetry() {
+        view.setShowSymmetry((activeOperation == null) || (activeOperation instanceof SetSymmetry)
+                || ((activeOperation instanceof MouseOrTabletOperation) && ((MouseOrTabletOperation) activeOperation).isSymmetrySupported()));
+        Symmetry.getInstance().toolChanged();
+    }
+
+    /** Let water flow to all low ground next to it, or only to what is selected. */
+    private void fillHolesInWater() {
+        if (dimension == null) {
+            DesktopUtils.beep();
+            return;
+        }
+        final Dimension dimension = this.dimension;
+        final boolean selection = dimension.containsOneOf(SelectionChunk.INSTANCE, SelectionBlock.INSTANCE);
+        if ((! selection) && (showConfirmDialog(this, "This lets water and lava flow to all dry ground on the whole map that is lower than the water next to it.\n"
+                + "That includes places which are dry on purpose, for instance behind a dam.\n"
+                + "Select an area first if you only want it there. Continue with the whole map?", "Fill Holes in the Water", OK_CANCEL_OPTION) != OK_OPTION)) {
+            return;
+        }
+        final Integer count = ProgressDialog.executeTask(this, new ProgressTask<Integer>() {
+            @Override
+            public String getName() {
+                return "Filling holes in the water";
+            }
+
+            @Override
+            public Integer execute(ProgressReceiver progressReceiver) throws OperationCancelled {
+                return WaterFlow.flowEverywhere(dimension, selection
+                        ? (x, y) -> dimension.getBitLayerValueAt(SelectionChunk.INSTANCE, x, y) || dimension.getBitLayerValueAt(SelectionBlock.INSTANCE, x, y)
+                        : null, progressReceiver);
+            }
+        });
+        if (count == null) {
+            // Cancelled by the user
+            if (dimension.undoChanges()) {
+                dimension.clearRedo();
+                dimension.armSavePoint();
+            }
+            return;
+        }
+        dimension.armSavePoint();
+        doLaterOnEventThread(() -> showInfo(this, (count == 0) ? ("There are no holes in the water" + (selection ? " in the selection." : ".")) : String.format("Filled %,d columns. Ctrl+Z undoes it.", count), "Fill Holes in the Water"));
+    }
+
     private void fixLabelSizes() {
         locationLabel.setMinimumSize(locationLabel.getSize());
         locationLabel.setPreferredSize(locationLabel.getSize());
@@ -6000,11 +6179,7 @@ public final class App extends JFrame implements BrushControl,
         if ((description != null) && (! operation.getName().equalsIgnoreCase(description))) {
             tooltip.append(": ").append(description);
         }
-        if (mnemonic != 0) {
-            button.setMnemonic(mnemonic);
-            tooltip.append(" (Alt+").append(mnemonic).append(')');
-        }
-        button.setToolTipText(tooltip.toString());
+        addToolShortcut(operation.getClass().getSimpleName() + '.' + operation.getName(), operation.getName(), tooltip.toString(), button, mnemonic);
         if (operation instanceof GlobalOperation) {
             button.addActionListener(event ->  {
                 cancelPaintSelection();
@@ -6028,6 +6203,7 @@ public final class App extends JFrame implements BrushControl,
                         logger.error("Property veto exception while deactivating operation " + operation, e);
                     }
                     activeOperation = null;
+                    updateSymmetry();
                     showToolSettings(null);
                 } else {
                     mapSelectionController.cancelPaintSelection(true, false);
@@ -6089,6 +6265,7 @@ public final class App extends JFrame implements BrushControl,
                         ((BrushOperation) operation).setRadius(radius);
                     }
                     activeOperation = operation;
+                    updateSymmetry();
                     updateLayerVisibility();
                     updateBrushRotation();
                     try {
@@ -7927,6 +8104,7 @@ public final class App extends JFrame implements BrushControl,
     private ColourScheme selectedColourScheme;
     private BiomeHelper biomeHelper;
     private SortedMap<String, BrushGroup> customBrushes;
+    private static final String PREF_WATER_FLOWS = "waterFlowsToLoweredGround";
     private static final String PREF_OPEN_3D_VIEW = "open3DViewWithWorld", PREF_MAP_DISPLAY_ICONS = "mapDisplayIcons", PREF_SHOW_START_SCREEN = "showMainMenuAtStart",
             PREF_3D_VIEW_PLACEMENT = "threeDeeViewPlacement", PREF_3D_TOOL_PANEL = "threeDeeToolPanel";
 

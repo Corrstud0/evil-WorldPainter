@@ -1226,26 +1226,28 @@ public class Dimension extends InstanceKeeper implements TileProvider, Serializa
                         tiles[tileX - tileX1][tileY - tileY1] = getTile(tileX, tileY);
                     }
                 }
+                // Otherwise rivers would be shallow along the edge of the map, as if there was a shore
+                final boolean valueOutside = layer == River.INSTANCE;
                 float distance = maxDistance;
                 for (int i = 1; i <= r; i++) {
-                    if (((! getBitLayerValueAt(tiles, tileX1, tileY1, layer, x - i, y))
-                            || (! getBitLayerValueAt(tiles, tileX1, tileY1, layer, x + i, y))
-                            || (! getBitLayerValueAt(tiles, tileX1, tileY1, layer, x, y - i))
-                            || (! getBitLayerValueAt(tiles, tileX1, tileY1, layer, x, y + i)))
+                    if (((! getBitLayerValueAt(tiles, tileX1, tileY1, layer, x - i, y, valueOutside))
+                            || (! getBitLayerValueAt(tiles, tileX1, tileY1, layer, x + i, y, valueOutside))
+                            || (! getBitLayerValueAt(tiles, tileX1, tileY1, layer, x, y - i, valueOutside))
+                            || (! getBitLayerValueAt(tiles, tileX1, tileY1, layer, x, y + i, valueOutside)))
                             && (i < distance)) {
                         // If we get here there's no possible way a shorter distance could be found later, so return
                         // immediately
                         return i;
                     }
                     for (int d = 1; d <= i; d++) {
-                        if ((! getBitLayerValueAt(tiles, tileX1, tileY1, layer, x - i, y - d))
-                                || (! getBitLayerValueAt(tiles, tileX1, tileY1, layer, x + d, y - i))
-                                || (! getBitLayerValueAt(tiles, tileX1, tileY1, layer, x + i, y + d))
-                                || (! getBitLayerValueAt(tiles, tileX1, tileY1, layer, x - d, y + i))
-                                || ((d < i) && ((! getBitLayerValueAt(tiles, tileX1, tileY1, layer, x - i, y + d))
-                                || (! getBitLayerValueAt(tiles, tileX1, tileY1, layer, x - d, y - i))
-                                || (! getBitLayerValueAt(tiles, tileX1, tileY1, layer, x + i, y - d))
-                                || (! getBitLayerValueAt(tiles, tileX1, tileY1, layer, x + d, y + i))))) {
+                        if ((! getBitLayerValueAt(tiles, tileX1, tileY1, layer, x - i, y - d, valueOutside))
+                                || (! getBitLayerValueAt(tiles, tileX1, tileY1, layer, x + d, y - i, valueOutside))
+                                || (! getBitLayerValueAt(tiles, tileX1, tileY1, layer, x + i, y + d, valueOutside))
+                                || (! getBitLayerValueAt(tiles, tileX1, tileY1, layer, x - d, y + i, valueOutside))
+                                || ((d < i) && ((! getBitLayerValueAt(tiles, tileX1, tileY1, layer, x - i, y + d, valueOutside))
+                                || (! getBitLayerValueAt(tiles, tileX1, tileY1, layer, x - d, y - i, valueOutside))
+                                || (! getBitLayerValueAt(tiles, tileX1, tileY1, layer, x + i, y - d, valueOutside))
+                                || (! getBitLayerValueAt(tiles, tileX1, tileY1, layer, x + d, y + i, valueOutside))))) {
                             float tDistance = MathUtils.getDistance(i, d);
                             if (tDistance < distance) {
                                 distance = tDistance;
@@ -2471,9 +2473,16 @@ public class Dimension extends InstanceKeeper implements TileProvider, Serializa
      * cache of {@link Tile}s rather than looking up the tile each time.
      */
     private boolean getBitLayerValueAt(Tile[][] tileCache, int tileXOffset, int tileYOffset, Layer layer, int x, int y) {
+        return getBitLayerValueAt(tileCache, tileXOffset, tileYOffset, layer, x, y, false);
+    }
+
+    /**
+     * @param valueOutside What to return for tiles that are not in the cache.
+     */
+    private boolean getBitLayerValueAt(Tile[][] tileCache, int tileXOffset, int tileYOffset, Layer layer, int x, int y, boolean valueOutside) {
         final int tileX = (x >> TILE_SIZE_BITS) - tileXOffset, tileY = (y >> TILE_SIZE_BITS) - tileYOffset;
         if ((tileX < 0) || (tileX >= tileCache.length) || (tileY < 0) || (tileY >= tileCache[0].length) || (tileCache[tileX][tileY] == null)) {
-            return false;
+            return valueOutside;
         } else {
             return tileCache[tileX][tileY].getBitLayerValue(layer, x & TILE_SIZE_MASK, y & TILE_SIZE_MASK);
         }

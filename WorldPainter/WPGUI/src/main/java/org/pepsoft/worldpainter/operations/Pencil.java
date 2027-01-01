@@ -46,6 +46,14 @@ public class Pencil extends AbstractPaintOperation {
         dimension.setEventsInhibited(true);
         try {
             painter.setUndo(undo);
+            if (getCopyIndex() > 0) {
+                // Draw the same thing as for the original
+                if (drawn != Drawn.NOTHING) {
+                    draw(dimension);
+                }
+                return;
+            }
+            drawn = Drawn.NOTHING;
             if (first) {
                 // Either a single click, or the start of a drag
                 lockedX = centreX;
@@ -61,12 +69,12 @@ public class Pencil extends AbstractPaintOperation {
                             centreX = snappedCoords[0];
                             centreY = snappedCoords[1];
                         }
-                        painter.drawLine(dimension, previousX, previousY, centreX, centreY, fastMode);
+                        draw(dimension, Drawn.LINE, previousX, previousY, centreX, centreY);
                     }
                     inhibitDrag = true;
                 } else {
                     // Shift was not pressed: just draw a single dot
-                    painter.drawPoint(dimension, centreX, centreY);
+                    draw(dimension, Drawn.POINT, centreX, centreY, centreX, centreY);
                     inhibitDrag = false;
                 }
                 previousX = centreX;
@@ -85,9 +93,9 @@ public class Pencil extends AbstractPaintOperation {
                 }
                 if ((centreX != previousX) || (centreY != previousY)) {
                     if ((Math.abs(centreX - previousX) <= 1) && (Math.abs(centreY - previousY) <= 1)) {
-                        painter.drawPoint(dimension, centreX, centreY);
+                        draw(dimension, Drawn.POINT, centreX, centreY, centreX, centreY);
                     } else {
-                        painter.drawLine(dimension, previousX, previousY, centreX, centreY, fastMode);
+                        draw(dimension, Drawn.LINE, previousX, previousY, centreX, centreY);
                     }
                     previousX = centreX;
                     previousY = centreY;
@@ -96,6 +104,36 @@ public class Pencil extends AbstractPaintOperation {
         } finally {
             dimension.setEventsInhibited(false);
         }
+    }
+
+    private void draw(Dimension dimension, Drawn what, int x1, int y1, int x2, int y2) {
+        drawn = what;
+        start.setLocation(x1, y1);
+        end.setLocation(x2, y2);
+        draw(dimension);
+    }
+
+    /** Draw what was last drawn, on the current side if the user wants symmetry. */
+    private void draw(Dimension dimension) {
+        painter.setTurn(getTurn());
+        if (drawn == Drawn.POINT) {
+            painter.drawPoint(dimension, start.x, start.y);
+        } else {
+            painter.drawLine(dimension, start.x, start.y, end.x, end.y, fastMode);
+        }
+    }
+
+    @Override
+    boolean isSharedByCopies() {
+        // Lines go further than the brush, and painting something twice makes no difference
+        return false;
+    }
+
+    @Override
+    boolean startCopy(int x, int y, boolean duplicate) {
+        super.startCopy(x, y, duplicate);
+        // The other end of the line can still be somewhere else
+        return true;
     }
 
     @Override
@@ -196,6 +234,12 @@ public class Pencil extends AbstractPaintOperation {
     private int previousX = Integer.MIN_VALUE, previousY = Integer.MIN_VALUE, lockedX = Integer.MIN_VALUE, lockedY = Integer.MIN_VALUE;
     private Axis lockedAxis;
     private boolean inhibitDrag, fastMode = true;
+
+    /** What was drawn for the original location, for repeating it on the other side(s). */
+    private Drawn drawn = Drawn.NOTHING;
+    private final Point start = new Point(), end = new Point();
+
+    private enum Drawn {NOTHING, POINT, LINE}
 
     enum Axis {W_E, NW_SE, N_S, NE_SW}
 

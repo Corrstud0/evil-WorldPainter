@@ -28,6 +28,15 @@ uniform ivec2 baseTile, sceneTile;
 // The location and size in blocks. The width is zero if there is nothing to highlight
 uniform ivec4 highlightArea;
 uniform vec4 highlightColour;
+// For every copy: how to get from a location in it to the one in the original
+uniform int highlightCopies;
+uniform ivec4 highlightTurns[8];
+uniform ivec2 highlightOffsets[8];
+// Where the mirrors are, if the user wants symmetry: whether there are any, and then whether there is one from north to
+// south, one from west to east, and two diagonal ones
+uniform ivec4 symmetryLines;
+uniform vec2 symmetryCentre;
+uniform vec3 symmetryColour;
 uniform int sceneSize, minHeight, maxHeight, samples;
 uniform float viewDistance, focalLength;
 uniform vec2 imageSize;
@@ -650,10 +659,20 @@ float getFog(float distance) {
     return smoothstep(0.6, 1.0, distance / viewDistance);
 }
 
-bool isHighlighted(ivec2 position) {
+bool isOriginalHighlighted(ivec2 position) {
     position -= highlightArea.xy;
     return all(greaterThanEqual(position, ivec2(0))) && all(lessThan(position, highlightArea.zw))
             && (((highlighted[position.y * ((highlightArea.z + 31) >> 5) + (position.x >> 5)] >> (position.x & 31)) & 1u) != 0u);
+}
+
+bool isHighlighted(ivec2 position) {
+    for (int i = 0; i < highlightCopies; i++) {
+        const ivec4 turn = highlightTurns[i];
+        if (isOriginalHighlighted(ivec2(turn.x * position.x + turn.y * position.y, turn.z * position.x + turn.w * position.y) + highlightOffsets[i])) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /** Whether a location is this close to the edge of the highlighted area. */
@@ -679,6 +698,56 @@ vec3 applyHighlight(vec3 colour, vec3 d, float distance) {
     return mix(colour, highlightColour.rgb, highlightColour.a);
 }
 
+/**
+ * How wide something looks that is one block wide, compared to looking straight at it. The normal is the direction in
+ * which it is measured, perpendicular to the line.
+ */
+float getVisibleSize(vec2 normal, vec3 d, int face) {
+    float size;
+    if ((face == EAST_WEST) || (face == NORTH_SOUTH)) {
+        const float across = abs((face == EAST_WEST) ? normal.y : normal.x);
+        if (across < 0.01) {
+            // The line lies exactly against the side of the block. Don't paint the whole side
+            return FAR;
+        }
+        size = abs((face == EAST_WEST) ? d.x : d.y) / max(length(d.xy), 1e-6) / across;
+    } else {
+        const float along = normal.y * d.x - normal.x * d.y;
+        size = abs(d.z) / sqrt(max(1.0 - along * along, 1e-6));
+    }
+    return max(size, 0.1);
+}
+
+/** Show whether there is a mirror where something was hit. Must do the same as PerspectiveRenderer.applyLines(). */
+vec3 applyLines(vec3 colour, vec3 d, float hitDistance, int face) {
+    if (face == PLANT_FACE) {
+        return colour;
+    }
+    const vec2 position = camera.xy + d.xy * hitDistance - symmetryCentre;
+    const float pixel = hitDistance / focalLength, diagonal = sqrt(0.5);
+    float size = FAR;
+    if (symmetryLines.y != 0) {
+        size = max(abs(position.x), 1e-6) * getVisibleSize(vec2(1.0, 0.0), d, face);
+    }
+    if (symmetryLines.z != 0) {
+        size = min(size, max(abs(position.y), 1e-6) * getVisibleSize(vec2(0.0, 1.0), d, face));
+    }
+    if (symmetryLines.w != 0) {
+        size = min(size, abs(position.x - position.y) * diagonal * getVisibleSize(vec2(diagonal, -diagonal), d, face));
+        size = min(size, abs(position.x + position.y) * diagonal * getVisibleSize(vec2(diagonal, diagonal), d, face));
+    }
+    const float centreDistance = length(position), radius = max(pixel * 8.0, 1.5);
+    if (centreDistance < radius * 2.0) {
+        size = min(size, abs(centreDistance - radius) * getVisibleSize(position / max(centreDistance, 1e-6), d, face));
+    }
+    if (size < pixel * 1.25) {
+        return mix(colour, symmetryColour, 0.9);
+    } else if (size < pixel * 2.5) {
+        return mix(colour, vec3(0.0), 0.5);
+    }
+    return colour;
+}
+
 vec3 trace(vec2 offset) {
     vec3 d = normalize(forward + offset.x * right + offset.y * up);
     // Avoid dividing by zero
@@ -698,7 +767,13 @@ vec3 trace(vec2 offset) {
             water = mix(water, mix(horizonColour, skyColour, clamp(-d.z * 2.0, 0.0, 1.0)), 0.05 + 0.6 * fresnel * fresnel * fresnel * fresnel);
         }
         colour = mix(water, sky, getFog(hit.waterStart));
-        hit.distance = min(hit.distance, hit.waterStart);
+        if (hit.waterStart < hit.distance) {
+            hit.distance = hit.waterStart;
+            hit.face = TOP;
+        }
+    }
+    if ((symmetryLines.x != 0) && (hit.distance != FAR)) {
+        colour = applyLines(colour, d, hit.distance, hit.face);
     }
     if ((highlightArea.z > 0) && (hit.distance != FAR)) {
         colour = applyHighlight(colour, d, hit.distance);

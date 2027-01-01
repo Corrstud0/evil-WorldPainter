@@ -1,6 +1,7 @@
 package org.pepsoft.worldpainter.sync;
 
 import org.pepsoft.minecraft.Chunk;
+import org.pepsoft.minecraft.MC118AnvilChunk;
 import org.pepsoft.minecraft.Material;
 import org.pepsoft.util.AttributeKey;
 import org.pepsoft.util.ProgressReceiver;
@@ -908,14 +909,15 @@ public final class ExistingMap {
     static Material toMaterial(String string) {
         final int p = string.indexOf('[');
         if (p == -1) {
-            return Material.get(string, (Map<String, String>) null);
+            // Servers may leave out properties that have their default value
+            return MC118AnvilChunk.getMaterialWithDefaults(string, null);
         }
         final Map<String, String> properties = new HashMap<>();
         for (String property: string.substring(p + 1, string.length() - 1).split(",")) {
             final int equals = property.indexOf('=');
             properties.put(property.substring(0, equals), property.substring(equals + 1));
         }
-        return Material.get(string.substring(0, p), properties);
+        return MC118AnvilChunk.getMaterialWithDefaults(string.substring(0, p), properties);
     }
 
     static byte[] compress(Writer writer) {

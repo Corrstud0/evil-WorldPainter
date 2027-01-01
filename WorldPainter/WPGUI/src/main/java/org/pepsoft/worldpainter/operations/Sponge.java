@@ -27,6 +27,11 @@ public class Sponge extends AbstractBrushOperation {
     }
 
     @Override
+    public boolean isSymmetrySupported() {
+        return true;
+    }
+
+    @Override
     protected void tick(int centreX, int centreY, boolean inverse, boolean first, float dynamicLevel) {
         final Dimension dimension = getDimension();
         if (dimension == null) {

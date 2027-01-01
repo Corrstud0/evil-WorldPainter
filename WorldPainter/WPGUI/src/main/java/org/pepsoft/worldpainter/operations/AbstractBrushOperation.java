@@ -8,9 +8,12 @@ import org.pepsoft.worldpainter.BrushControl;
 import org.pepsoft.worldpainter.MapDragControl;
 import org.pepsoft.worldpainter.WorldPainterView;
 import org.pepsoft.worldpainter.brushes.Brush;
+import org.pepsoft.worldpainter.brushes.TurnedBrush;
+import org.pepsoft.worldpainter.operations.Symmetry.Turn;
 
 import javax.swing.*;
 import java.lang.reflect.InvocationTargetException;
+import java.util.List;
 
 /**
  * An operation which needs access to the current brush, including radius and filter support.
@@ -113,7 +116,7 @@ public abstract class AbstractBrushOperation extends MouseOrTabletOperation impl
 
     @Override
     public final Brush getBrush() {
-        return brush;
+        return (copyBrush != null) ? copyBrush : brush;
     }
 
     @Override
@@ -225,6 +228,51 @@ public abstract class AbstractBrushOperation extends MouseOrTabletOperation impl
         }
     }
 
+    /** Get the brush as the user has selected it, also while the operation is applied to a mirrored or turned copy. */
+    protected final Brush getOriginalBrush() {
+        return brush;
+    }
+
+    /**
+     * Whether columns should only be changed once, instead of by every copy that reaches them, if the user wants
+     * {@link Symmetry symmetry}.
+     */
+    boolean isSharedByCopies() {
+        return true;
+    }
+
+    @Override
+    int getChangedRadius() {
+        return getEffectiveRadius() + 1;
+    }
+
+    @Override
+    void startCopies(List<Turn> turns, int centreX, int centreY) {
+        copyBrushes = (brush != null) ? TurnedBrush.create(brush, turns, centreX, centreY, isSharedByCopies()) : null;
+    }
+
+    @Override
+    boolean startCopy(int x, int y, boolean duplicate) {
+        if (copyBrushes != null) {
+            setCopyBrush(copyBrushes.get(getCopyIndex()));
+        }
+        // In the same location the brush can still be turned
+        return (! duplicate) || ((brush != null) && (! TurnedBrush.isSymmetric(brush)));
+    }
+
+    @Override
+    void finishCopies() {
+        copyBrushes = null;
+        setCopyBrush(null);
+    }
+
+    /** Use a brush temporarily, for one of the copies, or {@code null} to use the normal one again. */
+    void setCopyBrush(Brush copyBrush) {
+        this.copyBrush = copyBrush;
+    }
+
+    private List<Brush> copyBrushes;
+    private Brush copyBrush;
     private BrushControl brushControl;
     private MapDragControl mapDragControl;
     private Brush brush;

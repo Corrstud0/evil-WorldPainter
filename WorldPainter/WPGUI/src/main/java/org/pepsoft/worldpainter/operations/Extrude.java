@@ -82,6 +82,7 @@ public class Extrude extends AreaOperation {
     static boolean move(Dimension dimension, ConnectedArea area, int distance) {
         final float lowest = dimension.getMinHeight(), highest = dimension.getMaxHeight() - 1;
         boolean changed = false;
+        final WaterFlow waterFlow = area.rememberHeights(dimension);
         dimension.setEventsInhibited(true);
         try {
             for (ConnectedArea.Part part: area.getParts()) {
@@ -98,6 +99,9 @@ public class Extrude extends AreaOperation {
             }
         } finally {
             dimension.setEventsInhibited(false);
+        }
+        if (waterFlow != null) {
+            waterFlow.flow();
         }
         return changed;
     }

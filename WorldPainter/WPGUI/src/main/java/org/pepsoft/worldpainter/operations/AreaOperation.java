@@ -329,7 +329,7 @@ abstract class AreaOperation extends MouseOrTabletOperation implements FilteredO
         PreviewTile(ConnectedArea area, ConnectedArea.Part part) {
             x = part.x << TILE_SIZE_BITS;
             y = part.y << TILE_SIZE_BITS;
-            image = new BufferedImage(TILE_SIZE, TILE_SIZE, BufferedImage.TYPE_BYTE_BINARY, area.isComplete() ? COLOURS : TOO_LARGE_COLOURS);
+            image = new BufferedImage(TILE_SIZE, TILE_SIZE, BufferedImage.TYPE_BYTE_BINARY, area.isTooLarge() ? TOO_LARGE_COLOURS : COLOURS);
             final byte[] row = new byte[1];
             for (int i = part.columns.nextSetBit(0); i >= 0; i = part.columns.nextSetBit(i + 1)) {
                 final int columnX = i & TILE_SIZE_MASK, columnY = i >> TILE_SIZE_BITS;

@@ -1,7 +1,9 @@
 package org.pepsoft.worldpainter.threedeeview;
 
 import org.pepsoft.minecraft.Material;
+import org.pepsoft.worldpainter.WorldPainter;
 import org.pepsoft.worldpainter.operations.Highlight;
+import org.pepsoft.worldpainter.operations.Symmetry;
 import java.util.concurrent.ForkJoinPool;
 import java.util.function.BooleanSupplier;
 import java.util.stream.IntStream;
@@ -53,11 +55,12 @@ final class PerspectiveRenderer {
      * Render an image.
      *
      * @param highlight The area to highlight, or {@code null} for none.
+     * @param lines     The mirrors to show on the ground, or {@code null} for none.
      * @param samples   The number of samples per pixel in each direction, for anti-aliasing.
      * @param cancelled Checked regularly. If it returns {@code true} rendering is aborted.
      * @return {@code true} if the image was completed; {@code false} if rendering was aborted.
      */
-    boolean render(Scene scene, Camera camera, Highlight highlight, int[] buffer, int width, int height, int samples, BooleanSupplier cancelled) {
+    boolean render(Scene scene, Camera camera, Highlight highlight, Symmetry.Lines lines, int[] buffer, int width, int height, int samples, BooleanSupplier cancelled) {
         final double focalLength = height / 2.0 / Math.tan(FIELD_OF_VIEW / 2);
         POOL.submit(() -> IntStream.range(0, height).parallel().forEach(row -> {
             if (cancelled.getAsBoolean()) {
@@ -68,6 +71,7 @@ final class PerspectiveRenderer {
             hit.shadows = shadows;
             hit.pixelSize = 1.0 / focalLength / samples;
             hit.highlight = highlight;
+            hit.lines = lines;
             hit.lineSize = 2.0 / focalLength;
             for (int column = 0; column < width; column++) {
                 int red = 0, green = 0, blue = 0;
@@ -140,13 +144,76 @@ final class PerspectiveRenderer {
                 water = mix(water, mix(horizonColour, skyColour, Math.min(-dz * 2.0, 1.0)), 0.05 + 0.6 * fresnel * fresnel * fresnel * fresnel);
             }
             colour = mix(water, sky, getFog(hit.waterStart, scene.viewDistance));
-            hit.distance = Math.min(hit.distance, hit.waterStart);
+            if (hit.waterStart < hit.distance) {
+                hit.distance = hit.waterStart;
+                hit.face = FACE_TOP;
+            }
+        }
+        if ((hit.lines != null) && (hit.distance != Double.POSITIVE_INFINITY)) {
+            colour = applyLines(colour, hit.lines, camera.x + dx * hit.distance, camera.y + dy * hit.distance, dx, dy, dz, hit.distance * hit.lineSize / 2, hit.face);
         }
         if ((hit.highlight != null) && (hit.distance != Double.POSITIVE_INFINITY)) {
             final double distance = hit.distance + HIGHLIGHT_OFFSET;
             colour = applyHighlight(colour, hit.highlight, (int) Math.floor(camera.x + dx * distance), (int) Math.floor(camera.y + dy * distance), Math.max(1, (int) Math.ceil(hit.distance * hit.lineSize)));
         }
         return colour;
+    }
+
+    /**
+     * Show whether there is a mirror at a location, as a blue line with black edges. Must do the same as the shader.
+     *
+     * @param pixel The size of a pixel at this distance.
+     */
+    private static int applyLines(int colour, Symmetry.Lines lines, double x, double y, double dx, double dy, double dz, double pixel, int face) {
+        if (face == FACE_PLANT) {
+            return colour;
+        }
+        final double offsetX = x - lines.x, offsetY = y - lines.y;
+        double distance = Double.MAX_VALUE;
+        if (lines.leftRight) {
+            distance = Math.max(Math.abs(offsetX), 1e-6) * getVisibleSize(1, 0, dx, dy, dz, face);
+        }
+        if (lines.topBottom) {
+            distance = Math.min(distance, Math.max(Math.abs(offsetY), 1e-6) * getVisibleSize(0, 1, dx, dy, dz, face));
+        }
+        if (lines.diagonal) {
+            distance = Math.min(distance, Math.abs(offsetX - offsetY) * SQRT_HALF * getVisibleSize(SQRT_HALF, -SQRT_HALF, dx, dy, dz, face));
+            distance = Math.min(distance, Math.abs(offsetX + offsetY) * SQRT_HALF * getVisibleSize(SQRT_HALF, SQRT_HALF, dx, dy, dz, face));
+        }
+        final double centreDistance = Math.sqrt(offsetX * offsetX + offsetY * offsetY), radius = Math.max(pixel * 8, 1.5);
+        if (centreDistance < radius * 2) {
+            final double length = Math.max(centreDistance, 1e-6);
+            distance = Math.min(distance, Math.abs(centreDistance - radius) * getVisibleSize(offsetX / length, offsetY / length, dx, dy, dz, face));
+        }
+        if (distance < pixel * 1.25) {
+            return mix(colour, LINE_COLOUR, 0.9);
+        } else if (distance < pixel * 2.5) {
+            return mix(colour, 0, 0.5);
+        }
+        return colour;
+    }
+
+    /**
+     * Get how wide something looks that is one block wide, compared to looking straight at it. This keeps lines equally
+     * wide, no matter from which side they are seen.
+     *
+     * @param nx The direction in which it is measured, perpendicular to the line. Has a length of one.
+     */
+    private static double getVisibleSize(double nx, double ny, double dx, double dy, double dz, int face) {
+        final double size;
+        if ((face == FACE_EAST_WEST) || (face == FACE_NORTH_SOUTH)) {
+            final boolean eastWest = face == FACE_EAST_WEST;
+            final double across = Math.abs(eastWest ? ny : nx);
+            if (across < 0.01) {
+                // The line lies exactly against the side of the block. Don't paint the whole side
+                return Double.MAX_VALUE;
+            }
+            size = Math.abs(eastWest ? dx : dy) / Math.max(Math.sqrt(dx * dx + dy * dy), 1e-6) / across;
+        } else {
+            final double along = ny * dx - nx * dy;
+            size = Math.abs(dz) / Math.sqrt(Math.max(1 - along * along, 1e-6));
+        }
+        return Math.max(size, 0.1);
     }
 
     /** Show whether a location is part of the highlighted area, with a white and black line around it. */
@@ -736,6 +803,8 @@ final class PerspectiveRenderer {
 
     /** To find the block that was hit, instead of the one in front of it. */
     static final double HIGHLIGHT_OFFSET = 0.002;
+    private static final double SQRT_HALF = Math.sqrt(0.5);
+    static final int LINE_COLOUR = WorldPainter.SYMMETRY_COLOUR.getRGB() & 0xffffff;
     /** The feet of a player are on the ground, and not behind it. */
     private static final double SIGHT_MARGIN = 0.02;
     static final double FIELD_OF_VIEW = Math.toRadians(60);
@@ -764,6 +833,7 @@ final class PerspectiveRenderer {
 
     private static final class Hit {
         Highlight highlight;
+        Symmetry.Lines lines;
         /** The width of the line around the highlight, per block of distance. */
         double lineSize;
         // Settings

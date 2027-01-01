@@ -12,9 +12,14 @@ import org.pepsoft.worldpainter.Configuration.OverlayType;
 import org.pepsoft.worldpainter.Dimension.Anchor;
 import org.pepsoft.worldpainter.TileRenderer.LightOrigin;
 import org.pepsoft.worldpainter.biomeschemes.CustomBiomeManager;
+import org.pepsoft.worldpainter.brushes.Brush;
+import org.pepsoft.worldpainter.brushes.BrushOutline;
 import org.pepsoft.worldpainter.brushes.BrushShape;
 import org.pepsoft.worldpainter.layers.Biome;
 import org.pepsoft.worldpainter.layers.Layer;
+import org.pepsoft.worldpainter.operations.BrushOperation;
+import org.pepsoft.worldpainter.operations.Operation;
+import org.pepsoft.worldpainter.operations.Symmetry;
 import org.pepsoft.worldpainter.ramps.ColourRamp;
 import org.pepsoft.worldpainter.tools.BiomesTileProvider;
 import org.slf4j.Logger;
@@ -26,12 +31,16 @@ import java.awt.*;
 import java.awt.event.MouseEvent;
 import java.awt.event.MouseMotionListener;
 import java.awt.geom.AffineTransform;
+import java.awt.geom.Ellipse2D;
+import java.awt.geom.Line2D;
+import java.awt.geom.Path2D;
 import java.awt.image.BufferedImage;
 import java.beans.PropertyChangeEvent;
 import java.beans.PropertyChangeListener;
 import java.io.File;
 import java.io.IOException;
 import java.util.Collections;
+import java.util.List;
 import java.util.HashSet;
 import java.util.Objects;
 import java.util.Set;
@@ -144,7 +153,7 @@ public class WorldPainter extends WorldPainterView implements MouseMotionListene
         if (drawBrush != this.drawBrush) {
             this.drawBrush = drawBrush;
             firePropertyChange("drawBrush", !drawBrush, drawBrush);
-            repaintWorld(getBrushBounds());
+            repaintBrush(getBrushBounds());
         }
     }
 
@@ -231,7 +240,7 @@ public class WorldPainter extends WorldPainterView implements MouseMotionListene
         if (drawBrush && (brushShape != BrushShape.CUSTOM)) {
             int largestRadius = Math.max(oldEffectiveRadius, effectiveRadius);
             int diameter = largestRadius * 2 + 1;
-            repaintWorld(mouseX - largestRadius, mouseY - largestRadius, diameter, diameter);
+            repaintBrush(new Rectangle(mouseX - largestRadius, mouseY - largestRadius, diameter, diameter));
         }
     }
 
@@ -252,7 +261,7 @@ public class WorldPainter extends WorldPainterView implements MouseMotionListene
             }
             firePropertyChange("brushShape", oldBrushShape, brushShape);
             if (drawBrush) {
-                repaintWorld(getBrushBounds().union(oldBounds));
+                repaintBrush(getBrushBounds().union(oldBounds));
             }
         }
     }
@@ -266,7 +275,7 @@ public class WorldPainter extends WorldPainterView implements MouseMotionListene
         final Rectangle oldBrushBounds = getBrushBounds();
         this.customBrushShape = customBrushShape;
         if ((drawBrush) && (brushShape == BrushShape.CUSTOM)) {
-            repaintWorld(getBrushBounds().union(oldBrushBounds));
+            repaintBrush(getBrushBounds().union(oldBrushBounds));
         }
         firePropertyChange("customBrushShape", oldCustomBrushShape, customBrushShape);
     }
@@ -517,7 +526,7 @@ public class WorldPainter extends WorldPainterView implements MouseMotionListene
         if (drawBrush && (brushShape != BrushShape.CIRCLE)) {
             int largestRadius = Math.max(oldEffectiveRadius, effectiveRadius);
             int diameter = largestRadius * 2 + 1;
-            repaintWorld(mouseX - largestRadius, mouseY - largestRadius, diameter, diameter);
+            repaintBrush(new Rectangle(mouseX - largestRadius, mouseY - largestRadius, diameter, diameter));
         }
     }
     
@@ -636,13 +645,13 @@ public class WorldPainter extends WorldPainterView implements MouseMotionListene
             Rectangle oldRectangle = new Rectangle(oldMouseX + repaintArea.x, oldMouseY + repaintArea.y, repaintArea.width, repaintArea.height);
             Rectangle newRectangle = new Rectangle(mouseX + repaintArea.x, mouseY + repaintArea.y, repaintArea.width, repaintArea.height);
             if (oldRectangle.intersects(newRectangle)) {
-                repaintWorld(oldRectangle.union(newRectangle));
+                repaintBrush(oldRectangle.union(newRectangle));
             } else {
                 // Two separate repaints to avoid having to repaint a huge area
                 // just because the cursor jumps a large distance for some
                 // reason
-                repaintWorld(oldRectangle);
-                SwingUtilities.invokeLater(() -> repaintWorld(newRectangle));
+                repaintBrush(oldRectangle);
+                SwingUtilities.invokeLater(() -> repaintBrush(newRectangle));
             }
         }
     }
@@ -737,6 +746,7 @@ public class WorldPainter extends WorldPainterView implements MouseMotionListene
                 if (highlight != null) {
                     highlight.accept(g2);
                 }
+                drawSymmetry(g2, 1 / scale);
                 if (drawBrush || drawViewDistance || drawWalkingDistance) {
                     g2.setColor(Color.BLACK);
                     g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
@@ -757,6 +767,93 @@ public class WorldPainter extends WorldPainterView implements MouseMotionListene
         }
     }
 
+    private void drawBrush(Graphics2D g2, float scale) {
+        final int diameter = radius * 2 + 1;
+        switch (brushShape) {
+            case CIRCLE:
+                g2.drawOval(mouseX - radius, mouseY - radius, diameter, diameter);
+                break;
+            case SQUARE:
+                if (brushRotation % 90 == 0) {
+                    g2.drawRect(mouseX - radius, mouseY - radius, diameter, diameter);
+                } else {
+                    AffineTransform existingTransform = g2.getTransform();
+                    try {
+                        if (scale > 1.0f) {
+                            g2.rotate(brushRotation / 180.0 * Math.PI, mouseX + 0.5, mouseY + 0.5);
+                        } else {
+                            g2.rotate(brushRotation / 180.0 * Math.PI, mouseX, mouseY);
+                        }
+                        g2.drawRect(mouseX - radius, mouseY - radius, diameter, diameter);
+                    } finally {
+                        g2.setTransform(existingTransform);
+                    }
+                }
+                break;
+            case BITMAP:
+                final BrushOutline outline = getBrushOutline();
+                if ((outline != null) && (! outline.isRectangular())) {
+                    final AffineTransform transform = g2.getTransform();
+                    try {
+                        g2.translate(mouseX, mouseY);
+                        g2.draw(outline.getShape());
+                    } finally {
+                        g2.setTransform(transform);
+                    }
+                    break;
+                }
+                final int arrowSize = radius / 2;
+                if (brushRotation == 0) {
+                    g2.drawRect(mouseX - radius, mouseY - radius, diameter, diameter);
+                    if (arrowSize > 0) {
+                        g2.drawLine(mouseX, mouseY - radius, mouseX - arrowSize, mouseY - radius + arrowSize);
+                        g2.drawLine(mouseX - arrowSize, mouseY - radius + arrowSize, mouseX + arrowSize + 1, mouseY - radius + arrowSize);
+                        g2.drawLine(mouseX + arrowSize + 1, mouseY - radius + arrowSize, mouseX + 1, mouseY - radius);
+                    }
+                } else {
+                    AffineTransform existingTransform = g2.getTransform();
+                    try {
+                        if (scale > 1.0f) {
+                            g2.rotate(brushRotation / 180.0 * Math.PI, mouseX + 0.5, mouseY + 0.5);
+                        } else {
+                            g2.rotate(brushRotation / 180.0 * Math.PI, mouseX, mouseY);
+                        }
+                        g2.drawRect(mouseX - radius, mouseY - radius, diameter, diameter);
+                        if (arrowSize > 0) {
+                            g2.drawLine(mouseX, mouseY - radius, mouseX - arrowSize, mouseY - radius + arrowSize);
+                            g2.drawLine(mouseX - arrowSize, mouseY - radius + arrowSize, mouseX + arrowSize + 1, mouseY - radius + arrowSize);
+                            g2.drawLine(mouseX + arrowSize + 1, mouseY - radius + arrowSize, mouseX + 1, mouseY - radius);
+                        }
+                    } finally {
+                        g2.setTransform(existingTransform);
+                    }
+                }
+                break;
+            case CUSTOM:
+                AffineTransform existingTransform = g2.getTransform();
+                try {
+                    g2.translate(mouseX, mouseY);
+                    g2.draw(customBrushShape);
+                } finally {
+                    g2.setTransform(existingTransform);
+                }
+        }
+    }
+
+    /** Get the outline of the brush of the current tool, if it is an image, or {@code null} otherwise. */
+    private BrushOutline getBrushOutline() {
+        final App app = App.getInstanceIfExists();
+        final Operation operation = (app != null) ? app.getActiveOperation() : null;
+        final Brush brush = (operation instanceof BrushOperation) ? ((BrushOperation) operation).getBrush() : null;
+        if ((brush == null) || (brush.getBrushShape() != BrushShape.BITMAP) || (brush.getRadius() != radius) || (radius == 0)) {
+            return null;
+        }
+        if ((brushOutline == null) || (! brushOutline.isFor(brush))) {
+            brushOutline = new BrushOutline(brush);
+        }
+        return brushOutline.isEmpty() ? null : brushOutline;
+    }
+
     private void drawBrushEtc(Graphics2D g2, float scale, boolean dashed) {
         final float onePixel = 1 / scale;
         if (! dashed) {
@@ -766,64 +863,15 @@ public class WorldPainter extends WorldPainterView implements MouseMotionListene
             if (dashed) {
                 g2.setStroke(new BasicStroke(onePixel, CAP_SQUARE, JOIN_MITER, 10.0f, new float[] { 4 * onePixel, 6 * onePixel }, 0));
             }
-            final int diameter = radius * 2 + 1;
-            switch (brushShape) {
-                case CIRCLE:
-                    g2.drawOval(mouseX - radius, mouseY - radius, diameter, diameter);
-                    break;
-                case SQUARE:
-                    if (brushRotation % 90 == 0) {
-                        g2.drawRect(mouseX - radius, mouseY - radius, diameter, diameter);
-                    } else {
-                        AffineTransform existingTransform = g2.getTransform();
-                        try {
-                            if (scale > 1.0f) {
-                                g2.rotate(brushRotation / 180.0 * Math.PI, mouseX + 0.5, mouseY + 0.5);
-                            } else {
-                                g2.rotate(brushRotation / 180.0 * Math.PI, mouseX, mouseY);
-                            }
-                            g2.drawRect(mouseX - radius, mouseY - radius, diameter, diameter);
-                        } finally {
-                            g2.setTransform(existingTransform);
-                        }
-                    }
-                    break;
-                case BITMAP:
-                    final int arrowSize = radius / 2;
-                    if (brushRotation == 0) {
-                        g2.drawRect(mouseX - radius, mouseY - radius, diameter, diameter);
-                        if (arrowSize > 0) {
-                            g2.drawLine(mouseX, mouseY - radius, mouseX - arrowSize, mouseY - radius + arrowSize);
-                            g2.drawLine(mouseX - arrowSize, mouseY - radius + arrowSize, mouseX + arrowSize + 1, mouseY - radius + arrowSize);
-                            g2.drawLine(mouseX + arrowSize + 1, mouseY - radius + arrowSize, mouseX + 1, mouseY - radius);
-                        }
-                    } else {
-                        AffineTransform existingTransform = g2.getTransform();
-                        try {
-                            if (scale > 1.0f) {
-                                g2.rotate(brushRotation / 180.0 * Math.PI, mouseX + 0.5, mouseY + 0.5);
-                            } else {
-                                g2.rotate(brushRotation / 180.0 * Math.PI, mouseX, mouseY);
-                            }
-                            g2.drawRect(mouseX - radius, mouseY - radius, diameter, diameter);
-                            if (arrowSize > 0) {
-                                g2.drawLine(mouseX, mouseY - radius, mouseX - arrowSize, mouseY - radius + arrowSize);
-                                g2.drawLine(mouseX - arrowSize, mouseY - radius + arrowSize, mouseX + arrowSize + 1, mouseY - radius + arrowSize);
-                                g2.drawLine(mouseX + arrowSize + 1, mouseY - radius + arrowSize, mouseX + 1, mouseY - radius);
-                            }
-                        } finally {
-                            g2.setTransform(existingTransform);
-                        }
-                    }
-                    break;
-                case CUSTOM:
-                    AffineTransform existingTransform = g2.getTransform();
-                    try {
-                        g2.translate(mouseX, mouseY);
-                        g2.draw(customBrushShape);
-                    } finally {
-                        g2.setTransform(existingTransform);
-                    }
+            final AffineTransform savedTransform = g2.getTransform();
+            try {
+                for (Symmetry.Turn turn: getTurns()) {
+                    g2.transform(turn.toTransform());
+                    drawBrush(g2, scale);
+                    g2.setTransform(savedTransform);
+                }
+            } finally {
+                g2.setTransform(savedTransform);
             }
         }
         if (drawViewDistance) {
@@ -995,6 +1043,59 @@ public class WorldPainter extends WorldPainterView implements MouseMotionListene
         repaint(area.x - 2, area.y - 2, area.width + 4, area.height + 4);
     }
 
+    /** Repaint an area in world coordinates, and if the user paints symmetrically also the same area on the other side(s). */
+    private void repaintBrush(Rectangle area) {
+        for (Symmetry.Turn turn: getTurns()) {
+            repaintWorld(turn.toTransform().createTransformedShape(area).getBounds());
+        }
+    }
+
+    private List<Symmetry.Turn> getTurns() {
+        return showSymmetry ? Symmetry.getInstance().getTurns() : Collections.singletonList(Symmetry.Turn.NONE);
+    }
+
+    /** Set whether the current tool can be used symmetrically. */
+    void setShowSymmetry(boolean showSymmetry) {
+        if (showSymmetry != this.showSymmetry) {
+            this.showSymmetry = showSymmetry;
+            if (Symmetry.getInstance().isEnabled()) {
+                repaint();
+            }
+        }
+    }
+
+    /** Draw the lines in which the user has mirrored the tools, and the centre. */
+    private void drawSymmetry(Graphics2D g2, float onePixel) {
+        final Symmetry symmetry = Symmetry.getInstance();
+        if ((! showSymmetry) || (! symmetry.isEnabled())) {
+            return;
+        }
+        final Symmetry.Lines lines = symmetry.getLines();
+        final double x = lines.x, y = lines.y, radius = 7 * onePixel;
+        final Path2D.Double path = new Path2D.Double();
+        final Rectangle visible = viewToWorld(new Rectangle(0, 0, getWidth(), getHeight()));
+        visible.grow(2, 2);
+        if (lines.leftRight) {
+            path.append(new Line2D.Double(x, visible.y, x, visible.y + visible.height), false);
+        }
+        if (lines.topBottom) {
+            path.append(new Line2D.Double(visible.x, y, visible.x + visible.width, y), false);
+        }
+        if (lines.diagonal) {
+            final double size = Math.max(Math.max(x - visible.x, visible.x + visible.width - x), Math.max(y - visible.y, visible.y + visible.height - y));
+            path.append(new Line2D.Double(x - size, y - size, x + size, y + size), false);
+            path.append(new Line2D.Double(x - size, y + size, x + size, y - size), false);
+        }
+        path.append(new Ellipse2D.Double(x - radius, y - radius, radius * 2, radius * 2), false);
+        g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+        g2.setColor(new Color(0xa0000000, true));
+        g2.setStroke(new BasicStroke(4 * onePixel));
+        g2.draw(path);
+        g2.setColor(SYMMETRY_COLOUR);
+        g2.setStroke(new BasicStroke(2 * onePixel));
+        g2.draw(path);
+    }
+
     private void drawOverlays(Graphics2D g2) {
         if (dimension.getOverlays().isEmpty()) {
             return;
@@ -1094,7 +1195,10 @@ public class WorldPainter extends WorldPainterView implements MouseMotionListene
     private ColourRamp colourRamp;
     private Timer repaintTimer;
     private Consumer<Graphics2D> highlight;
+    private boolean showSymmetry;
+    private BrushOutline brushOutline;
 
+    public static final Color SYMMETRY_COLOUR = new Color(0x4296fa);
     private static final int FIVE_MINUTE_WALK_DISTANCE_RADIUS = 1280;
     private static final int DAY_WALK_DISTANCE_RADIUS = 3328;
     private static final int DAY_NIGHT_WALK_DISTANCE_RADIUS = 5120;

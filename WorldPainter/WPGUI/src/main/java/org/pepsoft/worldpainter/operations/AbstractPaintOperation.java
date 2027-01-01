@@ -73,6 +73,19 @@ public abstract class AbstractPaintOperation extends AbstractBrushOperation impl
         }
     }
 
+    @Override
+    void setCopyBrush(Brush copyBrush) {
+        super.setCopyBrush(copyBrush);
+        if ((paint != null) && (getBrush() != null)) {
+            paint.setBrush(getBrush());
+        }
+    }
+
+    @Override
+    public boolean isSymmetrySupported() {
+        return true;
+    }
+
     protected void paintChanged(Paint newPaint) {
         // Do nothing
     }

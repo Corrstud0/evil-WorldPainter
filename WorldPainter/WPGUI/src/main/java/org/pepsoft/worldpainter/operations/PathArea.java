@@ -100,6 +100,7 @@ final class PathArea extends ConnectedArea {
     boolean apply(Dimension dimension, Filter filter, Terrain terrain, Paint paint) {
         final float lowest = dimension.getMinHeight(), highest = dimension.getMaxHeight() - 1;
         boolean changed = false;
+        final WaterFlow waterFlow = rememberHeights(dimension);
         dimension.setEventsInhibited(true);
         try {
             for (Part part: getParts()) {
@@ -133,6 +134,9 @@ final class PathArea extends ConnectedArea {
             }
         } finally {
             dimension.setEventsInhibited(false);
+        }
+        if (waterFlow != null) {
+            waterFlow.flow();
         }
         return changed;
     }

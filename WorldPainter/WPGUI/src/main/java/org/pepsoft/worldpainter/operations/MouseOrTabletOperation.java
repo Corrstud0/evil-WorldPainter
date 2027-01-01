@@ -13,16 +13,18 @@ import org.pepsoft.worldpainter.App;
 import org.pepsoft.worldpainter.Dimension;
 import org.pepsoft.worldpainter.EventLogger;
 import org.pepsoft.worldpainter.WorldPainterView;
+import org.pepsoft.worldpainter.operations.Symmetry.Turn;
 import org.pepsoft.worldpainter.vo.EventVO;
 
+import javax.swing.Timer;
 import javax.swing.*;
 import java.awt.*;
 import java.awt.event.MouseEvent;
 import java.awt.event.MouseListener;
 import java.awt.event.MouseMotionListener;
 import java.beans.PropertyVetoException;
-import java.util.HashMap;
-import java.util.Map;
+import java.util.List;
+import java.util.*;
 import java.util.function.Supplier;
 
 import static java.awt.event.MouseEvent.BUTTON1;
@@ -185,6 +187,7 @@ public abstract class MouseOrTabletOperation extends AbstractOperation implement
                     timer.stop();
                     timer = null;
                     finished();
+                    letWaterFlow();
                     Dimension dimension = getDimension();
                     if (dimension != null) {
                         dimension.armSavePoint();
@@ -248,7 +251,7 @@ public abstract class MouseOrTabletOperation extends AbstractOperation implement
                         interrupt(); // Make sure any operation in progress (due to timing issues perhaps) is interrupted
                         timer = new Timer(delay, e -> {
                             Point worldCoords = view.viewToWorld((int) x, (int) y);
-                            tick(worldCoords.x, worldCoords.y, undo, first, (stylus || eraser) ? dynamicLevel : 1.0f);
+                            tickAll(worldCoords.x, worldCoords.y, undo, first, (stylus || eraser) ? dynamicLevel : 1.0f);
                             view.updateStatusBar(worldCoords.x, worldCoords.y);
                             first = false;
                         });
@@ -262,7 +265,7 @@ public abstract class MouseOrTabletOperation extends AbstractOperation implement
                         SwingUtilities.invokeLater(() -> {
                             App.getInstance().pauseAutosave();
                             try {
-                                tick(worldCoords.x, worldCoords.y, undo, true, 1.0f);
+                                tickAll(worldCoords.x, worldCoords.y, undo, true, 1.0f);
                                 view.updateStatusBar(worldCoords.x, worldCoords.y);
                                 Dimension dimension = getDimension();
                                 if (dimension != null) {
@@ -353,7 +356,7 @@ public abstract class MouseOrTabletOperation extends AbstractOperation implement
                 if (worldCoords == null) {
                     return;
                 }
-                tick(worldCoords.x, worldCoords.y, undo, first, 1.0f);
+                tickAll(worldCoords.x, worldCoords.y, undo, first, 1.0f);
                 view.updateStatusBar(worldCoords.x, worldCoords.y);
                 first = false;
             });
@@ -368,7 +371,7 @@ public abstract class MouseOrTabletOperation extends AbstractOperation implement
             }
             App.getInstance().pauseAutosave();
             try {
-                tick(worldCoords.x, worldCoords.y, undo, true, 1.0f);
+                tickAll(worldCoords.x, worldCoords.y, undo, true, 1.0f);
                 view.updateStatusBar(worldCoords.x, worldCoords.y);
                 Dimension dimension = getDimension();
                 if (dimension != null) {
@@ -474,6 +477,104 @@ public abstract class MouseOrTabletOperation extends AbstractOperation implement
     protected abstract void tick(int centreX, int centreY, boolean inverse, boolean first, float dynamicLevel);
 
     /**
+     * Apply the operation, including to the copies of the location if the user wants {@link Symmetry symmetry}.
+     */
+    private void tickAll(int centreX, int centreY, boolean inverse, boolean first, float dynamicLevel) {
+        final Dimension dimension = getDimension();
+        final boolean flow = changesHeight() && (dimension != null) && WaterFlow.isEnabled();
+        if (first) {
+            waterFlow = flow ? new WaterFlow(dimension) : null;
+        }
+        final List<Turn> turns = isSymmetrySupported() ? Symmetry.getInstance().getTurns() : NO_SYMMETRY;
+        try {
+            if (turns.size() > 1) {
+                startCopies(turns, centreX, centreY);
+            }
+            final Set<Point> locations = new HashSet<>();
+            for (copyIndex = 0; copyIndex < turns.size(); copyIndex++) {
+                turn = turns.get(copyIndex);
+                final int x = turn.getX(centreX, centreY), y = turn.getY(centreX, centreY);
+                if (startCopy(x, y, ! locations.add(new Point(x, y)))) {
+                    if (waterFlow != null) {
+                        final int radius = getChangedRadius();
+                        waterFlow.remember(x - radius, y - radius, x + radius, y + radius);
+                    }
+                    tick(x, y, inverse, first && (copyIndex == 0), dynamicLevel);
+                }
+            }
+        } finally {
+            copyIndex = 0;
+            turn = Turn.NONE;
+            if (turns.size() > 1) {
+                finishCopies();
+            }
+        }
+        if (oneShot) {
+            letWaterFlow();
+        }
+    }
+
+    private void letWaterFlow() {
+        final WaterFlow waterFlow = this.waterFlow;
+        this.waterFlow = null;
+        if (waterFlow != null) {
+            waterFlow.flow();
+        }
+    }
+
+    /**
+     * Whether the operation can be repeated on the other side(s) if the user wants {@link Symmetry symmetry}. If so,
+     * {@link #tick(int, int, boolean, boolean, float)} can be invoked several times in a row, with {@code first} only
+     * set for the original location.
+     */
+    public boolean isSymmetrySupported() {
+        return false;
+    }
+
+    /**
+     * Whether the operation changes the height of the ground around the location by itself, so that water may have to flow
+     * to where it has been lowered.
+     */
+    protected boolean changesHeight() {
+        return false;
+    }
+
+    /** Get how far away from the location the ground can be changed. */
+    int getChangedRadius() {
+        return 0;
+    }
+
+    /** Invoked before the operation is applied to several copies of a location. */
+    void startCopies(List<Turn> turns, int centreX, int centreY) {
+        // Do nothing
+    }
+
+    /**
+     * Invoked before the operation is applied to a copy of the location.
+     *
+     * @param duplicate Whether it has already been applied in exactly the same location.
+     * @return Whether it should be applied there.
+     */
+    boolean startCopy(int x, int y, boolean duplicate) {
+        return ! duplicate;
+    }
+
+    /** Invoked after the operation has been applied to several copies. */
+    void finishCopies() {
+        // Do nothing
+    }
+
+    /** Get which copy the operation is being applied to, if the user wants symmetry. Zero is the original. */
+    protected final int getCopyIndex() {
+        return copyIndex;
+    }
+
+    /** Get where the copy is which the operation is being applied to, if the user wants symmetry. */
+    protected final Turn getTurn() {
+        return turn;
+    }
+
+    /**
      * Invoked after the last {@link #tick(int, int, boolean, boolean, float)}
      * when the user ceases to apply the operation (except for one shot
      * operations).
@@ -547,7 +648,11 @@ public abstract class MouseOrTabletOperation extends AbstractOperation implement
     private float level = 1.0f;
 //    private long start;
     private volatile int operationStartedWithButton;
+    private int copyIndex;
+    private Turn turn = Turn.NONE;
+    private WaterFlow waterFlow;
 
+    private static final List<Turn> NO_SYMMETRY = Collections.singletonList(Turn.NONE);
     private static final Map<String, Long> operationCounts = new HashMap<>();
     private static final org.slf4j.Logger logger = org.slf4j.LoggerFactory.getLogger(MouseOrTabletOperation.class);
 }

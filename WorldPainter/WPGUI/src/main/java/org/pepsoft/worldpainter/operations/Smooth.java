@@ -9,7 +9,9 @@ import org.pepsoft.worldpainter.Dimension;
 import org.pepsoft.worldpainter.WorldPainter;
 
 import javax.swing.*;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 
 /**
  *
@@ -28,6 +30,16 @@ public class Smooth extends AbstractBrushOperation {
     @Override
     public JPanel getOptionsPanel() {
         return optionsPanel;
+    }
+
+    @Override
+    public boolean isSymmetrySupported() {
+        return true;
+    }
+
+    @Override
+    protected boolean changesHeight() {
+        return true;
     }
 
     @Override
@@ -51,6 +63,10 @@ public class Smooth extends AbstractBrushOperation {
             }
         }
         boolean applyTheme = options.isApplyTheme();
+        final NewHeights copy = (newHeights != null) ? new NewHeights(centreX - radius, centreY - radius, diameter) : null;
+        if (copy != null) {
+            newHeights.add(copy);
+        }
         dimension.setEventsInhibited(true);
         try {
             for (int x = 0; x < diameter + 10; x++) {
@@ -75,6 +91,11 @@ public class Smooth extends AbstractBrushOperation {
                         float strength = dynamicLevel * getStrength(centreX, centreY, centreX + x - radius - 10, centreY + y - radius - 5);
                         if (strength > 0.0f) {
                             float newHeight = strength * (totals[x - 5][y] / sampleCounts[x - 5][y]) + (1 - strength) * currentHeights[x - 5][y];
+                            if (copy != null) {
+                                // Don't change anything that the other side(s) still have to look at
+                                copy.heights[x - 10][y - 5] = newHeight;
+                                continue;
+                            }
                             dimension.setHeightAt(x + centreX - radius - 10, y + centreY - radius - 5, newHeight);
                             if (applyTheme) {
                                 dimension.applyTheme(x + centreX - radius - 10, y + centreY - radius - 5);
@@ -88,8 +109,58 @@ public class Smooth extends AbstractBrushOperation {
         }
     }
     
+    @Override
+    void startCopies(List<Symmetry.Turn> turns, int centreX, int centreY) {
+        super.startCopies(turns, centreX, centreY);
+        newHeights = new ArrayList<>();
+    }
+
+    @Override
+    void finishCopies() {
+        super.finishCopies();
+        final Dimension dimension = getDimension();
+        if (dimension != null) {
+            final boolean applyTheme = options.isApplyTheme();
+            dimension.setEventsInhibited(true);
+            try {
+                for (NewHeights copy: newHeights) {
+                    for (int x = 0; x < copy.heights.length; x++) {
+                        for (int y = 0; y < copy.heights.length; y++) {
+                            if (! Float.isNaN(copy.heights[x][y])) {
+                                dimension.setHeightAt(copy.x + x, copy.y + y, copy.heights[x][y]);
+                                if (applyTheme) {
+                                    dimension.applyTheme(copy.x + x, copy.y + y);
+                                }
+                            }
+                        }
+                    }
+                }
+            } finally {
+                dimension.setEventsInhibited(false);
+            }
+        }
+        newHeights = null;
+    }
+
     private final TerrainShapingOptions<Smooth> options = new TerrainShapingOptions<>();
     private final TerrainShapingOptionsPanel optionsPanel;
     private float[][] totals, currentHeights;
     private int[][] sampleCounts;
+    /** What to change after all sides are known if the user wants symmetry; otherwise {@code null}. */
+    private List<NewHeights> newHeights;
+
+    private static final class NewHeights {
+        NewHeights(int x, int y, int size) {
+            this.x = x;
+            this.y = y;
+            heights = new float[size][size];
+            for (float[] column: heights) {
+                Arrays.fill(column, Float.NaN);
+            }
+        }
+
+        final int x, y;
+        /** Not a number for what should stay the same. */
+        final float[][] heights;
+    }
 }

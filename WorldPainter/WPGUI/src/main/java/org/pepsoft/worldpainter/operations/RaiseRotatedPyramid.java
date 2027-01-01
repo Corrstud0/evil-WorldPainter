@@ -25,6 +25,11 @@ public class RaiseRotatedPyramid extends MouseOrTabletOperation {
         return OPTIONS_PANEL;
     }
 
+    @Override
+    public boolean isSymmetrySupported() {
+        return true;
+    }
+
     protected void tick(int centreX, int centreY, boolean inverse, boolean first, float dynamicLevel) {
         final Dimension dimension = getDimension();
         if (dimension == null) {

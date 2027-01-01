@@ -22,14 +22,19 @@ Download `WorldPainter-Windows.zip` from the [latest release](https://github.com
 * A main menu with your recent worlds and server worlds, which shows whether the server is online. Right-click the picture at the top to add your own
 * Full screen without a title bar, with F11, for the main window as well as the separate 3D window
 * A noise painter, which paints the ground with a natural looking mix of blocks, and can import the presets of the Noise Painter of the Axiom mod
+* A gradient painter, which paints a gradient of two or more blocks along a line, in a circle or by height
 * A blend tool, which mixes the borders between different kinds of terrain
 * A path tool for roads and river beds through any number of points, and a ruler for distances and heights
 * A distort tool, which bends slopes and flat ground into natural looking shapes
 * A roughen tool, which makes the edges of slopes and cliffs jagged
 * A hole filler tool, which fills a hole or pit up to its rim
+* Magic Select, which selects a connected area with the same ground, height, biome or water, and Lasso Select, which selects what you draw around
+* Symmetry: mirror or turn what you do with the painting and shaping tools, in up to 8 directions around a centre that you choose
+* Water and lava that flow to ground which is lowered next to them, and a command to fill dry holes in the water
+* Keyboard shortcuts for all tools and menus, which you can change yourself
+* The real outline of a brush on the map, also for brushes that are pictures
 * Half blocks: slabs and layers of snow that make slopes smoother, painted where you want them. A map on which they are painted can't be opened in the original WorldPainter
 * Brushes that can be limited to hollows or ridges
-* Blended map edges: land around the map that runs into the terrain that Minecraft generates
 * A search field with pictures for choosing a block
 * A faster export
 * A dark theme inspired by the Axiom mod with its own icons, a larger user interface, a search field for layers, and settings windows in clear groups

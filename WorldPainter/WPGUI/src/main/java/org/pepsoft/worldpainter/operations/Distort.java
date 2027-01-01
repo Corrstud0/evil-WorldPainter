@@ -35,6 +35,16 @@ public class Distort extends AbstractBrushOperation {
     }
 
     @Override
+    public boolean isSymmetrySupported() {
+        return true;
+    }
+
+    @Override
+    protected boolean changesHeight() {
+        return true;
+    }
+
+    @Override
     protected void tick(int centreX, int centreY, boolean inverse, boolean first, float dynamicLevel) {
         final Dimension dimension = getDimension();
         if ((dimension == null) || inverse) {
@@ -54,6 +64,7 @@ public class Distort extends AbstractBrushOperation {
         final boolean smoothEdges = smoothCheckBox.isSelected(), moveTerrain = terrainCheckBox.isSelected(), applyTheme = options.isApplyTheme();
         final float lowest = dimension.getMinHeight(), highest = dimension.getMaxHeight() - 1;
         final int radius = getEffectiveRadius();
+        final Symmetry symmetry = Symmetry.getInstance();
         dimension.setEventsInhibited(true);
         try {
             for (int y = centreY - radius; y <= centreY + radius; y++) {
@@ -75,9 +86,13 @@ public class Distort extends AbstractBrushOperation {
                         continue;
                     }
                     tile.levels[index] = (byte) level;
-                    final double sourceX = x + patterns[0].getValue(x, y, 0) * distance * strength, sourceY = y + patterns[1].getValue(x, y, 0) * distance * strength;
+                    // The same on every side if the user wants symmetry
+                    final Symmetry.Turn turn = symmetry.getTurnToSource(x, y), turnBack = turn.invert();
+                    final int noiseX = turn.getX(x, y), noiseY = turn.getY(x, y);
+                    final double moveX = patterns[0].getValue(noiseX, noiseY, 0) * distance * strength, moveY = patterns[1].getValue(noiseX, noiseY, 0) * distance * strength;
+                    final double sourceX = x + turnBack.xx * moveX + turnBack.xy * moveY, sourceY = y + turnBack.yx * moveX + turnBack.yy * moveY;
                     final float originalHeight = tile.heights[index];
-                    final double height = getHeight(dimension, sourceX, sourceY, originalHeight) + patterns[2].getValue(x, y, 0) * heightDistance * strength;
+                    final double height = getHeight(dimension, sourceX, sourceY, originalHeight) + patterns[2].getValue(noiseX, noiseY, 0) * heightDistance * strength;
                     final float newHeight = Math.max(lowest, Math.min((float) height, highest));
                     if (newHeight != dimension.getHeightAt(x, y)) {
                         dimension.setHeightAt(x, y, newHeight);

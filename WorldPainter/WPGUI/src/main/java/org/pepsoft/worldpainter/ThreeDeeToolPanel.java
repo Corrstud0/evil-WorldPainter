@@ -206,7 +206,8 @@ class ThreeDeeToolPanel extends JPanel implements Scrollable {
 
             @Override
             public String getToolTipText() {
-                return button.getToolTipText();
+                // It must not seem to have one before it has been set, because then it will never be shown
+                return (super.getToolTipText() != null) ? button.getToolTipText() : null;
             }
 
             @Override

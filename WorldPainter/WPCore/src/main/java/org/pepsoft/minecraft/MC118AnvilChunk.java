@@ -59,6 +59,24 @@ public final class MC118AnvilChunk extends MCNamedBlocksChunk implements Section
         this(tags, minHeight, maxHeight, false);
     }
 
+    /**
+     * Get a material of which the properties with their default value may have been left out, as later versions of
+     * Minecraft than 26.1 do. The ones that matter to WorldPainter are added.
+     *
+     * @param properties The properties that are known. May be {@code null}.
+     */
+    public static Material getMaterialWithDefaults(String name, Map<String, String> properties) {
+        final Map<String, String> defaults = Section.DEFAULT_PROPERTIES.get(name);
+        if (defaults == null) {
+            return Material.get(name, properties);
+        }
+        final Map<String, String> allProperties = new HashMap<>(defaults);
+        if (properties != null) {
+            allProperties.putAll(properties);
+        }
+        return Material.get(name, allProperties);
+    }
+
     @SuppressWarnings("ConstantConditions") // Guaranteed by containsTag()
     public MC118AnvilChunk(Map<DataType, CompoundTag> tags, int minHeight, int maxHeight, boolean readOnly) {
         super(tags);
@@ -993,13 +1011,12 @@ public final class MC118AnvilChunk extends MCNamedBlocksChunk implements Section
                     name = ((StringTag) compoundTag.getTag(compoundTag.containsTag("") ? "" : TAG_ID_)).getValue();
                     propertiesTag = (CompoundTag) compoundTag.getTag(TAG_PROPERTIES_);
                 }
-                final Map<String, String> defaults = DEFAULT_PROPERTIES.get(name);
-                if (defaults != null) {
-                    final Map<String, String> properties = new HashMap<>(defaults);
+                if (Section.DEFAULT_PROPERTIES.containsKey(name)) {
+                    final Map<String, String> properties = new HashMap<>();
                     if (propertiesTag != null) {
                         propertiesTag.getValue().forEach((key, tag) -> properties.put(key, ((StringTag) tag).getValue()));
                     }
-                    return Material.get(name, properties);
+                    return getMaterialWithDefaults(name, properties);
                 }
             } else {
                 final CompoundTag blockSpecTag = (CompoundTag) paletteEntry;

@@ -11,7 +11,9 @@ import org.pepsoft.worldpainter.Terrain;
 import org.pepsoft.worldpainter.brushes.Brush;
 import org.pepsoft.worldpainter.brushes.LineBrush;
 import org.pepsoft.worldpainter.brushes.SymmetricBrush;
+import org.pepsoft.worldpainter.brushes.TurnedBrush;
 import org.pepsoft.worldpainter.layers.Layer;
+import org.pepsoft.worldpainter.operations.Symmetry.Turn;
 
 import java.awt.*;
 import java.awt.font.FontRenderContext;
@@ -50,9 +52,9 @@ public final class DimensionPainter {
      */
     public void drawPoint(Dimension dimension, int x, int y) {
         if (undo) {
-            paint.remove(dimension, x, y, 1.0f);
+            paint.remove(dimension, turn.getX(x, y), turn.getY(x, y), 1.0f);
         } else {
-            paint.apply(dimension, x, y, 1.0f);
+            paint.apply(dimension, turn.getX(x, y), turn.getY(x, y), 1.0f);
         }
     }
 
@@ -66,9 +68,9 @@ public final class DimensionPainter {
      */
     public void drawPoint(Dimension dimension, int x, int y, float dynamicLevel) {
         if (undo) {
-            paint.remove(dimension, x, y, dynamicLevel);
+            paint.remove(dimension, turn.getX(x, y), turn.getY(x, y), dynamicLevel);
         } else {
-            paint.apply(dimension, x, y, dynamicLevel);
+            paint.apply(dimension, turn.getX(x, y), turn.getY(x, y), dynamicLevel);
         }
     }
     
@@ -192,13 +194,9 @@ public final class DimensionPainter {
                 MY_CONSTANT_CIRCLE.setLevel(currentBrush.getLevel());
                 lineBrush = LineBrush.of(MY_CONSTANT_CIRCLE, (x2 - x1), (y2 - y1));
             }
-            paint.setBrush(lineBrush);
+            paint.setBrush((turn != Turn.NONE) ? TurnedBrush.create(lineBrush, turn) : lineBrush);
             try {
-                if (undo) {
-                    paint.remove(dimension, x1 + ((x2 - x1) / 2), y1 + ((y2 - y1) / 2), dynamicLevel);
-                } else {
-                    paint.apply(dimension, x1 + ((x2 - x1) / 2), y1 + ((y2 - y1) / 2), dynamicLevel);
-                }
+                drawPoint(dimension, x1 + ((x2 - x1) / 2), y1 + ((y2 - y1) / 2), dynamicLevel);
             } finally {
                 paint.setBrush(currentBrush);
             }
@@ -517,6 +515,14 @@ public final class DimensionPainter {
     }
 
     /**
+     * Mirror or turn points and lines. The brush of the paint should already have been mirrored or turned. Has no effect
+     * on text and on filling.
+     */
+    public void setTurn(Turn turn) {
+        this.turn = turn;
+    }
+
+    /**
      * Determine whether the paint is <em>applied</em> or <em>removed</em> by the operations. What constitutes
      * "application" or "removal" is defined by the paint.
      *
@@ -623,6 +629,7 @@ public final class DimensionPainter {
     private Paint paint;
     private int textAngle;
     private boolean undo;
+    private Turn turn = Turn.NONE;
     private Font font;
 
     public static final int ANGLE_0_DEGREES   = 0;

@@ -12,6 +12,7 @@ import org.pepsoft.worldpainter.WorldPainter;
 
 import javax.swing.*;
 import java.awt.*;
+import java.util.List;
 
 import static javax.swing.BoxLayout.X_AXIS;
 
@@ -30,6 +31,16 @@ public class Flatten extends AbstractBrushOperation {
     }
 
     @Override
+    public boolean isSymmetrySupported() {
+        return true;
+    }
+
+    @Override
+    protected boolean changesHeight() {
+        return true;
+    }
+
+    @Override
     protected void tick(final int centreX, final int centreY, final boolean inverse, final boolean first, final float dynamicLevel) {
         final Dimension dimension = getDimension();
         if (dimension == null) {
@@ -37,11 +48,18 @@ public class Flatten extends AbstractBrushOperation {
             return;
         }
         if (first) {
-            targetHeight = dimension.getHeightAt(centreX, centreY);
-            if (targetHeight == -Float.MAX_VALUE) {
+            // Every copy has the height that the ground has there
+            final List<Symmetry.Turn> turns = Symmetry.getInstance().getTurns();
+            targetHeights = new float[turns.size()];
+            for (int i = 0; i < targetHeights.length; i++) {
+                targetHeights[i] = dimension.getHeightAt(turns.get(i).getX(centreX, centreY), turns.get(i).getY(centreX, centreY));
+            }
+            if (targetHeights[0] == -Float.MAX_VALUE) {
                 DesktopUtils.beep();
             }
         }
+        // The user can only change the symmetry during a stroke with the keyboard
+        final float targetHeight = (getCopyIndex() < targetHeights.length) ? targetHeights[getCopyIndex()] : -Float.MAX_VALUE;
         if (targetHeight == -Float.MAX_VALUE) {
             return;
         }
@@ -141,7 +159,7 @@ public class Flatten extends AbstractBrushOperation {
             super.addAdditionalComponents(constraints);
         }
     };
-    private float targetHeight = -Float.MAX_VALUE;
+    private float[] targetHeights = {};
     private Mode mode = Mode.FLATTEN;
 
     private static final Icon FLATTEN_ICON = LineIcon.load("flatten");

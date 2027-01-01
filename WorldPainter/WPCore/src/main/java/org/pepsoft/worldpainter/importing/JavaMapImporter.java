@@ -341,7 +341,7 @@ public class JavaMapImporter extends MapImporter {
                                                 && ((name == MC_ICE)
                                                 || (name == MC_FROSTED_ICE)
                                                 || (material.watery)
-                                                || (((name == MC_WATER) || (name == MC_LAVA)) && (material.getProperty(LEVEL) == 0))
+                                                || (((name == MC_WATER) || (name == MC_LAVA)) && (material.getProperty(LEVEL, 0) == 0))
                                                 || material.is(WATERLOGGED))) {
                                             waterLevel = y;
                                             if (name == MC_LAVA) {
@@ -372,7 +372,7 @@ public class JavaMapImporter extends MapImporter {
                                     if ((height != -Float.MAX_VALUE) && (intHeight < maxY)) {
                                         Material materialAbove = chunk.getMaterial(xx, intHeight + 1, zz);
                                         if (materialAbove.isNamed(MC_SNOW)) {
-                                            int layers = materialAbove.getProperty(LAYERS);
+                                            int layers = materialAbove.getProperty(LAYERS, 1);
                                             height += layers * 0.125;
                                         }
                                     }

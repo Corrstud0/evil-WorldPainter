@@ -4,6 +4,7 @@ import org.lwjgl.opengl.GL;
 import org.lwjgl.opengl.GLCapabilities;
 import org.lwjgl.system.MemoryUtil;
 import org.pepsoft.worldpainter.operations.Highlight;
+import org.pepsoft.worldpainter.operations.Symmetry;
 import org.pepsoft.worldpainter.threedeeview.PerspectiveRenderer.Camera;
 import org.pepsoft.worldpainter.threedeeview.PerspectiveRenderer.Scene;
 import org.slf4j.Logger;
@@ -46,13 +47,14 @@ final class GpuRenderer {
      * Render an image.
      *
      * @param highlight The area to highlight, or {@code null} for none.
+     * @param lines     The mirrors to show on the ground, or {@code null} for none.
      * @param samples   The number of samples per pixel in each direction, for anti-aliasing.
      * @param complete  Whether everything has to be shown. If not, tiles for which there is no time yet may be missing.
      * @param cancelled Checked regularly. If it returns {@code true} rendering is aborted.
      * @return {@code true} if the image was completed; {@code false} if rendering was aborted.
      * @throws GpuException If the graphics card can't be used.
      */
-    boolean render(Scene scene, Camera camera, Highlight highlight, int[] buffer, int width, int height, int samples, boolean textures, boolean shadows, boolean complete, BooleanSupplier cancelled) throws GpuException {
+    boolean render(Scene scene, Camera camera, Highlight highlight, Symmetry.Lines lines, int[] buffer, int width, int height, int samples, boolean textures, boolean shadows, boolean complete, BooleanSupplier cancelled) throws GpuException {
         return execute(() -> {
             if (disposed) {
                 return false;
@@ -70,7 +72,7 @@ final class GpuRenderer {
             }
             updatePalette();
             updateHighlight(highlight);
-            if (! draw(scene, camera, highlight, buffer, width, height, samples, textures, shadows, cancelled)) {
+            if (! draw(scene, camera, highlight, lines, buffer, width, height, samples, textures, shadows, cancelled)) {
                 return false;
             }
             checkError();
@@ -542,7 +544,7 @@ final class GpuRenderer {
 
     // Drawing
 
-    private boolean draw(Scene scene, Camera camera, Highlight highlight, int[] buffer, int width, int height, int samples, boolean textures, boolean shadows, BooleanSupplier cancelled) {
+    private boolean draw(Scene scene, Camera camera, Highlight highlight, Symmetry.Lines lines, int[] buffer, int width, int height, int samples, boolean textures, boolean shadows, BooleanSupplier cancelled) {
         setImageSize(width, height);
         glBindFramebuffer(GL_FRAMEBUFFER, frameBuffer);
         glViewport(0, 0, width, height);
@@ -569,9 +571,22 @@ final class GpuRenderer {
         if (highlight != null) {
             final int colour = PerspectiveRenderer.getHighlightColour(highlight);
             glUniform4i(getUniform("highlightArea"), highlight.x - (baseX << TILE_SIZE_BITS), highlight.y - (baseY << TILE_SIZE_BITS), highlight.width, highlight.height);
+            // Calculate with coordinates relative to the first tile, as the shader does
+            final int offsetX = baseX << TILE_SIZE_BITS, offsetY = baseY << TILE_SIZE_BITS;
+            glUniform1i(getUniform("highlightCopies"), highlight.turnsBack.size());
+            for (int i = 0; i < highlight.turnsBack.size(); i++) {
+                final Symmetry.Turn turn = highlight.turnsBack.get(i);
+                glUniform4i(getUniform("highlightTurns[" + i + "]"), turn.xx, turn.xy, turn.yx, turn.yy);
+                glUniform2i(getUniform("highlightOffsets[" + i + "]"), turn.getX(offsetX, offsetY) - offsetX, turn.getY(offsetX, offsetY) - offsetY);
+            }
             glUniform4f(getUniform("highlightColour"), ((colour >> 16) & 0xff) / 255.0f, ((colour >> 8) & 0xff) / 255.0f, (colour & 0xff) / 255.0f, (colour >>> 24) / 255.0f);
         } else {
             glUniform4i(getUniform("highlightArea"), 0, 0, 0, 0);
+        }
+        glUniform4i(getUniform("symmetryLines"), (lines != null) ? 1 : 0, ((lines != null) && lines.leftRight) ? 1 : 0, ((lines != null) && lines.topBottom) ? 1 : 0, ((lines != null) && lines.diagonal) ? 1 : 0);
+        if (lines != null) {
+            glUniform2f(getUniform("symmetryCentre"), (float) (lines.x - (baseX << TILE_SIZE_BITS)), (float) (lines.y - (baseY << TILE_SIZE_BITS)));
+            setColour("symmetryColour", PerspectiveRenderer.LINE_COLOUR);
         }
         setColour("waterColour", waterColour);
         setColour("skyColour", skyColour);

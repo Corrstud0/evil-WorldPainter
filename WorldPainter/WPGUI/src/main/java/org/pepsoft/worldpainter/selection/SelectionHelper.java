@@ -114,6 +114,69 @@ chunks:         for (int chunkX = 0; chunkX < TILE_SIZE; chunkX += 16) {
         }, progressReceiver);
     }
 
+    /**
+     * Add columns on one tile to the selection, or remove them from it.
+     *
+     * @param columns Which ones: x plus 128 times y, relative to the tile.
+     */
+    public void editSelection(int tileX, int tileY, BitSet columns, boolean add) {
+        final Tile tile = dimension.getTileForEditing(tileX, tileY);
+        if ((tile == null) || (! (add || tile.containsOneOf(SelectionChunk.INSTANCE, SelectionBlock.INSTANCE)))) {
+            return;
+        }
+        final boolean blocksSelected = tile.hasLayer(SelectionBlock.INSTANCE), chunksSelected = tile.hasLayer(SelectionChunk.INSTANCE);
+        if (columns.cardinality() == TILE_SIZE * TILE_SIZE) {
+            // All of it, which can be done much faster
+            if (blocksSelected) {
+                tile.clearLayerData(SelectionBlock.INSTANCE);
+            }
+            if (add) {
+                tile.setBitLayerValue(SelectionChunk.INSTANCE);
+            } else if (chunksSelected) {
+                tile.clearLayerData(SelectionChunk.INSTANCE);
+            }
+            return;
+        }
+        for (int chunkX = 0; chunkX < TILE_SIZE; chunkX += 16) {
+            for (int chunkY = 0; chunkY < TILE_SIZE; chunkY += 16) {
+                int count = 0;
+                for (int dy = 0; dy < 16; dy++) {
+                    final int start = chunkX | ((chunkY | dy) << TILE_SIZE_BITS);
+                    for (int i = columns.nextSetBit(start); (i >= 0) && (i < start + 16); i = columns.nextSetBit(i + 1)) {
+                        count++;
+                    }
+                }
+                final boolean chunkSelected = chunksSelected && tile.getBitLayerValue(SelectionChunk.INSTANCE, chunkX, chunkY);
+                if ((count == 0) || (chunkSelected && add)) {
+                    continue;
+                }
+                int selected = (add && (count == 256)) ? 256 : 0;
+                for (int dy = 0; (dy < 16) && (selected < 256); dy++) {
+                    for (int dx = 0; dx < 16; dx++) {
+                        final int x = chunkX | dx, y = chunkY | dy;
+                        final boolean blockSelected = blocksSelected && tile.getBitLayerValue(SelectionBlock.INSTANCE, x, y);
+                        final boolean select = columns.get(x | (y << TILE_SIZE_BITS)) ? add : (chunkSelected || blockSelected);
+                        if (select != blockSelected) {
+                            tile.setBitLayerValue(SelectionBlock.INSTANCE, x, y, select);
+                        }
+                        if (select) {
+                            selected++;
+                        }
+                    }
+                }
+                if (chunkSelected) {
+                    tile.setBitLayerValue(SelectionChunk.INSTANCE, chunkX, chunkY, false);
+                } else if (selected == 256) {
+                    // Use the more efficient layer
+                    if (tile.hasLayer(SelectionBlock.INSTANCE)) {
+                        clearTile(tile, SelectionBlock.INSTANCE, chunkX, chunkY, 16, 16);
+                    }
+                    tile.setBitLayerValue(SelectionChunk.INSTANCE, chunkX, chunkY, true);
+                }
+            }
+        }
+    }
+
     public void removeFromSelection(Shape shape) {
         editSelection(shape, false);
     }
