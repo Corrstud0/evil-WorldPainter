@@ -2,8 +2,12 @@ package org.pepsoft.worldpainter.sync;
 
 import org.pepsoft.minecraft.Chunk;
 import org.pepsoft.minecraft.Material;
+import org.pepsoft.worldpainter.exporting.SurfaceSmoother;
 
 import java.util.Arrays;
+import java.util.BitSet;
+import java.util.Collections;
+import java.util.Map;
 import java.util.function.ToIntFunction;
 
 import static org.pepsoft.worldpainter.sync.BlockKind.*;
@@ -24,9 +28,32 @@ final class ChunkObjects {
      * @param getId     Provides the numbers of the materials.
      * @param allDepths Whether to look for constructions all the way down.
      * @param findCaves Whether to look for caves and overhangs; see {@link #gaps}.
+     * @param findDetails Whether to add the {@link BlockDetails}.
      */
-    static ChunkObjects scan(Chunk chunk, int minHeight, int maxHeight, short[] ground, ToIntFunction<Material> getId, boolean allDepths, boolean findCaves) {
+    static ChunkObjects scan(Chunk chunk, int minHeight, int maxHeight, short[] ground, ToIntFunction<Material> getId, boolean allDepths, boolean findCaves, boolean findDetails) {
+        final BitSet halfSteps = findHalfSteps(chunk, maxHeight, ground);
+        final ChunkObjects result = scan(chunk, minHeight, maxHeight, ground, getId, allDepths, findCaves, findDetails, halfSteps);
+        // If anything else has been built in the chunk the slabs could be part of that
+        return (result.built && (! halfSteps.isEmpty())) ? scan(chunk, minHeight, maxHeight, ground, getId, allDepths, findCaves, findDetails, new BitSet()) : result;
+    }
+
+    /**
+     * Find the columns where the ground is finished with a slab, like the {@link SurfaceSmoother} does.
+     */
+    private static BitSet findHalfSteps(Chunk chunk, int maxHeight, short[] ground) {
+        final BitSet result = new BitSet();
+        for (int column = 0; column < 256; column++) {
+            final int x = column & 0xf, y = ground[column], z = column >> 4;
+            if ((y >= chunk.getMinHeight()) && (y + 1 < maxHeight) && SurfaceSmoother.isHalfStep(chunk.getMaterial(x, y + 1, z), chunk.getMaterial(x, y, z))) {
+                result.set(column);
+            }
+        }
+        return result;
+    }
+
+    private static ChunkObjects scan(Chunk chunk, int minHeight, int maxHeight, short[] ground, ToIntFunction<Material> getId, boolean allDepths, boolean findCaves, boolean findDetails, BitSet halfSteps) {
         final ChunkObjects result = new ChunkObjects(chunk.getxPos(), chunk.getzPos(), minHeight, ground);
+        result.halfSteps = halfSteps;
         int highest = minHeight - 1, lowest = maxHeight;
         final int[] tops = new int[256];
         for (int column = 0; column < 256; column++) {
@@ -45,6 +72,7 @@ final class ChunkObjects {
         int count = 0;
         Material previous = null;
         BlockKind previousKind = null;
+        final Map<Integer, String> details = findDetails ? BlockDetails.find(chunk, minHeight) : Collections.emptyMap();
         for (int y = lowest; y <= highest; y++) {
             for (int column = 0; column < 256; column++) {
                 if ((y <= ground[column]) || (y > tops[column])) {
@@ -56,7 +84,7 @@ final class ChunkObjects {
                     previousKind = BlockKind.of(material);
                 }
                 BlockKind kind = previousKind;
-                if ((kind == AIR) || (kind == FLUID) || (kind == ICE) || ((kind == SNOW) && (y == ground[column] + 1))) {
+                if ((kind == AIR) || (kind == FLUID) || (kind == ICE) || (((kind == SNOW) || halfSteps.get(column)) && (y == ground[column] + 1))) {
                     continue;
                 } else if (kind == SNOW) {
                     // It lies on something else than the ground, so it belongs to that
@@ -69,8 +97,10 @@ final class ChunkObjects {
                     materials = Arrays.copyOf(materials, count * 2);
                     kinds = Arrays.copyOf(kinds, count * 2);
                 }
-                positions[count] = ((y - minHeight) << 8) | column;
-                materials[count] = getId.applyAsInt(material);
+                final int position = ((y - minHeight) << 8) | column;
+                final String blockDetails = details.isEmpty() ? null : details.get(position);
+                positions[count] = position;
+                materials[count] = getId.applyAsInt((blockDetails != null) ? BlockDetails.add(material, blockDetails) : material);
                 kinds[count++] = (byte) kind.ordinal();
             }
         }
@@ -199,6 +229,8 @@ final class ChunkObjects {
     int[] groups;
     /** Whether something has been built in this chunk, on or just below the surface. */
     boolean built;
+    /** The columns where the ground is finished with a slab, which is not among the blocks. */
+    BitSet halfSteps;
     /** Per column the number of open spaces below the surface, or {@code null} if they have not been looked for. */
     byte[] gapCounts;
     /**

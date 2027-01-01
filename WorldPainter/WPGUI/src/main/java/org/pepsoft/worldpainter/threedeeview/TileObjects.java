@@ -166,7 +166,9 @@ final class TileObjects {
             showExistingCaves = (config == null) || config.isThreeDeeExistingCaveShapes();
         }
 
-        TileObjects build(Tile originalTile) {
+        TileObjects build(Tile currentTile) {
+            // Including the holes in which something stands that was moved or copied
+            final Tile originalTile = builds.getShownTile(dimension.getOriginal(), currentTile);
             if (layerVisibility == LayerVisibilityMode.NONE) {
                 if (existingMap == null) {
                     return addCaves(originalTile, EMPTY);
@@ -380,7 +382,7 @@ final class TileObjects {
          */
         private void placeExistingObjects(Tile tile, World world) {
             if ((existingMap != null) && (showExistingPlants || showExistingBuildings)) {
-                existingMap.visitObjects(dimension, builds, tile.getX(), tile.getY(), showExistingPlants, showExistingBuildings, world::setMaterialAt);
+                existingMap.visitObjects(dimension.getOriginal(), builds, tile.getX(), tile.getY(), showExistingPlants, showExistingBuildings, world::setMaterialAt);
             }
         }
 
@@ -495,7 +497,7 @@ final class TileObjects {
                 tileY = tile.getY();
                 for (int dy = -1; dy <= 1; dy++) {
                     for (int dx = -1; dx <= 1; dx++) {
-                        tiles[(dx + 1) + (dy + 1) * 3] = ((dx == 0) && (dy == 0)) ? tile : dimension.getTile(new Point(tileX + dx, tileY + dy));
+                        tiles[(dx + 1) + (dy + 1) * 3] = ((dx == 0) && (dy == 0)) ? tile : builds.getShownTile(dimension.getOriginal(), dimension.getTile(new Point(tileX + dx, tileY + dy)));
                     }
                 }
             }

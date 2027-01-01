@@ -53,6 +53,7 @@ public class BrushOptions extends javax.swing.JPanel implements Observer {
      */
     public BrushOptions() {
         initComponents();
+        initCurvature();
         arrangeInSections();
         
         // Eliminate thousands separators to make spinners smaller:
@@ -93,7 +94,40 @@ public class BrushOptions extends javax.swing.JPanel implements Observer {
         row = addHeading(row, "Slope");
         row = addRow(row, checkBoxAboveSlope);
         row = addRow(row, checkBoxBelowSlope);
-        addRow(row, spinnerSlope, jLabel1);
+        row = addRow(row, spinnerSlope, jLabel1);
+        row = addHeading(row, "Hollows and ridges");
+        row = addRow(row, checkBoxHollows);
+        row = addRow(row, checkBoxRidges);
+        row = addRow(row, spinnerCurvatureDepth, labelCurvatureDepth);
+        addRow(row, spinnerCurvatureRadius, labelCurvatureRadius);
+    }
+
+    private void initCurvature() {
+        checkBoxHollows.setToolTipText("Only where the land around is higher: valleys, holes, the foot of slopes");
+        checkBoxRidges.setToolTipText("Only where the land around is lower: ridges, peaks, the top edge of slopes");
+        spinnerCurvatureDepth.setToolTipText("<html>How much higher (for hollows) or lower (for ridges) the land around must be.<br>Lower this to include gentle ones</html>");
+        spinnerCurvatureRadius.setToolTipText("<html>How far around every block the land is compared with it.<br>Raise this for wide valleys and ridges</html>");
+        spinnerCurvatureDepth.setEditor(new NumberEditor(spinnerCurvatureDepth, "0.0"));
+        for (JComponent component: new JComponent[] {checkBoxHollows, checkBoxRidges, spinnerCurvatureDepth, spinnerCurvatureRadius, labelCurvatureDepth, labelCurvatureRadius}) {
+            // The same as the others
+            component.setFont(spinnerSlope.getFont());
+        }
+        for (JCheckBox checkBox: new JCheckBox[] {checkBoxHollows, checkBoxRidges}) {
+            checkBox.addActionListener(e -> {
+                if (checkBox.isSelected()) {
+                    ((checkBox == checkBoxHollows) ? checkBoxRidges : checkBoxHollows).setSelected(false);
+                }
+                setControlStates();
+                filterChanged();
+            });
+        }
+        spinnerCurvatureDepth.addChangeListener(e -> filterChanged());
+        spinnerCurvatureRadius.addChangeListener(e -> filterChanged());
+        setControlStates();
+    }
+
+    private int getCurvatureMode() {
+        return checkBoxHollows.isSelected() ? DefaultFilter.CURVATURE_HOLLOWS : (checkBoxRidges.isSelected() ? DefaultFilter.CURVATURE_BUMPS : DefaultFilter.CURVATURE_NONE);
     }
 
     private int addHeading(int row, String text) {
@@ -153,7 +187,7 @@ public class BrushOptions extends javax.swing.JPanel implements Observer {
         if (checkBoxInSelection.isSelected() || checkBoxOutsideSelection.isSelected() || checkBoxAbove.isSelected()
                 || checkBoxBelow.isSelected() || checkBoxReplace.isSelected() || (onlyOn != null)
                 || checkBoxExceptOn.isSelected() || (exceptOn != null) || checkBoxAboveSlope.isSelected()
-                || checkBoxBelowSlope.isSelected()) {
+                || checkBoxBelowSlope.isSelected() || (getCurvatureMode() != DefaultFilter.CURVATURE_NONE)) {
             return new DefaultFilter(App.getInstance().getDimension(),
                     checkBoxInSelection.isSelected(),
                     checkBoxOutsideSelection.isSelected(),
@@ -165,7 +199,8 @@ public class BrushOptions extends javax.swing.JPanel implements Observer {
                     checkBoxExceptOn.isSelected(),
                     exceptOn,
                     (checkBoxAboveSlope.isSelected() || checkBoxBelowSlope.isSelected()) ? (Integer) spinnerSlope.getValue() : -1,
-                    checkBoxAboveSlope.isSelected());
+                    checkBoxAboveSlope.isSelected())
+                    .withCurvature(getCurvatureMode(), ((Number) spinnerCurvatureDepth.getValue()).floatValue(), (Integer) spinnerCurvatureRadius.getValue());
         } else {
             return null;
         }
@@ -181,6 +216,8 @@ public class BrushOptions extends javax.swing.JPanel implements Observer {
             checkBoxExceptOn.setSelected(false);
             checkBoxAboveSlope.setSelected(false);
             checkBoxBelowSlope.setSelected(false);
+            checkBoxHollows.setSelected(false);
+            checkBoxRidges.setSelected(false);
             onlyOn = exceptOn = null;
         } else {
             checkBoxInSelection.setSelected(filter.inSelection);
@@ -197,6 +234,12 @@ public class BrushOptions extends javax.swing.JPanel implements Observer {
             checkBoxBelowSlope.setSelected(filter.checkSlope && (! filter.slopeIsAbove));
             if (filter.degrees >= 0) {
                 spinnerSlope.setValue(filter.degrees);
+            }
+            checkBoxHollows.setSelected(filter.getCurvatureMode() == DefaultFilter.CURVATURE_HOLLOWS);
+            checkBoxRidges.setSelected(filter.getCurvatureMode() == DefaultFilter.CURVATURE_BUMPS);
+            if (filter.getCurvatureMode() != DefaultFilter.CURVATURE_NONE) {
+                spinnerCurvatureDepth.setValue(Math.round(filter.getCurvatureDepth() * 10) / 10.0);
+                spinnerCurvatureRadius.setValue(filter.getCurvatureRadius());
             }
             checkBoxReplace.setSelected(filter.onlyOn);
             checkBoxExceptOn.setSelected(filter.exceptOn);
@@ -515,6 +558,8 @@ public class BrushOptions extends javax.swing.JPanel implements Observer {
         spinnerAbove.setEnabled(checkBoxAbove.isSelected());
         spinnerBelow.setEnabled(checkBoxBelow.isSelected());
         spinnerSlope.setEnabled(checkBoxAboveSlope.isSelected() || checkBoxBelowSlope.isSelected());
+        spinnerCurvatureDepth.setEnabled(getCurvatureMode() != DefaultFilter.CURVATURE_NONE);
+        spinnerCurvatureRadius.setEnabled(getCurvatureMode() != DefaultFilter.CURVATURE_NONE);
         buttonReplace.setEnabled(checkBoxReplace.isSelected());
         buttonExceptOn.setEnabled(checkBoxExceptOn.isSelected());
         checkBoxFeather.setEnabled(checkBoxAbove.isSelected() || checkBoxBelow.isSelected());
@@ -1177,6 +1222,10 @@ public class BrushOptions extends javax.swing.JPanel implements Observer {
     private javax.swing.JSpinner spinnerBelow;
     private javax.swing.JSpinner spinnerSlope;
     // End of variables declaration//GEN-END:variables
+
+    private final JCheckBox checkBoxHollows = new JCheckBox("Only in hollows"), checkBoxRidges = new JCheckBox("Only on ridges");
+    private final JSpinner spinnerCurvatureDepth = new JSpinner(new SpinnerNumberModel(1.0, 0.1, 40.0, 0.1)), spinnerCurvatureRadius = new JSpinner(new SpinnerNumberModel(4, 2, 48, 1));
+    private final JLabel labelCurvatureDepth = new JLabel("blocks deep or high"), labelCurvatureRadius = new JLabel("blocks around");
 
     private ColourScheme colourScheme;
     private CustomBiomeManager customBiomeManager;

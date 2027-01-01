@@ -4,7 +4,9 @@ import org.json.simple.JSONArray;
 import org.json.simple.JSONObject;
 import org.pepsoft.minecraft.Material;
 
+import java.awt.image.BufferedImage;
 import java.util.*;
+import java.util.List;
 
 /**
  * The exact shape of a kind of block, from the Minecraft installation of the user. It consists of flat rectangles, which can
@@ -88,6 +90,10 @@ final class BlockModel {
             if (quad != null) {
                 quads.add(quad);
             }
+        }
+        final List<Face> text = SignText.getFaces(material, faces);
+        if (faces.size() + text.size() <= MAX_QUADS) {
+            text.forEach(face -> quads.add(face.toQuad(false, 0xffffff)));
         }
         return quads.isEmpty() ? null : new BlockModel(quads, cross);
     }
@@ -299,6 +305,43 @@ final class BlockModel {
             this.uvLock = uvLock;
             this.shadeDirection = shadeDirection;
             this.colour = colour;
+            image = null;
+        }
+
+        /** Create a side with a texture that is not in a file of Minecraft. */
+        Face(double[] corner, double[] right, double[] below, double[] uv, BufferedImage image) {
+            this.corner = corner;
+            this.right = right;
+            this.below = below;
+            this.uv = uv;
+            this.image = image;
+            rotation = 0;
+            texture = "";
+            tinted = uvLock = false;
+            shadeDirection = null;
+            colour = 0xffffff;
+        }
+
+        /**
+         * Divide it into pieces with at most 16 by 16 pixels, because that is the highest resolution of a texture. Only for one with an
+         * image, and with a texture that has not been turned.
+         */
+        List<Face> split() {
+            final double unit = image.getWidth() / 16.0;
+            final int columns = Math.max((int) Math.ceil(Math.abs(uv[2] - uv[0]) * unit / 16 - 0.01), 1), rows = Math.max((int) Math.ceil(Math.abs(uv[3] - uv[1]) * unit / 16 - 0.01), 1);
+            final List<Face> result = new ArrayList<>();
+            for (int i = 0; i < columns * rows; i++) {
+                final double u = (double) (i % columns) / columns, v = (double) (i / columns) / rows;
+                final double[] pieceCorner = new double[3], pieceRight = new double[3], pieceBelow = new double[3];
+                for (int j = 0; j < 3; j++) {
+                    pieceCorner[j] = corner[j] + right[j] * u + below[j] * v;
+                    pieceRight[j] = right[j] / columns;
+                    pieceBelow[j] = below[j] / rows;
+                }
+                final double width = (uv[2] - uv[0]) / columns, height = (uv[3] - uv[1]) / rows, left = uv[0] + (i % columns) * width, top = uv[1] + (i / columns) * height;
+                result.add(new Face(pieceCorner, pieceRight, pieceBelow, new double[] {left, top, left + width, top + height}, image));
+            }
+            return result;
         }
 
         /** Turn it around the centre of the block. */
@@ -354,7 +397,7 @@ final class BlockModel {
             final double u1 = Math.min(start[0], Math.min(start[0] + alongRight[0] + alongBelow[0], Math.min(start[0] + alongRight[0], start[0] + alongBelow[0])));
             final double v1 = Math.min(start[1], Math.min(start[1] + alongRight[1] + alongBelow[1], Math.min(start[1] + alongRight[1], start[1] + alongBelow[1])));
             final double[] region = {u1, v1, u1 + Math.abs(alongRight[0]) + Math.abs(alongBelow[0]), v1 + Math.abs(alongRight[1]) + Math.abs(alongBelow[1])};
-            final BlockTextures.Texture pixels = BlockTextures.getModelTexture(texture, region, mapColour, tint);
+            final BlockTextures.Texture pixels = (image != null) ? BlockTextures.getImageTexture(image, region) : BlockTextures.getModelTexture(texture, region, mapColour, tint);
             if (pixels == null) {
                 return null;
             }
@@ -431,6 +474,8 @@ final class BlockModel {
         final boolean tinted;
         /** The colour by which to multiply the texture. */
         final int colour;
+        /** The texture if it is not in a file of Minecraft, or {@code null}. */
+        private final BufferedImage image;
 
         /** Per axis (X, Y and Z in Minecraft) the number of the first of the two sides. */
         private static final int[] SIDES = {0, 4, 2};

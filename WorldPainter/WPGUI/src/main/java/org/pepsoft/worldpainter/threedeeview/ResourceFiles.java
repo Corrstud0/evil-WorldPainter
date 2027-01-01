@@ -258,7 +258,7 @@ final class ResourceFiles {
     private final Map<String, Integer> originalWidths = new HashMap<>();
 
     private static final int MAX_FILE_SIZE = 16 << 20, LARGE_FILE_SIZE = 32 << 10;
-    private static final Pattern ENTITY_TEXTURES = Pattern.compile("textures/entity/(chest/.*|shulker/shulker.*|banner/(banner_)?base|conduit/base|decorated_pot/decorated.*"
+    private static final Pattern ENTITY_TEXTURES = Pattern.compile("textures/entity/(chest/.*|shulker/shulker.*|banner/.*|conduit/base|decorated_pot/decorated.*"
             + "|skeleton/(wither_)?skeleton|creeper/creeper|zombie/zombie|piglin/piglin|player/wide/steve)\\.png");
     /** What mods keep in the directories which have nothing to do with blocks. */
     private static final Set<String> OTHER_TEXTURES = new HashSet<>(Arrays.asList("gui", "mob_effect", "particle", "environment", "painting", "models", "misc", "map", "colormap", "effect", "trims", "entity", "armor"));

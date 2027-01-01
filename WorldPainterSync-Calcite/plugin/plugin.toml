@@ -1,0 +1,5 @@
+id = "worldpaintersync"
+name = "WorldPainter Sync"
+version = "0.3.0"
+api_version = "1.20"
+capabilities = ["action_audit", "commands", "console", "events", "files", "persistence", "player_admin", "sockets", "virtual", "whole_world", "world_write"]

@@ -16,12 +16,9 @@ import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.server.PluginDisableEvent;
 import org.bukkit.event.server.PluginEnableEvent;
 
-import java.util.ArrayDeque;
-import java.util.Deque;
-import java.util.List;
+import org.pepsoft.worldpainter.syncplugin.ChatLog.Type;
+
 import java.util.Properties;
-import java.util.UUID;
-import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
 
 /**
@@ -87,7 +84,7 @@ final class Chat implements Listener {
         try {
             final DiscordChat newDiscord = new DiscordChat(text -> {
                 if (isDiscordEnabled()) {
-                    add(Type.CHAT, text);
+                    log.add(Type.CHAT, text);
                 }
             });
             newDiscord.connect();
@@ -143,19 +140,8 @@ final class Chat implements Listener {
 
     private void add(Type type, Component message) {
         if (message != null) {
-            add(type, PlainTextComponentSerializer.plainText().serialize(message));
+            log.add(type, PlainTextComponentSerializer.plainText().serialize(message));
         }
-    }
-
-    private synchronized void add(Type type, String text) {
-        text = clean(text);
-        if (text.isEmpty()) {
-            return;
-        }
-        if (messages.size() >= MAX_MESSAGES) {
-            messages.removeFirst();
-        }
-        messages.addLast(new Message(++lastId, type, shorten(text, MAX_SHOWN_LENGTH)));
     }
 
     /**
@@ -163,26 +149,10 @@ final class Chat implements Listener {
      *
      * @param position What the previous response contained, or an empty string to get the latest messages.
      */
-    synchronized void describe(String position, Properties response) {
-        if (! plugin.getConfig().getBoolean("chat", true)) {
-            return;
+    void describe(String position, Properties response) {
+        if (plugin.getConfig().getBoolean("chat", true)) {
+            log.describe(position, response);
         }
-        final int p = position.indexOf('.');
-        long after = -1;
-        if ((p != -1) && position.substring(0, p).equals(session)) {
-            try {
-                after = Long.parseLong(position.substring(p + 1));
-            } catch (NumberFormatException e) {
-                // Send everything
-            }
-        }
-        final long first = after;
-        final List<Message> newMessages = messages.stream().filter(message -> message.id > first).toList();
-        for (int i = 0; i < newMessages.size(); i++) {
-            response.setProperty("message." + i, newMessages.get(i).type.name() + " " + newMessages.get(i).text);
-        }
-        response.setProperty("messages", Integer.toString(newMessages.size()));
-        response.setProperty("chat", session + "." + lastId);
     }
 
     /**
@@ -195,65 +165,23 @@ final class Chat implements Listener {
         if (! plugin.getConfig().getBoolean("chat", true)) {
             throw new SyncException("The chat is turned off for WorldPainter in the config.yml of the plugin.");
         }
-        name = Cameras.cleanName(name);
-        text = clean(text);
-        if (text.isEmpty()) {
-            throw new SyncException("There is nothing to say.");
-        } else if (text.startsWith("/")) {
-            throw new SyncException("Commands can't be used from WorldPainter.");
-        } else if (text.length() > MAX_LENGTH) {
-            throw new SyncException("The message is too long.");
-        }
-        synchronized (this) {
-            final long now = System.nanoTime();
-            while ((! times.isEmpty()) && (now - times.peekFirst() > PERIOD)) {
-                times.removeFirst();
-            }
-            if (times.size() >= MAX_MESSAGES_PER_PERIOD) {
-                throw new SyncException("Too many messages; wait a few seconds.");
-            }
-            times.addLast(now);
-        }
+        name = CameraList.cleanName(name);
+        text = log.check(text);
         final String sender = name, said = text;
         Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> sayInDiscord(sender, said));
         final String line = name.isEmpty() ? text : ("<" + name + "> " + text);
-        final Component message = Component.text(PREFIX, COLOUR).append(Component.text(line, NamedTextColor.WHITE));
+        final Component message = Component.text(ChatLog.PREFIX, TextColor.color(ChatLog.COLOUR)).append(Component.text(line, NamedTextColor.WHITE));
         Bukkit.getScheduler().runTask(plugin, () -> {
             // To all players and the console
             Bukkit.getServer().sendMessage(message);
-            add(Type.WORLDPAINTER, PREFIX + line);
+            log.add(Type.WORLDPAINTER, ChatLog.PREFIX + line);
         });
     }
 
-    /**
-     * Leave out line breaks, formatting codes, and everything that can change the order of the text around it.
-     */
-    private static String clean(String text) {
-        return text.replaceAll("\u00a7.?|[\\p{Cc}\u2028-\u202e\u2066-\u2069]", " ").replaceAll(" +", " ").strip();
-    }
-
-    private static String shorten(String text, int length) {
-        return (text.length() > length) ? (text.substring(0, Character.isHighSurrogate(text.charAt(length - 1)) ? (length - 1) : length) + "...") : text;
-    }
-
     private final SyncPlugin plugin;
-    /** The last one is the latest. */
-    private final Deque<Message> messages = new ArrayDeque<>();
-    /** When the latest messages were sent from WorldPainter. */
-    private final Deque<Long> times = new ArrayDeque<>();
-    /** Different every time the server starts, because then the numbers start over. */
-    private final String session = UUID.randomUUID().toString();
-    private long lastId;
+    private final ChatLog log = new ChatLog();
     /** {@code null} if DiscordSRV is not running. */
     private volatile DiscordChat discord;
 
-    private static final int MAX_MESSAGES = 50, MAX_LENGTH = 256, MAX_SHOWN_LENGTH = 500, MAX_MESSAGES_PER_PERIOD = 10;
-    /** In nanoseconds. */
-    private static final long PERIOD = TimeUnit.SECONDS.toNanos(10);
-    private static final String PREFIX = "[WorldPainter] ", DISCORD_PLUGIN = "DiscordSRV";
-    private static final TextColor COLOUR = TextColor.color(0x55c8ff);
-
-    private enum Type {CHAT, EVENT, WORLDPAINTER}
-
-    private record Message(long id, Type type, String text) {}
+    private static final String DISCORD_PLUGIN = "DiscordSRV";
 }

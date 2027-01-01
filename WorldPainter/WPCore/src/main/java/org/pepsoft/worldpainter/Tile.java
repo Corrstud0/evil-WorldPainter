@@ -1699,25 +1699,25 @@ public class Tile extends InstanceKeeper implements Serializable, UndoListener, 
         if ((undoManager != null) && (! readableBuffers.contains(buffer))) {
             switch (buffer) {
                 case HEIGHTMAP:
-                    heightMap = undoManager.getBuffer(HEIGHTMAP_BUFFER_KEY);
+                    heightMap = getBuffer(HEIGHTMAP_BUFFER_KEY, heightMap);
                     break;
                 case TALL_HEIGHTMAP:
-                    tallHeightMap = undoManager.getBuffer(TALL_HEIGHTMAP_BUFFER_KEY);
+                    tallHeightMap = getBuffer(TALL_HEIGHTMAP_BUFFER_KEY, tallHeightMap);
                     break;
                 case TERRAIN:
-                    terrain = undoManager.getBuffer(TERRAIN_BUFFER_KEY);
+                    terrain = getBuffer(TERRAIN_BUFFER_KEY, terrain);
                     break;
                 case WATERLEVEL:
-                    waterLevel = undoManager.getBuffer(WATERLEVEL_BUFFER_KEY);
+                    waterLevel = getBuffer(WATERLEVEL_BUFFER_KEY, waterLevel);
                     break;
                 case TALL_WATERLEVEL:
-                    tallWaterLevel = undoManager.getBuffer(TALL_WATERLEVEL_BUFFER_KEY);
+                    tallWaterLevel = getBuffer(TALL_WATERLEVEL_BUFFER_KEY, tallWaterLevel);
                     break;
                 case LAYER_DATA:
-                    layerData = undoManager.getBuffer(LAYER_DATA_BUFFER_KEY);
+                    layerData = getBuffer(LAYER_DATA_BUFFER_KEY, layerData);
                     break;
                 case BIT_LAYER_DATA:
-                    bitLayerData = undoManager.getBuffer(BIT_LAYER_DATA_BUFFER_KEY);
+                    bitLayerData = getBuffer(BIT_LAYER_DATA_BUFFER_KEY, bitLayerData);
                     break;
                 case SEEDS:
                     seeds = undoManager.getBuffer(SEEDS_BUFFER_KEY);
@@ -1725,6 +1725,16 @@ public class Tile extends InstanceKeeper implements Serializable, UndoListener, 
             }
             readableBuffers.add(buffer);
         }
+    }
+
+    /**
+     * Get the current version of a buffer from the undo manager. When the user goes back to before this tile was added
+     * there is none. The tile will then be removed, but until then it may still be read (for instance to draw it), so it
+     * keeps what it had.
+     */
+    private <T> T getBuffer(BufferKey<T> key, T previous) {
+        final T buffer = undoManager.getBuffer(key);
+        return (buffer != null) ? buffer : previous;
     }
 
     private void ensureWriteable(TileBuffer buffer) {

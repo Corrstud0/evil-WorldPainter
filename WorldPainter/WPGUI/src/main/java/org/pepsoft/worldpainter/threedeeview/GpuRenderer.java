@@ -132,7 +132,7 @@ final class GpuRenderer {
         staleTiles.clear();
         changedEntries.clear();
         scene = null;
-        materialCount = -1;
+        paletteVersion = -1;
         detailedCount = 0;
         detailedLength = 0;
     }
@@ -475,15 +475,21 @@ final class GpuRenderer {
     // Materials
 
     private void updatePalette() {
-        final int count = palette.getCount();
-        if (count == materialCount) {
+        final int version = palette.getVersion();
+        if (version == paletteVersion) {
             return;
+        }
+        final int count = palette.getCount();
+        // They might be replaced while this is busy
+        final BlockModel[] models = new BlockModel[count + 1];
+        for (int i = 1; i <= count; i++) {
+            models[i] = palette.getModel(i);
         }
         final int[] materials = new int[(count + 1) * 8];
         int quadCount = 0;
         for (int i = 1; i <= count; i++) {
             materials[i * 8 + 6] = palette.getBlock(i) & 0xffffff;
-            final BlockModel model = palette.getModel(i);
+            final BlockModel model = models[i];
             if (model != null) {
                 materials[i * 8 + 7] = (quadCount << 8) | model.quads.length;
                 quadCount += model.quads.length;
@@ -503,7 +509,7 @@ final class GpuRenderer {
         final int[] quads = new int[Math.max(quadCount, 1) * QUAD_LENGTH];
         int offset = 0;
         for (int i = 1; i <= count; i++) {
-            final BlockModel model = palette.getModel(i);
+            final BlockModel model = models[i];
             if (model != null) {
                 for (BlockModel.Quad quad: model.quads) {
                     for (int j = 0; j < BlockModel.Quad.LENGTH; j++) {
@@ -516,13 +522,13 @@ final class GpuRenderer {
             }
         }
         setBuffer(quadBuffer, quads);
-        if ((textureCount != textureNumbers.size()) || (materialCount == -1)) {
+        if ((textureCount != textureNumbers.size()) || (paletteVersion == -1)) {
             final int[] pixels = new int[Math.max(textureNumbers.size(), 1) * BlockTextures.TEXTURE_LENGTH];
             textureNumbers.forEach((texture, number) -> BlockTextures.getPixels(texture, pixels, number * BlockTextures.TEXTURE_LENGTH));
             setBuffer(textureBuffer, pixels);
             textureCount = textureNumbers.size();
         }
-        materialCount = count;
+        paletteVersion = version;
     }
 
     private void updateHighlight(Highlight highlight) {
@@ -878,7 +884,7 @@ final class GpuRenderer {
     private Deque<int[]> staleTiles = new ArrayDeque<>();
     private final Map<Object, Integer> textureNumbers = new IdentityHashMap<>();
     private Scene scene;
-    private int tileBuffer, tableBuffer, materialBuffer, textureBuffer, highlightBuffer, quadBuffer, capacity, materialCount = -1, textureCount, detailedCount;
+    private int tileBuffer, tableBuffer, materialBuffer, textureBuffer, highlightBuffer, quadBuffer, capacity, paletteVersion = -1, textureCount, detailedCount;
     private long detailedLength;
     /** What is in the buffer for the highlight. */
     private int[] highlightBits;

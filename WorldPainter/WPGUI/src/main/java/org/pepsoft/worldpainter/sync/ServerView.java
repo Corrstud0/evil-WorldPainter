@@ -190,11 +190,13 @@ public final class ServerView {
      * A player or a camera. Immutable, but it moves smoothly to where the server last saw it.
      */
     public static final class Entity {
-        private Entity(boolean camera, String name, int colour, Posture posture, Position position, Entity previous, long now) {
+        private Entity(boolean camera, String name, int colour, Posture posture, String skin, boolean slim, Position position, Entity previous, long now) {
             this.camera = camera;
             this.name = name;
             this.colour = colour;
             this.posture = posture;
+            this.skin = skin;
+            this.slim = slim;
             if ((previous != null) && previous.target.isSame(position)) {
                 // Finish the current movement, if any
                 target = previous.target;
@@ -237,6 +239,10 @@ public final class ServerView {
         public final int colour;
         /** Only for a player. */
         public final Posture posture;
+        /** The skin of a player, or {@code null} if it is not known; see {@link BlockDetails#isSkin(String)}. */
+        public final String skin;
+        /** Whether the arms of a player are a bit thinner than normal. */
+        public final boolean slim;
         private final Position origin, target;
         private final long start;
 
@@ -379,12 +385,14 @@ public final class ServerView {
             final List<Entity> newEntities = new ArrayList<>();
             for (int i = 0; i < SyncClient.getInt(response, "players"); i++) {
                 final String[] parts = response.getProperty("player." + i, "").split(" ", 8);
-                newEntities.add(new Entity(false, parts[7], 0xffffff, Posture.valueOf(parts[6]),
+                // Older plugins don't report it, and neither is it known on a server in offline mode
+                final String[] skin = response.getProperty("player." + i + ".skin", "").split(" ", 2);
+                newEntities.add(new Entity(false, parts[7], 0xffffff, Posture.valueOf(parts[6]), BlockDetails.isSkin(skin[0]) ? skin[0] : null, (skin.length > 1) && skin[1].equals("slim"),
                         new Position(parse(parts[0]), parse(parts[1]), parse(parts[2]), parse(parts[3]), parse(parts[4]), parse(parts[5]), getScale(response, i)), previous.get(false + parts[7]), now));
             }
             for (int i = 0; i < SyncClient.getInt(response, "cameras"); i++) {
                 final String[] parts = response.getProperty("camera." + i, "").split(" ", 7);
-                newEntities.add(new Entity(true, parts[6], Integer.parseInt(parts[5], 16), null,
+                newEntities.add(new Entity(true, parts[6], Integer.parseInt(parts[5], 16), null, null, false,
                         new Position(parse(parts[0]), parse(parts[1]), parse(parts[2]), parse(parts[3]), parse(parts[3]), parse(parts[4]), 1.0), previous.get(true + parts[6]), now));
             }
             final boolean updated = (! entities.isEmpty()) || (! newEntities.isEmpty());

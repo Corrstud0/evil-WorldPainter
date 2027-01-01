@@ -16,7 +16,7 @@ import java.util.stream.Stream;
 /**
  * Finds the copies of Minecraft with mods or resource packs that have been installed with the most common launchers.
  */
-final class MinecraftInstances {
+public final class MinecraftInstances {
     private MinecraftInstances() {
         // Prevent instantiation
     }
@@ -24,7 +24,7 @@ final class MinecraftInstances {
     /**
      * Find the copies of Minecraft that have mods or active resource packs, in alphabetical order.
      */
-    static List<Instance> find() {
+    public static List<Instance> find() {
         final List<Instance> instances = new ArrayList<>();
         final File minecraftDir = MinecraftUtil.findMinecraftDir();
         if (minecraftDir != null) {
@@ -105,14 +105,14 @@ final class MinecraftInstances {
 
     private static final Logger logger = LoggerFactory.getLogger(MinecraftInstances.class);
 
-    static final class Instance {
+    public static final class Instance {
         Instance(File directory, String name, String description) {
             this.directory = directory;
             this.name = name;
             this.description = description;
         }
 
-        final File directory;
-        final String name, description;
+        public final File directory;
+        public final String name, description;
     }
 }

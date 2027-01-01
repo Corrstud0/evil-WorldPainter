@@ -3,6 +3,7 @@ package org.pepsoft.worldpainter.sync;
 import org.pepsoft.worldpainter.operations.Highlight;
 
 import java.awt.*;
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -35,6 +36,34 @@ public final class BuildSelection {
     /** Get the number of levels from the lowest to the highest block. */
     public int getHeight() {
         return height;
+    }
+
+    /**
+     * Get how deep the part in the ground is, or zero if there is none.
+     */
+    public int getCellarDepth() {
+        return parts.stream().filter(part -> part.blocks.cellar != null).mapToInt(part -> part.blocks.cellar.getDepth()).max().orElse(0);
+    }
+
+    /**
+     * Get what is above the ground, and the floor on top of the cellar.
+     *
+     * @return This if there is no cellar that can be left where it is, or {@code null} if everything is in the ground.
+     */
+    public BuildSelection withoutCellar() {
+        final List<Part> newParts = new ArrayList<>();
+        boolean changed = false;
+        int count = blockCount;
+        for (Part part: parts) {
+            // What was moved before is not on the server yet, so part of that can't stay behind
+            final Builds.Blocks blocks = (part.placement == null) ? part.blocks.withoutCellar() : part.blocks;
+            changed |= blocks != part.blocks;
+            count -= part.blocks.count - ((blocks != null) ? blocks.count : 0);
+            if (blocks != null) {
+                newParts.add((blocks != part.blocks) ? new Part(null, null, blocks, null) : part);
+            }
+        }
+        return changed ? (newParts.isEmpty() ? null : new BuildSelection(newParts, highlight, count, Math.max(height - getCellarDepth() + 1, 1), complete)) : this;
     }
 
     /**

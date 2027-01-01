@@ -7,6 +7,7 @@ import org.pepsoft.worldpainter.Tile;
 import org.pepsoft.worldpainter.World2;
 import org.pepsoft.worldpainter.exporting.JavaChunkStore;
 import org.pepsoft.worldpainter.layers.Layer;
+import org.pepsoft.worldpainter.layers.NotPresent;
 import org.pepsoft.worldpainter.layers.ReadOnly;
 import org.pepsoft.worldpainter.sync.Builds.Build;
 import org.pepsoft.worldpainter.sync.Builds.Placement;
@@ -91,7 +92,18 @@ final class Merger {
     void update(Dimension landscape, JavaChunkStore store, ProgressReceiver progressReceiver) throws OperationCancelled {
         final Set<Point> builtChunks = new HashSet<>();
         final ExistingMap previousMap = existingMap;
-        existingMap = previousMap.update(world, landscape, store, partChunks, getUnfinishedColumns(), builtChunks, progressReceiver);
+        final Map<Point, BitSet> holes = (landscape != null) ? findHoles(landscape) : Collections.emptyMap();
+        existingMap = previousMap.update(world, landscape, store, partChunks, getUnfinishedColumns(), holes, builtChunks, progressReceiver);
+        // The world has to become the same, except what the user has edited
+        holes.forEach((coords, columns) -> {
+            final Point tileCoords = new Point(coords.x >> 3, coords.y >> 3);
+            final Tile tile = landscape.getTile(tileCoords);
+            final ExistingMap.Landscape previousLandscape = previousMap.getLandscape(tileCoords.x, tileCoords.y);
+            final int chunk = (coords.x & 7) | ((coords.y & 7) << 3);
+            if ((tile != null) && (previousLandscape != null) && previousLandscape.present[chunk]) {
+                changedGround.add(new ChangedGround(tileCoords, new ExistingMap.TileChanges(tile, previousLandscape), columns.stream().map(column -> ExistingMap.getIndex(chunk, column)).toArray()));
+            }
+        });
         if (landscape != null) {
             moveLocks(builtChunks);
         } else if (! partBuilds.isEmpty()) {
@@ -109,6 +121,36 @@ final class Merger {
                 }
             }
         }
+    }
+
+    /**
+     * Get the columns, per chunk, in which a hole was made for what was moved or copied, or in which one was filled.
+     */
+    private Map<Point, BitSet> findHoles(Dimension landscape) {
+        final Map<Point, BitSet> result = new HashMap<>();
+        for (Build build: partBuilds) {
+            if (build.blocks.cellar == null) {
+                continue;
+            }
+            final List<Placement> placements = new ArrayList<>(build.placements);
+            if (build.removed) {
+                placements.add(Placement.ORIGINAL);
+            }
+            for (Placement placement: placements) {
+                for (Cellar.ChunkCellar chunk: build.blocks.cellar.getChunks()) {
+                    for (int column: chunk.columns) {
+                        final int sourceX = (chunk.x << 4) | (column & 0xf), sourceZ = (chunk.z << 4) | (column >> 4);
+                        final int x = placement.getX(sourceX, sourceZ), z = placement.getZ(sourceX, sourceZ);
+                        final Point coords = new Point(x >> 4, z >> 4);
+                        if (partChunks.contains(coords)) {
+                            result.computeIfAbsent(coords, key -> new BitSet()).set((x & 0xf) | ((z & 0xf) << 4));
+                        }
+                    }
+                }
+            }
+        }
+        result.keySet().removeIf(coords -> (! landscape.isTilePresent(coords.x >> 3, coords.y >> 3)) || landscape.getTile(coords.x >> 3, coords.y >> 3).getBitLayerValue(NotPresent.INSTANCE, (coords.x & 7) << 4, (coords.y & 7) << 4));
+        return result;
     }
 
     /**
@@ -186,6 +228,14 @@ final class Merger {
                     if (! columns.get(column)) {
                         final int index = ExistingMap.getIndex((coords.x & 7) | ((coords.y & 7) << 3), column);
                         editableTile.clearLayerData(index & TILE_SIZE_MASK, index >> TILE_SIZE_BITS, ExistingMap.PERMANENT_LAYERS);
+                    }
+                }
+            }
+            for (ChangedGround ground: changedGround) {
+                if (dimension.isTilePresent(ground.tileCoords.x, ground.tileCoords.y)) {
+                    final Tile tile = dimension.getTileForEditing(ground.tileCoords.x, ground.tileCoords.y);
+                    for (int index: ground.columns) {
+                        ground.changes.change(tile, index, false);
                     }
                 }
             }
@@ -336,8 +386,23 @@ final class Merger {
     private final Map<Build, String> buildProblems = new LinkedHashMap<>();
     /** The chunks in which something was put, and the ones in which nothing that was built is left. */
     private final Set<Point> placedChunks = new HashSet<>(), chunksToUnlock = new HashSet<>();
+    /** Where the ground is different on the server because of what was moved, copied or deleted. */
+    private final List<ChangedGround> changedGround = new ArrayList<>();
     private long changeCount;
     private ExistingMap existingMap;
     private boolean layersRemoved, interrupted;
     private String problem;
+
+    private static final class ChangedGround {
+        ChangedGround(Point tileCoords, ExistingMap.TileChanges changes, int[] columns) {
+            this.tileCoords = tileCoords;
+            this.changes = changes;
+            this.columns = columns;
+        }
+
+        final Point tileCoords;
+        final ExistingMap.TileChanges changes;
+        /** The indices of the columns in the tile. */
+        final int[] columns;
+    }
 }

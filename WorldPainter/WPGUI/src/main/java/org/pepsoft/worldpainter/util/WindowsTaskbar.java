@@ -45,13 +45,29 @@ public final class WindowsTaskbar {
         }
         Toolkit.getDefaultToolkit().addAWTEventListener(event -> {
             if ((event.getID() == WindowEvent.WINDOW_OPENED) && (event.getSource() instanceof Frame)) {
-                // Use a separate thread, so that COM can be initialised without affecting that of AWT
-                final Thread thread = new Thread(() -> identifyWindows(program), "Taskbar Identifier");
-                thread.setDaemon(true);
-                thread.start();
+                identifyLater(program);
             }
         }, AWTEvent.WINDOW_EVENT_MASK);
+        installedProgram = program;
     }
+
+    /**
+     * Identify the windows again, because one of them was replaced without being opened as far as Java is concerned.
+     */
+    public static void refresh() {
+        if (installedProgram != null) {
+            identifyLater(installedProgram);
+        }
+    }
+
+    private static void identifyLater(Path program) {
+        // Use a separate thread, so that COM can be initialised without affecting that of AWT
+        final Thread thread = new Thread(() -> identifyWindows(program), "Taskbar Identifier");
+        thread.setDaemon(true);
+        thread.start();
+    }
+
+    private static Path installedProgram;
 
     private static Path getProgram() {
         try {

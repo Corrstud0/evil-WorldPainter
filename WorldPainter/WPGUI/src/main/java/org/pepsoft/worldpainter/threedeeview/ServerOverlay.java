@@ -100,6 +100,13 @@ final class ServerOverlay {
         }
     }
 
+    /**
+     * Set whether to show the chat, and not only the players and cameras.
+     */
+    void setChatShown(boolean chatShown) {
+        this.chatShown = chatShown;
+    }
+
     void openChat() {
         chatField.setVisible(true);
         chatField.requestFocusInWindow();
@@ -205,7 +212,11 @@ final class ServerOverlay {
             g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
             lastCamera = camera;
             paintEntities(g2, scene, camera);
-            paintChat(g2);
+            if (chatShown) {
+                paintChat(g2);
+            } else {
+                chatArea.setBounds(0, 0, 0, 0);
+            }
         } finally {
             g2.dispose();
         }
@@ -240,11 +251,12 @@ final class ServerOverlay {
             if ((bounds != null) && (bounds.height >= MIN_HEIGHT)) {
                 sprite = sprites.get(key);
                 final double swing = Math.min(entity.getSpeed(now) / WALKING_SPEED, 1.2) * Math.sin(now / 1e9 * Math.PI * 2 * STEPS_PER_SECOND);
-                final boolean same = (sprite != null) && (sprite.scene == scene) && (sprite.camera == camera) && (sprite.position == position) && (swing == 0.0) && (! sprite.moving) && sprite.bounds.equals(bounds);
+                final BufferedImage skin = (entity.skin != null) ? Skins.get(entity.skin) : null;
+                final boolean same = (sprite != null) && (sprite.skin == skin) && (sprite.scene == scene) && (sprite.camera == camera) && (sprite.position == position) && (swing == 0.0) && (! sprite.moving) && sprite.bounds.equals(bounds);
                 final boolean sharpen = same && (! sprite.sharp) && (now - sprite.time > SHARPEN_DELAY * 1_000_000L) && clip.contains(bounds);
                 if ((! same) || sharpen) {
-                    sprite = new Sprite(scene, camera, position, bounds, swing != 0.0, sharpen, now);
-                    sprite.render(Figure.create(entity, position, swing), projection);
+                    sprite = new Sprite(scene, camera, position, skin, bounds, swing != 0.0, sharpen, now);
+                    sprite.render(Figure.create(entity, position, skin, swing), projection);
                     if ((! sprite.sharp) && (! sprite.moving)) {
                         // Take more time for it when neither it nor the camera moves any more
                         sharpenTimer.restart();
@@ -401,6 +413,7 @@ final class ServerOverlay {
     }
 
     private final JComponent view;
+    private boolean chatShown = true;
     private final PerspectiveRenderer renderer;
     private final ServerView serverView;
     private final JTextField chatField = new JTextField() {
@@ -528,10 +541,11 @@ final class ServerOverlay {
      * A picture of a player or camera, without the parts that are behind something else.
      */
     private final class Sprite {
-        Sprite(Scene scene, Camera camera, Position position, Rectangle bounds, boolean moving, boolean sharp, long now) {
+        Sprite(Scene scene, Camera camera, Position position, BufferedImage skin, Rectangle bounds, boolean moving, boolean sharp, long now) {
             this.scene = scene;
             this.camera = camera;
             this.position = position;
+            this.skin = skin;
             this.bounds = bounds;
             this.moving = moving;
             this.sharp = sharp;
@@ -601,6 +615,7 @@ final class ServerOverlay {
         final Scene scene;
         final Camera camera;
         final Position position;
+        final BufferedImage skin;
         final Rectangle bounds;
         final boolean moving, sharp;
         /** When it was created. */

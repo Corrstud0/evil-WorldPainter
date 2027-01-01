@@ -1,0 +1,8 @@
+[package]
+name = "worldpaintersync"
+version = "0.3.0"
+allow_unsafe_modules = ["calcite.abi"]
+
+[dependencies]
+# build.sh puts the plugin kit of Calcite here
+calcite = { path = "../sdk" }

@@ -14,9 +14,11 @@ import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
 import java.awt.image.BufferedImage;
 import java.awt.image.IndexColorModel;
+import java.beans.PropertyChangeListener;
 import java.beans.PropertyVetoException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -60,11 +62,26 @@ abstract class AreaOperation extends MouseOrTabletOperation implements FilteredO
         return false;
     }
 
+    /**
+     * Whether there is something to show when the mouse is not over the map, for instance points that have been chosen
+     * before. If so, {@link Finder#findWithoutMouse} determines what.
+     */
+    boolean isShownWithoutMouse() {
+        return false;
+    }
+
     interface Finder {
         /**
          * @return The area, or {@code null} if there is none, or if it was cancelled.
          */
         ConnectedArea find(Dimension dimension, int x, int y, BooleanSupplier cancelled);
+
+        /**
+         * @return The area, or {@code null} if there is none, or if it was cancelled.
+         */
+        default ConnectedArea findWithoutMouse(Dimension dimension, BooleanSupplier cancelled) {
+            return null;
+        }
     }
 
     @Override
@@ -93,6 +110,9 @@ abstract class AreaOperation extends MouseOrTabletOperation implements FilteredO
         }
         this.location = location;
         if (location != null) {
+            lastLocation = location;
+        }
+        if ((location != null) || isShownWithoutMouse()) {
             updatePreview();
         } else {
             updateTimer.stop();
@@ -102,10 +122,15 @@ abstract class AreaOperation extends MouseOrTabletOperation implements FilteredO
     }
 
     @Override
-    public void setPreviewListener(Consumer<Highlight> previewListener) {
-        this.previewListener = previewListener;
+    public void addPreviewListener(Consumer<Highlight> previewListener) {
+        previewListeners.add(previewListener);
         // Show it there as well
         updateSoon();
+    }
+
+    @Override
+    public void removePreviewListener(Consumer<Highlight> previewListener) {
+        previewListeners.remove(previewListener);
     }
 
     @Override
@@ -113,11 +138,13 @@ abstract class AreaOperation extends MouseOrTabletOperation implements FilteredO
         super.activate();
         getView().addMouseListener(mouseListener);
         getView().addMouseMotionListener(mouseListener);
+        getView().addPropertyChangeListener("dimension", dimensionListener);
         setStatus(null);
     }
 
     @Override
     protected void deactivate() {
+        getView().removePropertyChangeListener("dimension", dimensionListener);
         getView().removeMouseMotionListener(mouseListener);
         getView().removeMouseListener(mouseListener);
         location = null;
@@ -127,16 +154,23 @@ abstract class AreaOperation extends MouseOrTabletOperation implements FilteredO
     }
 
     final void setStatus(String status) {
-        statusText.setText((status != null) ? status : hint);
+        statusText.setText((status != null) ? status : getHint());
+    }
+
+    /** Get what to show when there is nothing to say about an area. */
+    String getHint() {
+        return hint;
     }
 
     /**
      * Update the preview after a short while, in case more changes follow.
      */
     final void updateSoon() {
-        if (location != null) {
-            previewStale = true;
+        previewStale = true;
+        if ((location != null) || isShownWithoutMouse()) {
             updateTimer.restart();
+        } else if (preview != null) {
+            clearPreview();
         }
     }
 
@@ -146,23 +180,25 @@ abstract class AreaOperation extends MouseOrTabletOperation implements FilteredO
     private void updatePreview() {
         final Dimension dimension = getDimension();
         final Point location = this.location;
-        if ((dimension == null) || (location == null)) {
+        if ((dimension == null) || ((location == null) && (! isShownWithoutMouse()))) {
             clearPreview();
             return;
-        } else if ((preview != null) && (! previewStale) && (previewDimension == dimension) && (isDifferentPerColumn() ? location.equals(previewLocation) : preview.contains(location.x, location.y))) {
+        } else if ((preview != null) && (! previewStale) && (previewDimension == dimension) && ((isDifferentPerColumn() || (location == null)) ? Objects.equals(location, previewLocation) : preview.contains(location.x, location.y))) {
             // Still the same area
             return;
         }
         final int currentSearch = ++search;
         final Finder finder = createFinder();
-        final boolean createHighlight = previewListener != null;
+        final boolean createHighlight = ! previewListeners.isEmpty();
+        final Point highlightLocation = lastLocation;
         previewStale = false;
         executor.execute(() -> {
             if (search != currentSearch) {
                 return;
             }
             try {
-                final ConnectedArea area = finder.find(dimension, location.x, location.y, () -> search != currentSearch);
+                final BooleanSupplier cancelled = () -> search != currentSearch;
+                final ConnectedArea area = (location != null) ? finder.find(dimension, location.x, location.y, cancelled) : finder.findWithoutMouse(dimension, cancelled);
                 final List<PreviewTile> images = new ArrayList<>();
                 if (area != null) {
                     for (ConnectedArea.Part part: area.getParts()) {
@@ -172,7 +208,7 @@ abstract class AreaOperation extends MouseOrTabletOperation implements FilteredO
                         images.add(new PreviewTile(area, part));
                     }
                 }
-                final Highlight highlight = (createHighlight && (area != null)) ? area.createHighlight(location) : null;
+                final Highlight highlight = (createHighlight && (area != null) && (area.getCount() > 0) && (highlightLocation != null)) ? area.createHighlight(highlightLocation) : null;
                 SwingUtilities.invokeLater(() -> {
                     if (search == currentSearch) {
                         showPreview(dimension, location, area, images, highlight);
@@ -187,15 +223,13 @@ abstract class AreaOperation extends MouseOrTabletOperation implements FilteredO
 
     private void showPreview(Dimension dimension, Point location, ConnectedArea area, List<PreviewTile> images, Highlight highlight) {
         removeListeners();
-        if (previewListener != null) {
-            previewListener.accept(highlight);
-        }
+        previewListeners.forEach(listener -> listener.accept(highlight));
         preview = area;
         previewLocation = location;
         previewDimension = dimension;
         if (area == null) {
             mapView.setHighlight(null);
-            setStatus(dimension.isTilePresent(location.x >> TILE_SIZE_BITS, location.y >> TILE_SIZE_BITS) ? getReason(dimension, location.x, location.y) : null);
+            setStatus(((location != null) && dimension.isTilePresent(location.x >> TILE_SIZE_BITS, location.y >> TILE_SIZE_BITS)) ? getReason(dimension, location.x, location.y) : null);
             return;
         }
         for (ConnectedArea.Part part: area.getParts()) {
@@ -205,7 +239,10 @@ abstract class AreaOperation extends MouseOrTabletOperation implements FilteredO
                 listenedTiles.add(tile);
             }
         }
-        mapView.setHighlight(g2 -> images.forEach(image -> image.paint(g2)));
+        mapView.setHighlight(g2 -> {
+            images.forEach(image -> image.paint(g2));
+            area.paint(g2);
+        });
         setStatus(describe(area));
     }
 
@@ -215,9 +252,7 @@ abstract class AreaOperation extends MouseOrTabletOperation implements FilteredO
         preview = null;
         previewDimension = null;
         mapView.setHighlight(null);
-        if (previewListener != null) {
-            previewListener.accept(null);
-        }
+        previewListeners.forEach(listener -> listener.accept(null));
     }
 
     private void removeListeners() {
@@ -229,9 +264,11 @@ abstract class AreaOperation extends MouseOrTabletOperation implements FilteredO
     private final String hint;
     private WorldPainter mapView;
     private Filter filter;
-    private Consumer<Highlight> previewListener;
+    private final List<Consumer<Highlight>> previewListeners = new ArrayList<>();
     /** The location of the mouse on the map, or {@code null} if it isn't there. */
     private Point location;
+    /** The last location of the mouse on the map. */
+    private Point lastLocation;
     private ConnectedArea preview;
     private Point previewLocation;
     private Dimension previewDimension;
@@ -252,6 +289,11 @@ abstract class AreaOperation extends MouseOrTabletOperation implements FilteredO
         public void mouseExited(MouseEvent e) {
             hover(null);
         }
+    };
+    /** What is shown is not valid for another map. */
+    private final PropertyChangeListener dimensionListener = event -> {
+        clearPreview();
+        updateSoon();
     };
     private final Tile.Listener tileListener = new Tile.Listener() {
         @Override public void heightMapChanged(Tile tile) {changed();}

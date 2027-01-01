@@ -235,6 +235,10 @@ public final class App extends JFrame implements BrushControl,
         addComponentListener(new ComponentAdapter() {
             @Override
             public void componentShown(ComponentEvent e) {
+                if (autosaveTimer != null) {
+                    // It only went to or from full screen
+                    return;
+                }
                 fixLabelSizes();
                 maybePing();
                 autosaveTimer = new Timer(config.getAutosaveDelay(), event -> maybeAutosave());
@@ -249,7 +253,7 @@ public final class App extends JFrame implements BrushControl,
 
             @Override
             public void componentMoved(ComponentEvent e) {
-                if (getExtendedState() != Frame.MAXIMIZED_BOTH) {
+                if ((getExtendedState() != Frame.MAXIMIZED_BOTH) && (! fullScreen)) {
                     Configuration config = Configuration.getInstance();
                     if (config != null) {
                         config.setWindowBounds(getBounds());
@@ -259,7 +263,7 @@ public final class App extends JFrame implements BrushControl,
 
             @Override
             public void componentResized(ComponentEvent e) {
-                if (getExtendedState() != Frame.MAXIMIZED_BOTH) {
+                if ((getExtendedState() != Frame.MAXIMIZED_BOTH) && (! fullScreen)) {
                     Configuration config = Configuration.getInstance();
                     if (config != null) {
                         config.setWindowBounds(getBounds());
@@ -272,7 +276,7 @@ public final class App extends JFrame implements BrushControl,
             public void windowClosing(WindowEvent e) {
                 Configuration config = Configuration.getInstance();
                 if (config != null) {
-                    config.setMaximised(getExtendedState() == Frame.MAXIMIZED_BOTH);
+                    config.setMaximised(fullScreen ? maximisedBefore : (getExtendedState() == Frame.MAXIMIZED_BOTH));
                 }
                 exit();
             }
@@ -517,6 +521,7 @@ public final class App extends JFrame implements BrushControl,
                 @Override public void pull(Map<String, String> serverWorld) {App.this.pull(serverWorld); refreshStartScreen();}
                 @Override public void setShowAtStart(boolean show) {Preferences.userNodeForPackage(App.class).putBoolean(PREF_SHOW_START_SCREEN, show);}
                 @Override public void close() {hideStartScreen();}
+                @Override public void toggleFullScreen() {App.this.toggleFullScreen();}
 
                 @Override
                 public void remove(File file) {
@@ -534,6 +539,7 @@ public final class App extends JFrame implements BrushControl,
                 }
             });
         }
+        startScreen.setFullScreen(fullScreen);
         if (! startScreenVisible) {
             startScreenVisible = true;
             // Keep the editor in the window, because it can't process changes to the world otherwise
@@ -591,6 +597,7 @@ public final class App extends JFrame implements BrushControl,
             case VK_SPACE:
             case VK_ESCAPE:
             case VK_SHIFT:
+            case VK_F11:
                 return false;
             default:
                 return true;
@@ -828,6 +835,56 @@ public final class App extends JFrame implements BrushControl,
         threeDeeFrame.toFront();
         threeDeeFrame.requestFocus();
         threeDeePanel.focusView();
+    }
+
+    /**
+     * Make the main window fill the screen, without a title bar, or put it back to how it was.
+     */
+    void toggleFullScreen() {
+        final GraphicsConfiguration screen = getGraphicsConfiguration();
+        final Component focusOwner = getMostRecentFocusOwner();
+        // On Windows a window without borders of this size already hides the task bar, see ThreeDeeFrame
+        final GraphicsDevice device = SystemUtils.isWindows() ? null : screen.getDevice();
+        if (! fullScreen) {
+            maximisedBefore = (getExtendedState() & MAXIMIZED_BOTH) == MAXIMIZED_BOTH;
+            // The size to return to when it is maximised is the one that it had before that
+            final Rectangle windowBounds = Configuration.getInstance().getWindowBounds();
+            boundsBefore = (maximisedBefore && (windowBounds != null)) ? windowBounds : getBounds();
+        }
+        fullScreen = ! fullScreen;
+        if (threeDeePanel != null) {
+            threeDeePanel.setMoving(true);
+        }
+        try {
+            if ((device != null) && (device.getFullScreenWindow() == this)) {
+                device.setFullScreenWindow(null);
+            }
+            // The title bar can only be added or removed while the window doesn't really exist
+            dispose();
+            setExtendedState(NORMAL);
+            setUndecorated(fullScreen);
+            setBounds(fullScreen ? screen.getBounds() : boundsBefore);
+            if (fullScreen && (device != null)) {
+                device.setFullScreenWindow(this);
+            }
+            setVisible(true);
+            if ((! fullScreen) && maximisedBefore) {
+                setExtendedState(MAXIMIZED_BOTH);
+            }
+        } finally {
+            if (threeDeePanel != null) {
+                threeDeePanel.setMoving(false);
+            }
+        }
+        WindowsTaskbar.refresh();
+        fullScreenMenuItem.setSelected(fullScreen);
+        if (startScreen != null) {
+            startScreen.setFullScreen(fullScreen);
+        }
+        toFront();
+        if (focusOwner != null) {
+            focusOwner.requestFocusInWindow();
+        }
     }
 
     private void hide3DView() {
@@ -1107,7 +1164,11 @@ public final class App extends JFrame implements BrushControl,
 
         @Override
         public void toggleFullScreen() {
-            toggle3DFullScreen();
+            if (get3DViewPlacement() == Placement.WINDOW) {
+                toggle3DFullScreen();
+            } else {
+                App.this.toggleFullScreen();
+            }
         }
 
         @Override
@@ -1483,7 +1544,8 @@ public final class App extends JFrame implements BrushControl,
             return;
         }
         final float scale = dimension.getScale();
-        setTextIfDifferent(locationLabel, MessageFormat.format(strings.getString("location.0.1"), INT_NUMBER_FORMAT.format(round(x * scale)), INT_NUMBER_FORMAT.format(round(y * scale))));
+        setTextIfDifferent(locationLabel, MessageFormat.format(strings.getString("location.0.1"), INT_NUMBER_FORMAT.format(round(x * (double) scale)), INT_NUMBER_FORMAT.format(round(y * (double) scale))));
+        makeTextFit(locationLabel);
         Tile tile = dimension.getTile(x >> TILE_SIZE_BITS, y >> TILE_SIZE_BITS);
         int xInTile = x & TILE_SIZE_MASK, yInTile = y & TILE_SIZE_MASK;
         if (showBackgroundStatus
@@ -2286,15 +2348,18 @@ public final class App extends JFrame implements BrushControl,
 
     public boolean editCustomMaterial(int customMaterialIndex) {
         MixedMaterial material = Terrain.getCustomMaterial(customMaterialIndex);
-        CustomMaterialDialog dialog;
-        if (material == null) {
-            material = MixedMaterial.create(world.getPlatform(), Material.DIRT);
-            dialog = new CustomMaterialDialog(App.this, world.getPlatform(), material, world.isExtendedBlockIds(), selectedColourScheme);
+        final boolean changed;
+        if ((material != null) && (material.getNoisePattern() != null)) {
+            changed = NoisePresetDialog.edit(this, world.getPlatform(), world.isExtendedBlockIds(), material);
         } else {
-            dialog = new CustomMaterialDialog(App.this, world.getPlatform(), material, world.isExtendedBlockIds(), selectedColourScheme);
+            if (material == null) {
+                material = MixedMaterial.create(world.getPlatform(), Material.DIRT);
+            }
+            final CustomMaterialDialog dialog = new CustomMaterialDialog(App.this, world.getPlatform(), material, world.isExtendedBlockIds(), selectedColourScheme);
+            dialog.setVisible(true);
+            changed = ! dialog.isCancelled();
         }
-        dialog.setVisible(true);
-        if (! dialog.isCancelled()) {
+        if (changed) {
             material = MixedMaterialManager.getInstance().register(material);
             Terrain.setCustomMaterial(customMaterialIndex, material);
             customMaterialButtons[customMaterialIndex].setIcon(new ImageIcon(material.getIcon(selectedColourScheme)));
@@ -2655,6 +2720,20 @@ public final class App extends JFrame implements BrushControl,
         return -1;
     }
 
+    /**
+     * Add a custom terrain to the world, without selecting it.
+     *
+     * @return The new custom terrain, or {@code null} if there is no room for more of them.
+     */
+    public Terrain addCustomTerrain(MixedMaterial material) {
+        final int index = findNextCustomTerrainIndex();
+        if (index == -1) {
+            return null;
+        }
+        addButtonForNewCustomTerrain(index, MixedMaterialManager.getInstance().register(material), false);
+        return getCustomTerrain(index);
+    }
+
     void addButtonForNewCustomTerrain(int index, MixedMaterial customMaterial, boolean select) {
         Terrain.setCustomMaterial(index, customMaterial);
 
@@ -2683,8 +2762,21 @@ public final class App extends JFrame implements BrushControl,
         }
     }
 
+    private void blendMapEdges() {
+        if ((dimension == null) || (dimension.getTileCount() == 0)) {
+            DesktopUtils.beep();
+            return;
+        } else if (dimension.getAnchor().invert || (dimension.getAnchor().role != DETAIL)) {
+            beepAndShowError(this, "Only the edges of the surface, Nether or End can be blended.", "Can't Blend Edges");
+            return;
+        }
+        new BlendEdgesDialog(this, dimension, view).setVisible(true);
+    }
+
     boolean performUndo() {
+        final int addedTilesBefore = AddedTiles.getCount(dimension);
         if ((currentUndoManager != null) && currentUndoManager.undo()) {
+            AddedTiles.undone(dimension, addedTilesBefore);
             currentUndoManager.armSavePoint();
             return true;
         } else {
@@ -2693,7 +2785,9 @@ public final class App extends JFrame implements BrushControl,
     }
 
     boolean performRedo() {
+        final int addedTilesBefore = AddedTiles.getCount(dimension);
         if ((currentUndoManager != null) && currentUndoManager.redo()) {
+            AddedTiles.redone(dimension, addedTilesBefore);
             currentUndoManager.armSavePoint();
             return true;
         } else {
@@ -2715,6 +2809,21 @@ public final class App extends JFrame implements BrushControl,
     private void setTextIfDifferent(JLabel label, String text) {
         if (! label.getText().equals(text)) {
             label.setText(text);
+        }
+    }
+
+    /**
+     * Make a label on the status bar wider if its text doesn't fit. It never becomes narrower again, so that the others don't keep moving.
+     */
+    private static void makeTextFit(JLabel label) {
+        final java.awt.Dimension size = label.getPreferredSize();
+        final Insets insets = label.getInsets();
+        final int width = label.getFontMetrics(label.getFont()).stringWidth(label.getText()) + insets.left + insets.right + 1;
+        if (label.isPreferredSizeSet() && (width > size.width)) {
+            final java.awt.Dimension newSize = new java.awt.Dimension(width, size.height);
+            label.setMinimumSize(newSize);
+            label.setPreferredSize(newSize);
+            label.setMaximumSize(newSize);
         }
     }
 
@@ -3984,22 +4093,28 @@ public final class App extends JFrame implements BrushControl,
         toolPanel.setBorder(BorderFactory.createEmptyBorder(0, margin, 0, margin));
         addToolGroup("Paint", TOOL_COLUMNS,
                 createButtonForOperation(new SprayPaint(view), 'r'),
+                createButtonForOperation(new NoisePainter(view)),
+                createButtonForOperation(new Blend(view)),
                 createButtonForOperation(new Pencil(view), 'p'),
                 createButtonForOperation(new Fill(view), 'l'),
                 createButtonForOperation(new Text(view), 'x'),
                 eyedropperToggleButton,
                 globalOperationsButton);
-        // Roughen and Erode are disabled because they do not work well enough yet
+        // Erode is disabled because it does not work well enough yet
         addToolGroup("Shape", TOOL_COLUMNS,
                 createButtonForOperation(new Height(view), 'h'),
                 createButtonForOperation(new Flatten(view), 'a'),
                 createButtonForOperation(new Smooth(view), 's'),
+                createButtonForOperation(new SmoothHalfBlocks(view)),
+                createButtonForOperation(new Roughen(view)),
+                createButtonForOperation(new Distort(view)),
                 createButtonForOperation(new RaiseMountain(view), 'm'),
                 createButtonForOperation(new RaisePyramid(view)),
                 createButtonForOperation(new RaiseRotatedPyramid(view)),
                 createButtonForOperation(new Extrude(view)),
                 createButtonForOperation(new FillHole(view)),
-                createButtonForOperation(new Slope(view)));
+                createButtonForOperation(new Slope(view)),
+                createButtonForOperation(new PathTool(view)));
         addToolGroup("Water", TOOL_COLUMNS / 2,
                 createButtonForOperation(new Flood(view, false), 'f'),
                 createButtonForOperation(new Flood(view, true)),
@@ -4010,7 +4125,8 @@ public final class App extends JFrame implements BrushControl,
                 clearSelectionButton);
         addToolGroup("World", TOOL_COLUMNS,
                 createButtonForOperation(new EditBuilds(view)),
-                createButtonForOperation(new SetSpawnPoint(view)));
+                createButtonForOperation(new SetSpawnPoint(view)),
+                createButtonForOperation(new Ruler(view)));
         if (! operations.isEmpty()) {
             final List<AbstractButton> buttons = new ArrayList<>();
             for (Operation operation: operations) {
@@ -4094,7 +4210,7 @@ public final class App extends JFrame implements BrushControl,
         final JPanel panel = toolSettingsIn3DView ? threeDeeToolPanel.getToolSettingsPanel() : toolSettingsPanel;
         if (threeDeeToolPanel != null) {
             final JPanel otherPanel = toolSettingsIn3DView ? toolSettingsPanel : threeDeeToolPanel.getToolSettingsPanel();
-            showToolSettings(otherPanel, null, "Click in this window to see the settings of the tool");
+            showToolSettings(otherPanel, null, "<html>Click in this window to see the settings of the tool</html>");
         }
         showToolSettings(panel, (operation != null) ? operation.getOptionsPanel() : null, (operation != null) ? (operation.getName() + " has no settings of its own") : "Select a tool to see its settings");
     }
@@ -4980,6 +5096,12 @@ public final class App extends JFrame implements BrushControl,
         menuItem.setMnemonic('t');
         menu.add(menuItem);
 
+        menuItem = new JMenuItem("Blend Map Edges...");
+        menuItem.addActionListener(event -> blendMapEdges());
+        menuItem.setMnemonic('b');
+        menuItem.setToolTipText("Let the edges of the map run smoothly into the land around it, instead of ending in a cliff");
+        menu.add(menuItem);
+
         menuItem = new JMenuItem("Delete unused layers...");
         menuItem.addActionListener(e -> customLayerController.deleteUnusedLayers());
         menu.add(menuItem);
@@ -5157,6 +5279,18 @@ public final class App extends JFrame implements BrushControl,
         menu.addSeparator();
 
         
+        fullScreenMenuItem.addActionListener(e -> toggleFullScreen());
+        fullScreenMenuItem.setAccelerator(getKeyStroke(VK_F11, 0));
+        menu.add(fullScreenMenuItem);
+        // The menu is not there on the main menu
+        getRootPane().getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW).put(getKeyStroke(VK_F11, 0), "fullScreen");
+        getRootPane().getActionMap().put("fullScreen", new AbstractAction() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                toggleFullScreen();
+            }
+        });
+
         menuItem = new JMenuItem(strings.getString("show.3d.view") + "...");
         menuItem.addActionListener(e -> show3DView());
         menuItem.setMnemonic('3');
@@ -7811,6 +7945,10 @@ public final class App extends JFrame implements BrushControl,
     /** Where the window of the 3D view was the last time. */
     private Rectangle threeDeeFrameBounds;
     private boolean threeDeeFrameMaximised, threeDeeFullScreen;
+    /** Whether the main window fills the screen, and what it was like before that. */
+    private boolean fullScreen, maximisedBefore;
+    private Rectangle boundsBefore;
+    private final JCheckBoxMenuItem fullScreenMenuItem = new JCheckBoxMenuItem("Full screen");
     private ViewTabs viewTabs;
     private final Map<Placement, Action> threeDeeActions = new EnumMap<>(Placement.class);
     private BiomesViewerFrame biomesViewerFrame;

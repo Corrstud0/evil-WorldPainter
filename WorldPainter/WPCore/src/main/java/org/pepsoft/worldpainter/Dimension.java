@@ -2269,9 +2269,11 @@ public class Dimension extends InstanceKeeper implements TileProvider, Serializa
             }
             if ((value != null) ? value.equals(key.defaultValue) : (key.defaultValue == null)) {
                 // Setting value to default
-                attributes.remove(key.key);
-                if (attributes.isEmpty()) {
-                    attributes = null;
+                if (attributes != null) {
+                    attributes.remove(key.key);
+                    if (attributes.isEmpty()) {
+                        attributes = null;
+                    }
                 }
             } else {
                 if (attributes == null) {

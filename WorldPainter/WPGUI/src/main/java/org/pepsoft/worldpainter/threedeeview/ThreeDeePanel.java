@@ -34,13 +34,17 @@ import java.awt.event.*;
 import java.awt.image.BufferedImage;
 import java.io.File;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
+import java.util.prefs.Preferences;
 
+import static org.pepsoft.util.GUIUtils.getUIScale;
 import static org.pepsoft.util.swing.MessageUtils.beepAndShowError;
 import static org.pepsoft.worldpainter.App.INT_NUMBER_FORMAT;
 import static org.pepsoft.worldpainter.Constants.DIM_NORMAL;
@@ -142,6 +146,9 @@ public class ThreeDeePanel extends JPanel {
         fullScreenButton.setFocusable(false);
         fullScreenButton.addActionListener(e -> host.toggleFullScreen());
         setFullScreen(false);
+        splitButton.setFocusable(false);
+        splitButton.setToolTipText("Show one or two views");
+        splitButton.addActionListener(e -> createSplitMenu().show(splitButton, 0, splitButton.getHeight()));
         dockButton.setFocusable(false);
         dockButton.addActionListener(e -> host.setPlacement((placement == WINDOW) ? BESIDE_MAP : WINDOW));
         closeButton.setFocusable(false);
@@ -162,8 +169,8 @@ public class ThreeDeePanel extends JPanel {
         add(toolBars, BorderLayout.NORTH);
 
         ActionMap actionMap = getActionMap();
-        actionMap.put("rotateLeft", ROTATE_LEFT_ACTION);
-        actionMap.put("rotateRight", ROTATE_RIGHT_ACTION);
+        actionMap.put("rotateLeft", createTurnAction(ROTATE_LEFT_ACTION, -1));
+        actionMap.put("rotateRight", createTurnAction(ROTATE_RIGHT_ACTION, 1));
         actionMap.put("zoomIn", ZOOM_IN_ACTION);
         actionMap.put("resetZoom", RESET_ZOOM_ACTION);
         actionMap.put("zoomOut", ZOOM_OUT_ACTION);
@@ -190,9 +197,7 @@ public class ThreeDeePanel extends JPanel {
         actionMap.put("fullScreen", new AbstractAction() {
             @Override
             public void actionPerformed(ActionEvent e) {
-                if (placement == WINDOW) {
-                    host.toggleFullScreen();
-                }
+                host.toggleFullScreen();
             }
         });
         actionMap.put("nextView", new AbstractAction() {
@@ -228,6 +233,8 @@ public class ThreeDeePanel extends JPanel {
         inputMap.put(KeyStroke.getKeyStroke(KeyEvent.VK_Y, commandMask), "redo");
         inputMap.put(KeyStroke.getKeyStroke(KeyEvent.VK_Z, commandMask | InputEvent.SHIFT_DOWN_MASK), "redo");
         
+        split = getPreferredSplit();
+        splitButton.setIcon(SPLIT_ICONS[split.ordinal()]);
         setPlacement(WINDOW);
         setDimension(dimension);
         
@@ -284,6 +291,7 @@ public class ThreeDeePanel extends JPanel {
         if (window) {
             placementToolBar.add(fullScreenButton);
         }
+        placementToolBar.add(splitButton);
         placementToolBar.add(dockButton);
         dockButton.setIcon(window ? ICON_DOCK : ICON_UNDOCK);
         dockButton.setToolTipText(window ? "Show the 3D view inside the main window, next to the map" : "Show the 3D view in its own window");
@@ -308,9 +316,7 @@ public class ThreeDeePanel extends JPanel {
      * Set whether the view is being moved to another window, so that it doesn't have to load everything again.
      */
     public void setMoving(boolean moving) {
-        if (perspectiveView != null) {
-            perspectiveView.setMoving(moving);
-        }
+        forEachView(view -> view.setMoving(moving));
     }
 
     public boolean isAlwaysOnTop() {
@@ -327,6 +333,9 @@ public class ThreeDeePanel extends JPanel {
     public void opened() {
         if (isometric || (! cameraRestored)) {
             moveTo(coords);
+            if (secondView != null) {
+                getOtherView().copyCameraFromOtherSide(perspectiveView);
+            }
         }
     }
 
@@ -335,7 +344,8 @@ public class ThreeDeePanel extends JPanel {
      */
     public ViewState getViewState() {
         updateCoords();
-        return new ViewState(isometric, rotation, zoom, coords, (perspectiveView != null) ? perspectiveView.getCameraPosition() : null);
+        return new ViewState(isometric, rotation, zoom, coords, (perspectiveView != null) ? perspectiveView.getCameraPosition() : null,
+                split, (secondView != null) ? getOtherView().getCameraPosition() : null, (secondView != null) && (perspectiveView == secondView), (secondView != null) ? splitPane.getProportion() : 0.5);
     }
 
     /**
@@ -343,6 +353,7 @@ public class ThreeDeePanel extends JPanel {
      */
     public void setViewState(ViewState state) {
         coords = state.coords;
+        setSplit(state.split);
         if ((state.isometric != isometric) || (isometric && ((state.rotation != rotation) || (state.zoom != zoom)))) {
             isometric = state.isometric;
             isometricButton.setSelected(isometric);
@@ -351,6 +362,15 @@ public class ThreeDeePanel extends JPanel {
             createView();
         }
         if ((perspectiveView != null) && (state.camera != null)) {
+            if (secondView != null) {
+                activate(state.secondActive ? secondView : firstView);
+                // Otherwise the other one may still get it
+                perspectiveView.requestFocusInWindow();
+                if (state.otherCamera != null) {
+                    getOtherView().setCameraPosition(state.otherCamera);
+                }
+                splitPane.setProportion(state.proportion);
+            }
             perspectiveView.setCameraPosition(state.camera);
             cameraRestored = true;
         } else {
@@ -403,9 +423,7 @@ public class ThreeDeePanel extends JPanel {
         super.addNotify();
         // The view has forgotten about these if it was somewhere else before
         updateTools();
-        if (perspectiveView != null) {
-            perspectiveView.updateServerView();
-        }
+        forEachView(PerspectiveView::updateServerView);
     }
 
     @Override
@@ -432,11 +450,12 @@ public class ThreeDeePanel extends JPanel {
     }
 
     private void updateTools() {
-        if (perspectiveView == null) {
-            return;
-        }
+        forEachView(this::updateTools);
+    }
+
+    private void updateTools(PerspectiveView view) {
         final Dimension dimension = this.dimension;
-        perspectiveView.setTools(toolsButton.isSelected() ? new PerspectiveView.Tools() {
+        view.setTools(toolsButton.isSelected() ? new PerspectiveView.Tools() {
             @Override
             public Operation getTool() {
                 final App app = App.getInstance();
@@ -459,10 +478,28 @@ public class ThreeDeePanel extends JPanel {
                     app.increaseRadius(steps);
                 }
             }
+
+            @Override
+            public void toolChanged() {
+                // Show in both what it will change
+                forEachView(PerspectiveView::updateTool);
+            }
         } : null);
     }
 
     /** Create an action that does the same as one from the main window, while the tools are used here. */
+    /** Turn the build that the user has picked up, or else the view. */
+    private Action createTurnAction(Action action, int turns) {
+        return new AbstractAction() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                if (! (isUsingTools() && perspectiveView.turnBuild(turns))) {
+                    action.actionPerformed(e);
+                }
+            }
+        };
+    }
+
     private Action createToolsAction(Supplier<Action> action) {
         return new AbstractAction() {
             @Override
@@ -499,7 +536,7 @@ public class ThreeDeePanel extends JPanel {
         texturesItem.setToolTipText(BlockTextures.isAvailable() ? "Show the textures from your Minecraft installation" : "Not available because no Minecraft installation was found");
         texturesItem.addActionListener(e -> {
             config.setThreeDeeTextures(texturesItem.isSelected());
-            perspectiveView.loadSettings();
+            forEachView(PerspectiveView::loadSettings);
         });
         menu.add(texturesItem);
         final JMenuItem resourcesItem = new JMenuItem("Mods and resource packs...");
@@ -510,14 +547,14 @@ public class ThreeDeePanel extends JPanel {
         final JCheckBoxMenuItem shadowsItem = new JCheckBoxMenuItem("Sun shadows", config.isThreeDeeShadows());
         shadowsItem.addActionListener(e -> {
             config.setThreeDeeShadows(shadowsItem.isSelected());
-            perspectiveView.loadSettings();
+            forEachView(PerspectiveView::loadSettings);
         });
         menu.add(shadowsItem);
         final JCheckBoxMenuItem blockNameItem = new JCheckBoxMenuItem("Name of the block", config.isThreeDeeBlockName());
         blockNameItem.setToolTipText("Show at the top what the block in the middle of the view is, or the one under the mouse while using tools");
         blockNameItem.addActionListener(e -> {
             config.setThreeDeeBlockName(blockNameItem.isSelected());
-            perspectiveView.loadSettings();
+            forEachView(PerspectiveView::loadSettings);
         });
         menu.add(blockNameItem);
         final JCheckBoxMenuItem blockLocationItem = new JCheckBoxMenuItem("Coordinates of the block", config.isThreeDeeBlockLocation());
@@ -525,7 +562,7 @@ public class ThreeDeePanel extends JPanel {
         blockLocationItem.setToolTipText("Show the coordinates below the name of the block");
         blockLocationItem.addActionListener(e -> {
             config.setThreeDeeBlockLocation(blockLocationItem.isSelected());
-            perspectiveView.loadSettings();
+            forEachView(PerspectiveView::loadSettings);
         });
         menu.add(blockLocationItem);
         final JCheckBoxMenuItem graphicsCardItem = new JCheckBoxMenuItem("Use the graphics card", config.isThreeDeeGraphicsCard());
@@ -545,14 +582,14 @@ public class ThreeDeePanel extends JPanel {
             if (graphicsCardItem.isSelected()) {
                 GpuRenderer.retry();
             }
-            perspectiveView.loadSettings();
+            forEachView(PerspectiveView::loadSettings);
         });
         menu.add(graphicsCardItem);
         final JCheckBoxMenuItem orbitItem = new JCheckBoxMenuItem("Left mouse button orbits", config.isThreeDeeOrbiting());
         orbitItem.setToolTipText("On: dragging turns the camera around the point in the middle of the view. Off: dragging turns the camera itself, to look around");
         orbitItem.addActionListener(e -> {
             config.setThreeDeeOrbiting(orbitItem.isSelected());
-            perspectiveView.loadSettings();
+            forEachView(PerspectiveView::loadSettings);
             updateHelp();
         });
         menu.add(orbitItem);
@@ -560,7 +597,7 @@ public class ThreeDeePanel extends JPanel {
         cavePreviewItem.setToolTipText("Show the caves that WorldPainter will make when you export or merge, from the Caves, Caverns, Chasms and Custom Cave/Tunnel layers. Loading takes longer");
         cavePreviewItem.addActionListener(e -> {
             config.setThreeDeeCavePreview(cavePreviewItem.isSelected());
-            perspectiveView.refresh();
+            forEachView(PerspectiveView::refresh);
         });
         menu.add(cavePreviewItem);
         final JMenuItem caveItem = new JMenuItem("Go to the nearest cave (C)");
@@ -627,11 +664,11 @@ public class ThreeDeePanel extends JPanel {
             final JMenuItem item = new JRadioButtonMenuItem(INT_NUMBER_FORMAT.format(distance) + " blocks", distance == config.getThreeDeeViewDistance());
             item.addActionListener(e -> {
                 config.setThreeDeeViewDistance(distance);
-                final PerspectiveView previousView = perspectiveView;
+                final ViewState state = getViewState();
                 createView();
-                perspectiveView.copyCamera(previousView);
+                setViewState(state);
             });
-            if (distance > PerspectiveView.getMaxViewDistance()) {
+            if (distance > PerspectiveView.getMaxViewDistance(1.0)) {
                 item.setEnabled(false);
                 item.setToolTipText("There is not enough memory available for this distance");
             }
@@ -649,7 +686,7 @@ public class ThreeDeePanel extends JPanel {
             final JMenuItem item = new JRadioButtonMenuItem(QUALITIES[i], i == config.getThreeDeeQuality());
             item.addActionListener(e -> {
                 config.setThreeDeeQuality(quality);
-                perspectiveView.loadSettings();
+                forEachView(PerspectiveView::loadSettings);
             });
             qualityMenu.add(item);
         }
@@ -677,7 +714,7 @@ public class ThreeDeePanel extends JPanel {
         item.setToolTipText(toolTip);
         item.addActionListener(e -> {
             setter.accept(item.isSelected());
-            perspectiveView.refresh();
+            forEachView(PerspectiveView::refresh);
         });
         menu.add(item);
     }
@@ -689,6 +726,9 @@ public class ThreeDeePanel extends JPanel {
         viewContainer.removeAll();
         threeDeeView = null;
         perspectiveView = null;
+        firstView = null;
+        secondView = null;
+        splitPane = null;
         if (isometric) {
             threeDeeView = new ThreeDeeView(dimension, colourScheme, customBiomeManager, rotation, zoom);
             threeDeeView.setLayerVisibility(layerVisibility);
@@ -698,14 +738,18 @@ public class ThreeDeePanel extends JPanel {
             glassPane.setRotation(DIRECTIONS[rotation], dimension.getAnchor().invert);
         } else {
             scrollPane.setViewportView(null);
-            perspectiveView = new PerspectiveView(dimension, colourScheme, customBiomeManager, layerVisibility, hiddenLayers);
+            firstView = createPerspectiveView(1.0);
             if (coords != null) {
-                perspectiveView.moveTo(coords.x, coords.y);
+                firstView.moveTo(coords.x, coords.y);
             }
-            perspectiveView.setServerView(serverView);
-            viewContainer.add(perspectiveView, BorderLayout.CENTER);
-            updateTools();
+            perspectiveView = firstView;
+            if (split != Split.NONE) {
+                secondView = createPerspectiveView(SECOND_VIEW_MEMORY);
+                secondView.copyCameraFromOtherSide(firstView);
+            }
+            layOutViews();
         }
+        splitButton.setEnabled(! isometric);
         glassPane.setVisible(isometric);
         optionsButton.setEnabled(! isometric);
         if (toolsButton.isEnabled() == isometric) {
@@ -721,6 +765,129 @@ public class ThreeDeePanel extends JPanel {
         if (perspectiveView != null) {
             perspectiveView.requestFocusInWindow();
         }
+    }
+
+    private PerspectiveView createPerspectiveView(double memoryShare) {
+        final PerspectiveView view = new PerspectiveView(dimension, colourScheme, customBiomeManager, layerVisibility, hiddenLayers, memoryShare);
+        view.setServerView(serverView);
+        view.addFocusListener(new FocusAdapter() {
+            @Override
+            public void focusGained(FocusEvent e) {
+                activate(view);
+            }
+        });
+        return view;
+    }
+
+    /**
+     * Put the perspective views in the panel. Those that are there already keep everything that they have loaded.
+     */
+    private void layOutViews() {
+        final List<PerspectiveView> existingViews = new ArrayList<>();
+        forEachView(view -> {
+            if (view.getParent() != null) {
+                view.setMoving(true);
+                existingViews.add(view);
+            }
+        });
+        viewContainer.removeAll();
+        if (secondView != null) {
+            splitPane = new ViewSplitPane((split == Split.TOP_AND_BOTTOM) ? JSplitPane.VERTICAL_SPLIT : JSplitPane.HORIZONTAL_SPLIT, createBorderPanel(firstView), createBorderPanel(secondView));
+            viewContainer.add(splitPane, BorderLayout.CENTER);
+        } else {
+            splitPane = null;
+            viewContainer.add(firstView, BorderLayout.CENTER);
+        }
+        existingViews.forEach(view -> view.setMoving(false));
+        activate(perspectiveView);
+        updateTools();
+        forEachView(PerspectiveView::updateServerView);
+        viewContainer.revalidate();
+        viewContainer.repaint();
+    }
+
+    private static JPanel createBorderPanel(PerspectiveView view) {
+        final JPanel panel = new JPanel(new BorderLayout());
+        panel.add(view, BorderLayout.CENTER);
+        // Neither of them should keep the other from becoming larger
+        panel.setMinimumSize(new java.awt.Dimension(0, 0));
+        panel.setPreferredSize(new java.awt.Dimension(0, 0));
+        return panel;
+    }
+
+    /**
+     * Make one of the perspective views the one that the tool bar and the keys are for.
+     */
+    private void activate(PerspectiveView view) {
+        if ((view != firstView) && (view != secondView)) {
+            // It has been replaced
+            return;
+        }
+        perspectiveView = view;
+        forEachView(v -> {
+            v.setActive(v == view);
+            if (secondView != null) {
+                ((JPanel) v.getParent()).setBorder(BorderFactory.createLineBorder(UIManager.getColor((v == view) ? "Component.focusColor" : "Panel.background"), Math.max(Math.round(getUIScale()), 1)));
+            }
+        });
+    }
+
+    private PerspectiveView getOtherView() {
+        return (perspectiveView == firstView) ? secondView : firstView;
+    }
+
+    /** Do something with all perspective views, of which there may be none. */
+    private void forEachView(Consumer<PerspectiveView> task) {
+        for (PerspectiveView view: new PerspectiveView[] {firstView, secondView}) {
+            if (view != null) {
+                task.accept(view);
+            }
+        }
+    }
+
+    /**
+     * Show one or two perspective views. A new one looks at the same thing as the existing one, from the other side.
+     */
+    private void setSplit(Split split) {
+        if (split == this.split) {
+            return;
+        }
+        final boolean wasSplit = secondView != null;
+        this.split = split;
+        splitButton.setIcon(SPLIT_ICONS[split.ordinal()]);
+        if (firstView == null) {
+            return;
+        }
+        if ((split != Split.NONE) && (! wasSplit)) {
+            secondView = createPerspectiveView(SECOND_VIEW_MEMORY);
+            secondView.copyCameraFromOtherSide(firstView);
+        } else if (split == Split.NONE) {
+            // Keep the first one, because that may use more memory
+            if (perspectiveView == secondView) {
+                firstView.copyCamera(secondView);
+            }
+            secondView = null;
+            perspectiveView = firstView;
+        }
+        layOutViews();
+        perspectiveView.requestFocusInWindow();
+    }
+
+    private JPopupMenu createSplitMenu() {
+        final JPopupMenu menu = new JPopupMenu();
+        for (Split split: Split.values()) {
+            final JMenuItem item = new JRadioButtonMenuItem(SPLIT_NAMES[split.ordinal()], SPLIT_ICONS[split.ordinal()], split == this.split);
+            item.addActionListener(e -> {
+                setSplit(split);
+                Preferences.userNodeForPackage(ThreeDeePanel.class).put(PREF_SPLIT, split.name());
+            });
+            menu.add(item);
+        }
+        return menu;
+    }
+
+    private static Split getPreferredSplit() {
+        return Split.of(Preferences.userNodeForPackage(ThreeDeePanel.class).get(PREF_SPLIT, null));
     }
 
     private void cameraStatusChanged(String problem) {
@@ -782,9 +949,7 @@ public class ThreeDeePanel extends JPanel {
         if (threeDeeView != null) {
             threeDeeView.setHiddenLayers(hiddenLayers);
         }
-        if (perspectiveView != null) {
-            perspectiveView.setHiddenLayers(hiddenLayers);
-        }
+        forEachView(view -> view.setHiddenLayers(hiddenLayers));
     }
 
     public void resetAlwaysOnTop() {
@@ -806,9 +971,7 @@ public class ThreeDeePanel extends JPanel {
         if (threeDeeView != null) {
             threeDeeView.refresh(clear);
         }
-        if (perspectiveView != null) {
-            perspectiveView.refresh();
-        }
+        forEachView(PerspectiveView::refresh);
     }
 
     /**
@@ -818,9 +981,7 @@ public class ThreeDeePanel extends JPanel {
         if (threeDeeView != null) {
             threeDeeView.refresh(false);
         }
-        if (perspectiveView != null) {
-            perspectiveView.refresh(tiles);
-        }
+        forEachView(view -> view.refresh(tiles));
     }
 
     private boolean imageFitsInJavaArray(Rectangle imageBounds) {
@@ -833,9 +994,7 @@ public class ThreeDeePanel extends JPanel {
         if (threeDeeView != null) {
             threeDeeView.setLayerVisibility(layerVisibility);
         }
-        if (perspectiveView != null) {
-            perspectiveView.setLayerVisibility(layerVisibility);
-        }
+        forEachView(view -> view.setLayerVisibility(layerVisibility));
     }
 
     private Action getLayerVisibilityAction(LayerVisibilityMode mode) {
@@ -1161,7 +1320,7 @@ public class ThreeDeePanel extends JPanel {
     private final Host host;
     private Placement placement;
     private final JToolBar toolBar = new JToolBar(), placementToolBar = new JToolBar();
-    private final JButton fullScreenButton = new JButton(), dockButton = new JButton(), closeButton = new JButton(ICON_CLOSE);
+    private final JButton fullScreenButton = new JButton(), splitButton = new JButton(), dockButton = new JButton(), closeButton = new JButton(ICON_CLOSE);
     private final JToggleButton alwaysOnTopButton = new JToggleButton(ICON_ALWAYS_ON_TOP);
     private Dimension dimension;
     private final JToggleButton isometricButton = new JToggleButton("Isometric");
@@ -1171,8 +1330,13 @@ public class ThreeDeePanel extends JPanel {
     private final JLabel helpLabel = new JLabel(" ");
     /** The isometric view, or {@code null} if the perspective view is active. */
     private ThreeDeeView threeDeeView;
-    /** The perspective view, or {@code null} if the isometric view is active. */
+    /** The perspective view that the user is working in, or {@code null} if the isometric view is active. */
     private volatile PerspectiveView perspectiveView;
+    /** The perspective views. The second one is {@code null} if there is only one. */
+    private PerspectiveView firstView, secondView;
+    private Split split;
+    /** {@code null} if there is only one view. */
+    private ViewSplitPane splitPane;
     /** Whether the view is hidden because it is closed in the current tab. */
     private volatile boolean suspended;
     private final CameraSender cameraSender = new CameraSender(() -> {
@@ -1199,11 +1363,7 @@ public class ThreeDeePanel extends JPanel {
 
         @Override
         public void updated() {
-            SwingUtilities.invokeLater(() -> {
-                if (perspectiveView != null) {
-                    perspectiveView.updateServerView();
-                }
-            });
+            SwingUtilities.invokeLater(() -> forEachView(PerspectiveView::updateServerView));
         }
     });
     /** Why the camera is not shown on the server, if it should be. */
@@ -1237,6 +1397,12 @@ public class ThreeDeePanel extends JPanel {
     private static final Icon ICON_EXIT_FULL_SCREEN = LineIcon.load("fullscreen_exit");
     private static final Icon ICON_CLOSE          = LineIcon.load("close");
     
+    private static final Icon[] SPLIT_ICONS       = {LineIcon.load("split_none"), LineIcon.load("split_horizontal"), LineIcon.load("split_vertical")};
+    private static final String[] SPLIT_NAMES     = {"One view", "Two views side by side", "Two views above each other"};
+    private static final String PREF_SPLIT = "threeDeeViewSplit";
+    /** Which part of the memory for the first view the second one may use in addition to that. */
+    private static final double SECOND_VIEW_MEMORY = 0.5;
+
     private static final int[] VIEW_DISTANCES = {500, 1000, 2000, 3000, 4000, 6000, 8000, 12000, 16000};
     private static final String[] QUALITIES = {"Low (fastest)", "Normal", "High (slowest)"};
     private static final int MIN_ZOOM = -2;
@@ -1246,6 +1412,59 @@ public class ThreeDeePanel extends JPanel {
 
     /** Where the 3D view is shown. */
     public enum Placement {WINDOW, BESIDE_MAP, INSTEAD_OF_MAP}
+
+    /** How many perspective views there are, and how they are arranged. */
+    enum Split {
+        NONE, SIDE_BY_SIDE, TOP_AND_BOTTOM;
+
+        static Split of(Object name) {
+            for (Split split: values()) {
+                if (split.name().equals(name)) {
+                    return split;
+                }
+            }
+            return NONE;
+        }
+    }
+
+    /** Divides the room between two views, and keeps that proportion when its own size changes. */
+    private static final class ViewSplitPane extends JSplitPane {
+        ViewSplitPane(int orientation, Component first, Component second) {
+            super(orientation, true, first, second);
+            setBorder(null);
+            setResizeWeight(0.5);
+        }
+
+        double getProportion() {
+            final int room = getRoom();
+            return ((proportion >= 0.0) || (room <= 0)) ? Math.max(proportion, 0.0) : Math.max(0.0, Math.min((double) getDividerLocation() / room, 1.0));
+        }
+
+        /** Its size may not be known yet. */
+        void setProportion(double proportion) {
+            this.proportion = proportion;
+            revalidate();
+        }
+
+        @Override
+        public void doLayout() {
+            if ((proportion >= 0.0) && (getRoom() > 0)) {
+                final int location = (int) Math.round(proportion * getRoom());
+                proportion = -1.0;
+                setDividerLocation(location);
+            }
+            super.doLayout();
+        }
+
+        private int getRoom() {
+            return ((orientation == HORIZONTAL_SPLIT) ? getWidth() : getHeight()) - getDividerSize();
+        }
+
+        /** Where to put the divider, or negative if it is already there. */
+        private double proportion = 0.5;
+
+        private static final long serialVersionUID = 1L;
+    }
 
     /** The main window. */
     public interface Host {
@@ -1271,12 +1490,16 @@ public class ThreeDeePanel extends JPanel {
 
     /** What the view is looking at. */
     public static final class ViewState {
-        ViewState(boolean isometric, int rotation, int zoom, Point coords, double[] camera) {
+        ViewState(boolean isometric, int rotation, int zoom, Point coords, double[] camera, Split split, double[] otherCamera, boolean secondActive, double proportion) {
             this.isometric = isometric;
             this.rotation = rotation;
             this.zoom = zoom;
             this.coords = coords;
             this.camera = camera;
+            this.split = split;
+            this.otherCamera = otherCamera;
+            this.secondActive = secondActive;
+            this.proportion = proportion;
         }
 
         /**
@@ -1287,16 +1510,33 @@ public class ThreeDeePanel extends JPanel {
             rotation = (Integer) properties.get("rotation") & 0x3;
             zoom = Math.max(MIN_ZOOM, Math.min((Integer) properties.get("zoom"), MAX_ZOOM));
             coords = new Point((Integer) properties.get("x"), (Integer) properties.get("y"));
-            if (properties.containsKey(CAMERA_KEYS[0])) {
-                camera = new double[CAMERA_KEYS.length];
-                for (int i = 0; i < camera.length; i++) {
-                    camera[i] = (Double) properties.get(CAMERA_KEYS[i]);
-                    if (! Double.isFinite(camera[i])) {
-                        throw new IllegalArgumentException(CAMERA_KEYS[i]);
-                    }
+            camera = getCamera(properties, "");
+            split = Split.of(properties.get("split"));
+            otherCamera = getCamera(properties, OTHER_PREFIX);
+            secondActive = Boolean.TRUE.equals(properties.get("secondActive"));
+            final Object proportion = properties.get("splitProportion");
+            this.proportion = ((proportion instanceof Double) && ((Double) proportion >= 0.0) && ((Double) proportion <= 1.0)) ? (Double) proportion : 0.5;
+        }
+
+        private static double[] getCamera(Map<String, Object> properties, String prefix) {
+            if (! properties.containsKey(prefix + CAMERA_KEYS[0])) {
+                return null;
+            }
+            final double[] camera = new double[CAMERA_KEYS.length];
+            for (int i = 0; i < camera.length; i++) {
+                camera[i] = (Double) properties.get(prefix + CAMERA_KEYS[i]);
+                if (! Double.isFinite(camera[i])) {
+                    throw new IllegalArgumentException(prefix + CAMERA_KEYS[i]);
                 }
-            } else {
-                camera = null;
+            }
+            return camera;
+        }
+
+        private static void putCamera(Map<String, Object> properties, String prefix, double[] camera) {
+            if (camera != null) {
+                for (int i = 0; i < camera.length; i++) {
+                    properties.put(prefix + CAMERA_KEYS[i], camera[i]);
+                }
             }
         }
 
@@ -1304,15 +1544,18 @@ public class ThreeDeePanel extends JPanel {
          * Get what to look at to see the same things after the map has been shifted, rotated or scaled.
          */
         public ViewState transform(CoordinateTransform transform) {
-            double[] newCamera = null;
-            if (camera != null) {
-                final int x = (int) Math.floor(camera[0]), y = (int) Math.floor(camera[1]);
-                final Point position = transform.transform(new Point(x, y));
-                // A location far away in the direction in which it is looking
-                final Point target = transform.transform(new Point(x + (int) Math.round(Math.sin(camera[3]) * 100000), y - (int) Math.round(Math.cos(camera[3]) * 100000)));
-                newCamera = new double[] {position.x + 0.5, position.y + 0.5, camera[2], Math.atan2(target.x - position.x, position.y - target.y), camera[4]};
+            return new ViewState(isometric, rotation, zoom, transform.transform(coords), transform(camera, transform), split, transform(otherCamera, transform), secondActive, proportion);
+        }
+
+        private static double[] transform(double[] camera, CoordinateTransform transform) {
+            if (camera == null) {
+                return null;
             }
-            return new ViewState(isometric, rotation, zoom, transform.transform(coords), newCamera);
+            final int x = (int) Math.floor(camera[0]), y = (int) Math.floor(camera[1]);
+            final Point position = transform.transform(new Point(x, y));
+            // A location far away in the direction in which it is looking
+            final Point target = transform.transform(new Point(x + (int) Math.round(Math.sin(camera[3]) * 100000), y - (int) Math.round(Math.cos(camera[3]) * 100000)));
+            return new double[] {position.x + 0.5, position.y + 0.5, camera[2], Math.atan2(target.x - position.x, position.y - target.y), camera[4]};
         }
 
         public HashMap<String, Object> getProperties() {
@@ -1322,10 +1565,12 @@ public class ThreeDeePanel extends JPanel {
             properties.put("zoom", zoom);
             properties.put("x", coords.x);
             properties.put("y", coords.y);
-            if (camera != null) {
-                for (int i = 0; i < camera.length; i++) {
-                    properties.put(CAMERA_KEYS[i], camera[i]);
-                }
+            putCamera(properties, "", camera);
+            if (split != Split.NONE) {
+                properties.put("split", split.name());
+                putCamera(properties, OTHER_PREFIX, otherCamera);
+                properties.put("secondActive", secondActive);
+                properties.put("splitProportion", proportion);
             }
             return properties;
         }
@@ -1333,8 +1578,14 @@ public class ThreeDeePanel extends JPanel {
         final boolean isometric;
         final int rotation, zoom;
         final Point coords;
-        final double[] camera;
+        /** The camera of the view that the user is working in, and that of the other one, if any. */
+        final double[] camera, otherCamera;
+        final Split split;
+        final boolean secondActive;
+        /** Which part of the room is for the first view. */
+        final double proportion;
 
+        private static final String OTHER_PREFIX = "other.";
         private static final String[] CAMERA_KEYS = {"cameraX", "cameraY", "cameraZ", "cameraYaw", "cameraPitch"};
     }
 }

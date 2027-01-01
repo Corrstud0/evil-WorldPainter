@@ -512,33 +512,14 @@ final class BlockTextures {
      * Get a property of a material. Minecraft versions after 26.1 leave out the properties of blocks of which they all
      * have their default value, such as logs that stand upright.
      */
-    private static String getProperty(Material material, String property) {
+    static String getProperty(Material material, String property) {
         final String value = material.getProperty(property);
         if (value != null) {
             return value;
         }
-        final String defaultValue = DEFAULT_PROPERTIES.getOrDefault(material.name, Collections.emptyMap()).get(property);
+        final String defaultValue = DefaultProperties.get(material.name).get(property);
         // For blocks from later versions
         return ((defaultValue == null) && property.equals("axis")) ? "y" : defaultValue;
-    }
-
-    /** Read the default properties of all blocks, which come from the reports of Minecraft's data generator. */
-    private static Map<String, Map<String, String>> loadDefaultProperties() {
-        final Map<String, Map<String, String>> result = new HashMap<>();
-        try (BufferedReader in = new BufferedReader(new InputStreamReader(Objects.requireNonNull(BlockTextures.class.getResourceAsStream("default-properties.txt")), StandardCharsets.UTF_8))) {
-            for (String line = in.readLine(); line != null; line = in.readLine()) {
-                final int space = line.indexOf(' ');
-                final Map<String, String> properties = new HashMap<>();
-                for (String property: line.substring(space + 1).split(",")) {
-                    final int equals = property.indexOf('=');
-                    properties.put(property.substring(0, equals), property.substring(equals + 1));
-                }
-                result.put(PREFIX + line.substring(0, space), properties);
-            }
-        } catch (IOException | RuntimeException e) {
-            logger.error("Could not read the default properties of blocks", e);
-        }
-        return result;
     }
 
     private static int getInt(JSONObject object, String key) {
@@ -654,6 +635,11 @@ final class BlockTextures {
             }
             return new Texture(pixels, mapColour ? RELATIVE : ABSOLUTE, part);
         });
+    }
+
+    /** Get a texture with part of an image that does not come from a file of Minecraft. */
+    static Texture getImageTexture(BufferedImage image, double[] region) {
+        return new Texture(getPixels(image, region, false), ABSOLUTE, true);
     }
 
     /** Get the average colour of a block according to its textures, or {@code -1} if it is not known. */
@@ -825,7 +811,6 @@ final class BlockTextures {
     private static final String PREFIX = "minecraft:";
     private static final Logger logger = LoggerFactory.getLogger(BlockTextures.class);
 
-    private static final Map<String, Map<String, String>> DEFAULT_PROPERTIES = loadDefaultProperties();
     /** The relevant files, or {@code null} if there are no textures. */
     private static ResourceFiles files;
     private static final Map<String, SoftReference<Object>> parsed = new HashMap<>();

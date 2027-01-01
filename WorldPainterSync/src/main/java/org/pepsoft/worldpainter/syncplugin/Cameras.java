@@ -16,17 +16,15 @@ import org.bukkit.entity.TextDisplay;
 import org.bukkit.util.Transformation;
 import org.joml.Quaternionf;
 import org.joml.Vector3f;
+import org.pepsoft.worldpainter.syncplugin.CameraList.Camera;
 
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
@@ -46,73 +44,23 @@ final class Cameras {
      * @param name   The name that the user has chosen. May be empty.
      * @return The name under which it is shown, which is different from that of all the others.
      */
-    synchronized String show(String client, String name, String world, double x, double y, double z, float yaw, float pitch) throws SyncException {
-        if (! (Math.max(Math.abs(x), Math.abs(z)) < 30000000) || ! (Math.abs(y) < 10000) || (! Float.isFinite(yaw)) || (! Float.isFinite(pitch))) {
-            throw new SyncException("Invalid location");
-        }
-        if (client.isEmpty()) {
-            throw new SyncException("Invalid client");
-        }
+    String show(String client, String name, String world, double x, double y, double z, float yaw, float pitch) throws SyncException {
         if (Bukkit.getWorld(world) == null) {
             throw new SyncException("There is no world named " + world + " loaded on the server.");
         }
-        final Camera previous = cameras.get(client);
-        if ((previous == null) && (cameras.size() >= MAX_CAMERAS)) {
-            throw new SyncException("Too many cameras are shown on the server already.");
-        }
-        name = cleanName(name);
-        pitch = Math.clamp(pitch, -90.0f, 90.0f);
-        final long now = System.nanoTime();
-        final boolean moved = (previous == null) || (! previous.isAt(world, x, y, z, yaw, pitch));
-        final Camera camera = new Camera(name, ((previous != null) && previous.name.equals(name)) ? previous.label : createLabel(client, name), (previous != null) ? previous.colour : chooseColour(client, name),
-                world, x, y, z, yaw, pitch, now, moved ? now : previous.moved);
-        cameras.put(client, camera);
-        if (previous == null) {
-            plugin.getLogger().info("Showing the camera of WorldPainter in " + world + ": " + camera.label);
-        }
-        return camera.label;
-    }
-
-    /**
-     * Leave out everything that does not belong in a name. WorldPainter does the same.
-     */
-    static String cleanName(String name) {
-        name = name.replaceAll("[^\\p{L}\\p{M}\\p{N} _.-]", "").trim().replaceAll(" +", " ");
-        return (name.codePointCount(0, name.length()) > MAX_NAME_LENGTH) ? name.substring(0, name.offsetByCodePoints(0, MAX_NAME_LENGTH)).trim() : name;
-    }
-
-    private String createLabel(String client, String name) {
-        final String base = name.isEmpty() ? DEFAULT_NAME : name;
-        String label = base;
-        for (int i = 2; isLabelUsed(client, label); i++) {
-            label = base + " " + i;
+        final boolean isNew = cameras.get(client) == null;
+        final String label = cameras.show(client, name, world, x, y, z, yaw, pitch).label();
+        if (isNew) {
+            plugin.getLogger().info("Showing the camera of WorldPainter in " + world + ": " + label);
         }
         return label;
-    }
-
-    private boolean isLabelUsed(String client, String label) {
-        return cameras.entrySet().stream().anyMatch(entry -> (! entry.getKey().equals(client)) && entry.getValue().label.equalsIgnoreCase(label));
-    }
-
-    /**
-     * Choose a colour that is not used yet, and that is the same every time for the same name if possible.
-     */
-    private int chooseColour(String client, String name) {
-        final int first = Math.floorMod((name.isEmpty() ? client : name.toLowerCase(Locale.ROOT)).hashCode(), COLOURS.size());
-        for (int i = 0; i < COLOURS.size(); i++) {
-            final int colour = COLOURS.get((first + i) % COLOURS.size());
-            if (cameras.values().stream().noneMatch(camera -> camera.colour == colour)) {
-                return colour;
-            }
-        }
-        return COLOURS.get(first);
     }
 
     /**
      * Get the names of all cameras that are shown.
      */
     List<String> getLabels() {
-        return cameras.values().stream().map(Camera::label).sorted(String.CASE_INSENSITIVE_ORDER).toList();
+        return cameras.getLabels();
     }
 
     /**
@@ -121,14 +69,7 @@ final class Cameras {
      * @param client The 3D view that asks for them, of which the own camera is left out.
      */
     void describe(String world, String client, Properties response) {
-        int count = 0;
-        for (Map.Entry<String, Camera> entry: cameras.entrySet()) {
-            final Camera camera = entry.getValue();
-            if (camera.world.equals(world) && (! entry.getKey().equals(client))) {
-                response.setProperty("camera." + count++, Players.round(camera.x) + " " + Players.round(camera.y) + " " + Players.round(camera.z) + " " + Players.round(camera.yaw) + " " + Players.round(camera.pitch) + " " + Integer.toHexString(camera.colour) + " " + camera.label);
-            }
-        }
-        response.setProperty("cameras", Integer.toString(count));
+        cameras.describe(world, client, response);
     }
 
     /**
@@ -138,13 +79,13 @@ final class Cameras {
      * @return The 3D view that it belongs to, or {@code null}.
      */
     String findClient(Player player, String label) {
-        final Camera camera = label.isEmpty() ? cameras.values().stream().max(Comparator.comparingLong(Camera::moved)).orElse(null) : find(label);
-        if ((camera == null) && (! cameras.isEmpty())) {
+        final String client = cameras.find(label);
+        if ((client == null) && (! cameras.getLabels().isEmpty())) {
             player.sendMessage("There is no camera named " + label + ". These are shown now: " + String.join(", ", getLabels()));
             return null;
         }
-        final String client = (camera != null) ? cameras.entrySet().stream().filter(entry -> entry.getValue().label.equals(camera.label)).map(Map.Entry::getKey).findFirst().orElse(null) : null;
-        if ((client == null) || (Bukkit.getWorld(camera.world) == null)) {
+        final Camera camera = (client != null) ? cameras.get(client) : null;
+        if ((camera == null) || (Bukkit.getWorld(camera.world()) == null)) {
             player.sendMessage("No WorldPainter camera is shown now. It is turned on in the 3D view, with Options > Show my camera on the server");
             return null;
         }
@@ -154,13 +95,13 @@ final class Cameras {
     /** Get where a camera is, or {@code null} if it is not shown any more. */
     Location getLocation(String client) {
         final Camera camera = cameras.get(client);
-        final World world = (camera != null) ? Bukkit.getWorld(camera.world) : null;
-        return (world != null) ? camera.getLocation(world) : null;
+        final World world = (camera != null) ? Bukkit.getWorld(camera.world()) : null;
+        return (world != null) ? getLocation(camera, world) : null;
     }
 
     String getLabel(String client) {
         final Camera camera = cameras.get(client);
-        return (camera != null) ? camera.label : DEFAULT_NAME;
+        return (camera != null) ? camera.label() : CameraList.DEFAULT_NAME;
     }
 
     /** Get the entities that represent a camera. Has to be invoked on the main thread. */
@@ -170,37 +111,27 @@ final class Cameras {
     }
 
     /**
-     * Get the camera with a name, or if there is none, the only one of which the name starts with it.
-     */
-    private Camera find(String label) {
-        final List<Camera> matches = cameras.values().stream().filter(camera -> camera.label.regionMatches(true, 0, label, 0, label.length())).toList();
-        return matches.stream().filter(camera -> camera.label.equalsIgnoreCase(label)).findFirst().orElse((matches.size() == 1) ? matches.getFirst() : null);
-    }
-
-    /**
      * Stop showing a camera. May be invoked on any thread.
      */
-    synchronized void hide(String client) {
-        cameras.remove(client);
+    void hide(String client) {
+        cameras.hide(client);
     }
 
     /**
      * Update the markers. Has to be invoked regularly, on the main thread.
      */
     void tick() {
-        if (cameras.isEmpty() && markers.isEmpty()) {
-            return;
-        }
+        cameras.removeOld();
+        final Map<String, Camera> shown = cameras.getAll();
         final long now = System.nanoTime();
-        cameras.values().removeIf(camera -> now - camera.time > MAX_AGE);
         for (Iterator<Map.Entry<String, Marker>> i = markers.entrySet().iterator(); i.hasNext(); ) {
             final Map.Entry<String, Marker> entry = i.next();
-            if (! cameras.containsKey(entry.getKey())) {
+            if (! shown.containsKey(entry.getKey())) {
                 entry.getValue().remove();
                 i.remove();
             }
         }
-        cameras.forEach((client, camera) -> markers.computeIfAbsent(client, key -> new Marker()).update(camera, now));
+        shown.forEach((client, camera) -> markers.computeIfAbsent(client, key -> new Marker()).update(camera, now));
     }
 
     /**
@@ -220,11 +151,11 @@ final class Cameras {
     void teleport(Player player, String label) {
         final String client = findClient(player, label);
         final Camera camera = (client != null) ? cameras.get(client) : null;
-        final World world = (camera != null) ? Bukkit.getWorld(camera.world) : null;
+        final World world = (camera != null) ? Bukkit.getWorld(camera.world()) : null;
         if (world == null) {
             return;
         }
-        final Location location = camera.getLocation(world);
+        final Location location = getLocation(camera, world);
         // A bit behind it, so that they can see the camera, and what it is looking at
         final Location behind = location.clone().subtract(location.getDirection().multiply(DISTANCE));
         CompletableFuture.allOf(world.getChunkAtAsync(location), world.getChunkAtAsync(behind)).whenComplete((result, exception) -> {
@@ -263,11 +194,15 @@ final class Cameras {
                 } else {
                     player.sendMessage("You are on the ground below the camera, because you can't fly");
                 }
-                if (label.isEmpty() && (cameras.size() > 1)) {
-                    player.sendMessage("This is " + camera.label + ". To choose another one, type /wpcamera <name>: " + getLabels().stream().filter(other -> ! other.equals(camera.label)).collect(Collectors.joining(", ")));
+                if (label.isEmpty() && (cameras.getLabels().size() > 1)) {
+                    player.sendMessage("This is " + camera.label() + ". To choose another one, type /wpcamera <name>: " + getLabels().stream().filter(other -> ! other.equals(camera.label())).collect(Collectors.joining(", ")));
                 }
             });
         });
+    }
+
+    private static Location getLocation(Camera camera, World world) {
+        return new Location(world, camera.x(), camera.y(), camera.z(), camera.yaw(), camera.pitch());
     }
 
     private static boolean canFly(Player player) {
@@ -337,21 +272,17 @@ final class Cameras {
     }
 
     private final SyncPlugin plugin;
-    private final Map<String, Camera> cameras = new ConcurrentHashMap<>();
+    private final CameraList cameras = new CameraList();
     /** Only used on the main thread. */
     private final Map<String, Marker> markers = new HashMap<>();
 
-    private static final int MAX_CAMERAS = 10, MAX_NAME_LENGTH = 24;
-    private static final String DEFAULT_NAME = "WorldPainter camera";
-    /** In nanoseconds. WorldPainter reports every camera at least every five seconds, also if it doesn't move. */
-    private static final long MAX_AGE = TimeUnit.SECONDS.toNanos(20), RETRY_INTERVAL = TimeUnit.SECONDS.toNanos(5);
+    /** In nanoseconds. */
+    private static final long RETRY_INTERVAL = TimeUnit.SECONDS.toNanos(5);
     /** How many ticks to take for each movement, so that it looks smooth. */
     static final int MOVE_TICKS = 6;
     /** In blocks. */
     private static final double DISTANCE = 4.0;
     private static final List<Material> DANGEROUS = List.of(Material.LAVA, Material.FIRE, Material.SOUL_FIRE, Material.MAGMA_BLOCK, Material.CAMPFIRE, Material.SOUL_CAMPFIRE, Material.CACTUS, Material.SWEET_BERRY_BUSH, Material.WITHER_ROSE, Material.POWDER_SNOW, Material.NETHER_PORTAL, Material.END_PORTAL);
-    /** As many as there can be cameras. */
-    private static final List<Integer> COLOURS = List.of(0xff5555, 0x55c8ff, 0xffee55, 0x80ff20, 0xff66ee, 0xffaa33, 0xffffff, 0x33cccc, 0xbb88ff, 0xffb6d0);
     /**
      * The camera: the material, position and size of each part, in pixels, and how far it is turned around the lens. It looks
      * towards positive z, and the lens is in the middle. The same shape as in WorldPainter.
@@ -371,22 +302,6 @@ final class Cameras {
     /** The size of a pixel of the camera, in blocks. */
     private static final float PIXEL = 1.4f / 16;
 
-    /**
-     * @param name  The name that the user has chosen, or an empty string.
-     * @param label The name that is shown.
-     * @param time  When it was last reported.
-     * @param moved When it last moved.
-     */
-    private record Camera(String name, String label, int colour, String world, double x, double y, double z, float yaw, float pitch, long time, long moved) {
-        boolean isAt(String world, double x, double y, double z, float yaw, float pitch) {
-            return this.world.equals(world) && (this.x == x) && (this.y == y) && (this.z == z) && (this.yaw == yaw) && (this.pitch == pitch);
-        }
-
-        Location getLocation(World world) {
-            return new Location(world, x, y, z, yaw, pitch);
-        }
-    }
-
     private record Part(Material material, float x, float y, float z, float width, float height, float depth, int angle) {
         Transformation getTransformation() {
             final Quaternionf rotation = new Quaternionf().rotateZ((float) Math.toRadians(angle));
@@ -399,21 +314,21 @@ final class Cameras {
      */
     private static final class Marker {
         void update(Camera camera, long now) {
-            final World world = Bukkit.getWorld(camera.world);
-            if ((world == null) || (! world.isChunkLoaded((int) Math.floor(camera.x) >> 4, (int) Math.floor(camera.z) >> 4))) {
+            final World world = Bukkit.getWorld(camera.world());
+            if ((world == null) || (! world.isChunkLoaded((int) Math.floor(camera.x()) >> 4, (int) Math.floor(camera.z()) >> 4))) {
                 // Nobody is near enough to see it
                 remove();
                 return;
             }
-            final Location location = camera.getLocation(world);
+            final Location location = getLocation(camera, world);
             if ((! entities.isEmpty()) && entities.stream().allMatch(entity -> entity.isValid() && entity.getWorld().equals(world))) {
                 if (! location.equals(this.location)) {
                     entities.forEach(entity -> entity.teleport(location));
                     this.location = location;
                 }
-                if (! camera.label.equals(label)) {
+                if (! camera.label().equals(label)) {
                     ((TextDisplay) entities.getLast()).text(getText(camera));
-                    label = camera.label;
+                    label = camera.label();
                 }
                 return;
             }
@@ -436,11 +351,11 @@ final class Cameras {
                 prepare(display, new Transformation(new Vector3f(0.0f, 0.6f, 0.0f), new Quaternionf(), new Vector3f(1.0f, 1.0f, 1.0f), new Quaternionf()));
             }));
             this.location = location;
-            label = camera.label;
+            label = camera.label();
         }
 
         private static Component getText(Camera camera) {
-            return Component.text(camera.label, TextColor.color(camera.colour));
+            return Component.text(camera.label(), TextColor.color(camera.colour()));
         }
 
         private static void prepare(Display display, Transformation transformation) {

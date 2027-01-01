@@ -74,6 +74,7 @@ public final class ExistingMap {
         data.put("landscape", new HashMap<Point, byte[]>());
         data.put("objects", new HashMap<Point, byte[]>());
         data.put("caves", new HashMap<Point, byte[]>());
+        data.put("rooms", new HashMap<Point, byte[]>());
         return new ExistingMap(data);
     }
 
@@ -129,10 +130,12 @@ public final class ExistingMap {
      * @param currentStore   The map that is on the server now, or {@code null} if that is not known.
      * @param syncedChunks   The chunks for which the landscape in the world and on the server are now considered equal.
      * @param skippedColumns The columns, per chunk, to which that does not apply.
+     * @param changedColumns The columns, per chunk, in which the ground is different on the server because of something else
+     *                       than an edit. Those are taken from there.
      * @param builtChunks    The chunks in which something has been built will be added to this.
      */
-    ExistingMap update(World2 world, Dimension current, JavaChunkStore currentStore, Set<Point> syncedChunks, Map<Point, BitSet> skippedColumns, Set<Point> builtChunks, ProgressReceiver progressReceiver) throws OperationCancelled {
-        return update(world, current, currentStore, syncedChunks, skippedColumns, (current != null) ? current.getTileCoords() : null, builtChunks, progressReceiver);
+    ExistingMap update(World2 world, Dimension current, JavaChunkStore currentStore, Set<Point> syncedChunks, Map<Point, BitSet> skippedColumns, Map<Point, BitSet> changedColumns, Set<Point> builtChunks, ProgressReceiver progressReceiver) throws OperationCancelled {
+        return update(world, current, currentStore, syncedChunks, skippedColumns, changedColumns, (current != null) ? current.getTileCoords() : null, builtChunks, progressReceiver);
     }
 
     /**
@@ -147,8 +150,8 @@ public final class ExistingMap {
     @SuppressWarnings("unchecked") // Guaranteed by the code
     ExistingMap refresh(World2 world, JavaChunkStore store, Set<Point> tiles, Set<Point> builtChunks, ProgressReceiver progressReceiver) throws OperationCancelled {
         final HashMap<String, Object> newData = new HashMap<>(data);
-        for (String key: new String[] {"landscape", "objects", "caves"}) {
-            final Map<Point, byte[]> map = new HashMap<>((Map<Point, byte[]>) data.get(key));
+        for (String key: new String[] {"landscape", "objects", "caves", "rooms"}) {
+            final Map<Point, byte[]> map = new HashMap<>((Map<Point, byte[]>) data.getOrDefault(key, Collections.emptyMap()));
             map.keySet().removeAll(tiles);
             newData.put(key, map);
         }
@@ -163,20 +166,22 @@ public final class ExistingMap {
                 chunks.add(getChunkCoords(coords, i));
             }
         }
-        return new ExistingMap(newData).update(world, world.getDimension(Dimension.Anchor.NORMAL_DETAIL), store, chunks, Collections.emptyMap(), tiles, builtChunks, progressReceiver);
+        return new ExistingMap(newData).update(world, world.getDimension(Dimension.Anchor.NORMAL_DETAIL), store, chunks, Collections.emptyMap(), Collections.emptyMap(), tiles, builtChunks, progressReceiver);
     }
 
     /**
      * @param scanTiles The tiles on which to look for what is on and just below the ground.
      */
     @SuppressWarnings("unchecked") // Guaranteed by the code
-    private ExistingMap update(World2 world, Dimension current, JavaChunkStore currentStore, Set<Point> syncedChunks, Map<Point, BitSet> skippedColumns, Set<Point> scanTiles, Set<Point> builtChunks, ProgressReceiver progressReceiver) throws OperationCancelled {
+    private ExistingMap update(World2 world, Dimension current, JavaChunkStore currentStore, Set<Point> syncedChunks, Map<Point, BitSet> skippedColumns, Map<Point, BitSet> changedColumns, Set<Point> scanTiles, Set<Point> builtChunks, ProgressReceiver progressReceiver) throws OperationCancelled {
         final Dimension dimension = world.getDimension(Dimension.Anchor.NORMAL_DETAIL);
         final HashMap<String, Object> newData = new HashMap<>(data);
         newData.put("palette", new ArrayList<>((List<String>) data.get("palette")));
         newData.put("landscape", new HashMap<>((Map<Point, byte[]>) data.get("landscape")));
         newData.put("objects", new HashMap<>((Map<Point, byte[]>) data.get("objects")));
         newData.put("missingObjects", new HashSet<>(getMissingObjects()));
+        // This does not exist if it was created by an older version
+        newData.put("rooms", new HashMap<>((Map<Point, byte[]>) data.getOrDefault("rooms", Collections.emptyMap())));
         if (hasCaves()) {
             // Otherwise it was created by an older version, and the caves would only be known for part of the map
             newData.put("caves", new HashMap<>((Map<Point, byte[]>) data.get("caves")));
@@ -194,6 +199,13 @@ public final class ExistingMap {
                 final Point chunkCoords = getChunkCoords(coords, i);
                 if (syncedChunks.contains(chunkCoords) && (! tile.getBitLayerValue(NotPresent.INSTANCE, (i & 7) << 4, (i >> 3) << 4))) {
                     landscape.read(tile, i, skippedColumns.getOrDefault(chunkCoords, new BitSet()));
+                }
+                final BitSet columns = changedColumns.get(chunkCoords);
+                if ((columns != null) && landscape.present[i] && (current != null) && current.isTilePresent(coords.x, coords.y)) {
+                    final BitSet otherColumns = new BitSet();
+                    otherColumns.set(0, 256);
+                    otherColumns.andNot(columns);
+                    landscape.read(current.getTile(coords), i, otherColumns);
                 }
             }
             return landscape.toBytes();
@@ -234,7 +246,7 @@ public final class ExistingMap {
         }
         // Don't even try it if it would obviously be too much, going by the previous part
         final Scan scan = ((size > 1) && (density * area.size() > getScanLimit() * 1.5)) ? null
-                : scan(currentStore, current, area, hasCaves() ? tiles : Collections.emptySet(), false, size > 1, progressReceiver);
+                : scan(currentStore, current, area, hasCaves() ? tiles : Collections.emptySet(), false, true, size > 1, progressReceiver);
         if (scan != null) {
             density = scan.density;
         }
@@ -260,7 +272,12 @@ public final class ExistingMap {
         }
         final int[] materialIds = new int[scan.materials.size()];
         for (int i = 0; i < materialIds.length; i++) {
-            final String name = toString(scan.materials.get(i));
+            Material material = scan.materials.get(i);
+            if (BlockDetails.isPresent(material) && (palette.size() >= MAX_DETAILED_SIZE)) {
+                // There are always enough numbers for normal blocks
+                material = BlockDetails.remove(material);
+            }
+            final String name = toString(material);
             materialIds[i] = ids.computeIfAbsent(name, key -> {
                 palette.add(key);
                 return palette.size() - 1;
@@ -294,6 +311,16 @@ public final class ExistingMap {
         completeTiles.removeAll(incompleteTiles);
         if (hasCaves()) {
             updateCaves(completeTiles, scan, materialIds);
+        }
+
+        final Map<Point, byte[]> rooms = (Map<Point, byte[]>) data.computeIfAbsent("rooms", key -> new HashMap<Point, byte[]>());
+        for (Point coords: completeTiles) {
+            final byte[] bytes = createRooms(coords, scan, materialIds);
+            if (bytes != null) {
+                rooms.put(coords, bytes);
+            } else {
+                rooms.remove(coords);
+            }
         }
 
         final Map<Point, byte[]> objects = (Map<Point, byte[]>) data.get("objects");
@@ -349,7 +376,7 @@ public final class ExistingMap {
     @SuppressWarnings("unchecked") // Guaranteed by the code
     LiveChanges compare(World2 world, Dimension current, JavaChunkStore currentStore, Set<Point> tiles, ProgressReceiver progressReceiver) throws OperationCancelled {
         final HashMap<String, Object> newData = new HashMap<>(data);
-        for (String key: new String[] {"landscape", "objects", "caves"}) {
+        for (String key: new String[] {"landscape", "objects", "caves", "rooms"}) {
             if (data.containsKey(key)) {
                 newData.put(key, new HashMap<>((Map<Point, byte[]>) data.get(key)));
             }
@@ -422,7 +449,7 @@ public final class ExistingMap {
     ExistingMap replace(World2 world, Set<Point> chunks) {
         final ExistingMap result;
         try {
-            result = update(world, null, null, chunks, Collections.emptyMap(), new HashSet<>(), null);
+            result = update(world, null, null, chunks, Collections.emptyMap(), Collections.emptyMap(), new HashSet<>(), null);
         } catch (OperationCancelled e) {
             // Not possible without a progress receiver
             throw new InternalError(e);
@@ -447,6 +474,7 @@ public final class ExistingMap {
             ((Map<Point, byte[]>) result.data.get("landscape")).put(coords, landscape.toBytes());
             // The objects are stored per tile, so what remains of the ones around the area will no longer be shown
             ((Map<Point, byte[]>) result.data.get("objects")).remove(coords);
+            ((Map<Point, byte[]>) result.data.get("rooms")).remove(coords);
             if (result.hasCaves()) {
                 ((Map<Point, byte[]>) result.data.get("caves")).remove(coords);
             }
@@ -473,7 +501,7 @@ public final class ExistingMap {
      * @param stopWhenFull     Whether to stop looking when there is too much to fit in memory. Otherwise only what stands
      *                         on the ground will be missing from the rest of the chunks.
      */
-    static Scan scan(JavaChunkStore chunkStore, Dimension landscape, Set<Point> area, Set<Point> caveTiles, boolean allDepths, boolean stopWhenFull, ProgressReceiver progressReceiver) throws OperationCancelled {
+    static Scan scan(JavaChunkStore chunkStore, Dimension landscape, Set<Point> area, Set<Point> caveTiles, boolean allDepths, boolean findDetails, boolean stopWhenFull, ProgressReceiver progressReceiver) throws OperationCancelled {
         final Scan scan = new Scan();
         final Map<Material, Integer> ids = new ConcurrentHashMap<>();
         final ToIntFunction<Material> getId = material -> {
@@ -528,7 +556,7 @@ public final class ExistingMap {
                     final int x = ((chunkX & 7) << 4) | (column & 0xf), y = ((chunkZ & 7) << 4) | (column >> 4);
                     ground[column] = (short) (tile.getBitLayerValue(org.pepsoft.worldpainter.layers.Void.INSTANCE, x, y) ? (minHeight - 1) : tile.getIntHeight(x, y));
                 }
-                final ChunkObjects objects = ChunkObjects.scan(chunk, minHeight, maxHeight, ground, getId, allDepths, caveTiles.contains(new Point(chunkX >> 3, chunkZ >> 3)));
+                final ChunkObjects objects = ChunkObjects.scan(chunk, minHeight, maxHeight, ground, getId, allDepths, caveTiles.contains(new Point(chunkX >> 3, chunkZ >> 3)), findDetails);
                 if (count.addAndGet(objects.size()) > limit) {
                     scan.complete = false;
                     objects.positions = objects.materials = new int[0];
@@ -543,6 +571,7 @@ public final class ExistingMap {
         if (cancelled.get()) {
             throw new OperationCancelled("Operation cancelled");
         }
+        scan.rooms = (caveTiles.isEmpty() || (! scan.complete)) ? Collections.emptyMap() : new Rooms(scan.chunks, caveTiles, chunkStore, minHeight, getId).blocks;
         scan.density = scan.chunks.isEmpty() ? 0.0 : ((double) count.get() / scan.chunks.size());
         scan.groups = scan.complete ? new ObjectGroups(scan.chunks).groups : Collections.emptyList();
         return scan;
@@ -614,6 +643,58 @@ public final class ExistingMap {
                 }
             }
         });
+    }
+
+    private static byte[] createRooms(Point tileCoords, Scan scan, int[] materialIds) {
+        final List<TreeMap<Integer, Integer>> chunks = new ArrayList<>();
+        for (int i = 0; i < 64; i++) {
+            final Point coords = getChunkCoords(tileCoords, i);
+            chunks.add(scan.rooms.getOrDefault(ObjectGroups.getKey(coords.x, coords.y), EMPTY_ROOMS));
+        }
+        if (chunks.stream().allMatch(Map::isEmpty)) {
+            return null;
+        }
+        return compress(out -> {
+            for (TreeMap<Integer, Integer> chunk: chunks) {
+                writeNumber(out, chunk.size());
+                int previous = 0;
+                for (Map.Entry<Integer, Integer> entry: chunk.entrySet()) {
+                    writeNumber(out, entry.getKey() - previous);
+                    previous = entry.getKey();
+                    writeNumber(out, (entry.getValue() >= 0) ? (materialIds[entry.getValue()] + 1) : 0);
+                }
+            }
+        });
+    }
+
+    /**
+     * Get the rooms in the ground on a tile that can be reached from a building; see {@link Rooms}.
+     *
+     * @return Per chunk the positions of the blocks and the open spaces, and the numbers of the materials for {@link
+     * #getName(int)}, or -1 if there is nothing there. {@code null} if there are none.
+     */
+    @SuppressWarnings("unchecked") // Guaranteed by the code
+    int[][][] getRooms(int tileX, int tileY) {
+        final byte[] bytes = ((Map<Point, byte[]>) data.getOrDefault("rooms", Collections.emptyMap())).get(new Point(tileX, tileY));
+        if (bytes == null) {
+            return null;
+        }
+        try (DataInputStream in = decompress(bytes)) {
+            final int[][][] result = new int[64][2][];
+            for (int[][] chunk: result) {
+                final int count = readNumber(in);
+                chunk[0] = new int[count];
+                chunk[1] = new int[count];
+                int previous = 0;
+                for (int i = 0; i < count; i++) {
+                    chunk[0][i] = previous += readNumber(in);
+                    chunk[1][i] = readNumber(in) - 1;
+                }
+            }
+            return result;
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
     }
 
     private static byte[] createCaves(Point tileCoords, Scan scan, int[] materialIds, int maxHeight) {
@@ -881,6 +962,9 @@ public final class ExistingMap {
     private static final AttributeKey<HashMap<String, Object>> ATTRIBUTE_EXISTING_MAP = new AttributeKey<>(World2.ATTRIBUTE_NAME_EXISTING_MAP);
     private static final Logger logger = LoggerFactory.getLogger(ExistingMap.class);
     private static final int VERSION = 1;
+    /** The number of different blocks above which signs etc. are not told apart any more. */
+    private static final int MAX_DETAILED_SIZE = 30000;
+    private static final TreeMap<Integer, Integer> EMPTY_ROOMS = new TreeMap<>();
     /** The number of tiles in each direction for which to look what stands on the ground at the same time. */
     private static final int SCAN_SIZE = 16;
     /** How many chunks to look around that, to recognise what is partly outside it. */
@@ -1201,7 +1285,7 @@ public final class ExistingMap {
          * Change a column of a tile, except what the user has edited. This may not be all of the same version of the tile, so
          * everything is considered separately.
          */
-        private void change(Tile tile, int index, boolean all) {
+        void change(Tile tile, int index, boolean all) {
             final int x = index & TILE_SIZE_MASK, y = index >> TILE_SIZE_BITS;
             // Not if only the fraction is different, because that can't be seen on the server
             if (all || ((tile.getIntHeight(x, y) == previous.heights[index]) && (current.getIntHeight(x, y) != previous.heights[index]))) {
@@ -1256,6 +1340,8 @@ public final class ExistingMap {
         final Map<Long, ChunkObjects> chunks = new ConcurrentHashMap<>();
         final List<Material> materials = new ArrayList<>();
         List<ObjectGroups.Group> groups;
+        /** See {@link Rooms#blocks}. Only if caves were looked for too. */
+        Map<Long, TreeMap<Integer, Integer>> rooms = Collections.emptyMap();
         /** Whether everything fitted in memory. */
         volatile boolean complete = true;
         /** The average number of blocks on the ground per chunk. */

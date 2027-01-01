@@ -4,6 +4,8 @@ import org.pepsoft.minecraft.Material;
 import org.pepsoft.util.IconUtils;
 import org.pepsoft.util.PerlinNoise;
 import org.pepsoft.worldpainter.heightMaps.NoiseHeightMap;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.awt.image.BufferedImage;
 import java.io.IOException;
@@ -89,6 +91,24 @@ public final class MixedMaterial implements Serializable, Comparable<MixedMateri
         this(name, rows, biome, Mode.LAYERED, 1.0f, colour, variation, layerXSlope, layerYSlope, repeat);
     }
     
+    /**
+     * Create a new mixed material with a noise pattern. Older versions of WorldPainter will show it as a blobby material.
+     *
+     * @param name The name of the mixed material.
+     * @param rows The rows describing the materials to be used together with
+     *     their occurrences, in the order in which they should appear in the
+     *     pattern.
+     * @param biome The default biome associated with this mixed material, or -1
+     *     for no default biome.
+     * @param colour The colour associated with this mixed material, or
+     *     {@code null} for no default colour.
+     * @param noisePattern The noise pattern.
+     */
+    public MixedMaterial(final String name, final Row[] rows, final int biome, final Integer colour, final NoisePattern noisePattern) {
+        this.name = name;
+        edit(rows, biome, colour, noisePattern);
+    }
+
     MixedMaterial(final String name, final Row[] rows, final int biome, final Mode mode, final float scale, final Integer colour, final NoiseSettings variation, final double layerXSlope, final double layerYSlope, final boolean repeat) {
         this.name = name;
         this.rows = rows;
@@ -143,6 +163,13 @@ public final class MixedMaterial implements Serializable, Comparable<MixedMateri
         return layerYSlope;
     }
 
+    /**
+     * Get the noise pattern in which the materials are used, or {@code null} if this material does not have one.
+     */
+    public NoisePattern getNoisePattern() {
+        return pattern;
+    }
+
     public BufferedImage getIcon(ColourScheme colourScheme) {
         if (colourScheme != null) {
             final BufferedImage icon = new BufferedImage(16 * getUIScaleInt(), 16 * getUIScaleInt(), BufferedImage.TYPE_INT_RGB);
@@ -156,7 +183,7 @@ public final class MixedMaterial implements Serializable, Comparable<MixedMateri
             } else {
                 for (int x = 1; x < 16 * getUIScaleInt() - 1; x++) {
                     for (int y = 1; y < 16 * getUIScaleInt() - 1; y++) {
-                        icon.setRGB(x, y, colourScheme.getColour(getMaterial(0, x * 2, 0, 15 - y * 2f)));
+                        icon.setRGB(x, y, colourScheme.getColour((pattern != null) ? getPatternMaterial(x, y, 0) : getMaterial(0, x * 2, 0, 15 - y * 2f)));
                     }
                 }
             }
@@ -173,6 +200,9 @@ public final class MixedMaterial implements Serializable, Comparable<MixedMateri
             case NOISE:
                 return materials[random.nextInt(totalCount)];
             case BLOBS:
+                if (pattern != null) {
+                    return getPatternMaterial(x, y, Math.round(z));
+                }
                 double xx = x / Constants.TINY_BLOBS, yy = y / Constants.TINY_BLOBS, zz = z / Constants.TINY_BLOBS;
                 if (seed + 1 != noiseGenerators[0].getSeed()) {
                     for (int i = 0; i < noiseGenerators.length; i++) {
@@ -225,6 +255,9 @@ public final class MixedMaterial implements Serializable, Comparable<MixedMateri
             case NOISE:
                 return materials[random.nextInt(totalCount)];
             case BLOBS:
+                if (pattern != null) {
+                    return getPatternMaterial(x, y, z);
+                }
                 double xx = x / Constants.TINY_BLOBS, yy = y / Constants.TINY_BLOBS, zz = z / Constants.TINY_BLOBS;
                 if (seed + 1 != noiseGenerators[0].getSeed()) {
                     for (int i = 0; i < noiseGenerators.length; i++) {
@@ -271,6 +304,15 @@ public final class MixedMaterial implements Serializable, Comparable<MixedMateri
         }
     }
 
+    private Material getPatternMaterial(int x, int y, int z) {
+        final float value = pattern.getValue(x, y, z);
+        int index = 0;
+        while ((index < patternLevels.length) && (value >= patternLevels[index])) {
+            index++;
+        }
+        return rows[index].material;
+    }
+
     /**
      * Get the single material of which this mixed material consists, or
      * {@code null} if it contains more than one material.
@@ -307,7 +349,39 @@ public final class MixedMaterial implements Serializable, Comparable<MixedMateri
         this.layerXSlope = layerXSlope;
         this.layerYSlope = layerYSlope;
         this.repeat = repeat;
+        noisePattern = null;
         init();
+    }
+
+    /**
+     * Change this material to one with a noise pattern.
+     */
+    void edit(final String name, final Row[] rows, final int biome, final Integer colour, final NoisePattern noisePattern) {
+        this.name = name;
+        edit(rows, biome, colour, noisePattern);
+    }
+
+    private void edit(final Row[] rows, final int biome, final Integer colour, final NoisePattern noisePattern) {
+        this.rows = rows;
+        this.biome = biome;
+        this.colour = colour;
+        mode = (rows.length > 1) ? Mode.BLOBS : Mode.SIMPLE;
+        scale = 1.0f;
+        variation = null;
+        layerXSlope = layerYSlope = 0.0;
+        repeat = false;
+        this.noisePattern = (rows.length > 1) ? noisePattern.toString() : null;
+        init();
+    }
+
+    /**
+     * Create a material with the same settings, but its own identity.
+     */
+    MixedMaterial copy(final String name) {
+        final MixedMaterial copy = new MixedMaterial(name, rows, biome, mode, scale, colour, variation, layerXSlope, layerYSlope, repeat);
+        copy.noisePattern = noisePattern;
+        copy.init();
+        return copy;
     }
 
     // Comparable
@@ -342,7 +416,12 @@ public final class MixedMaterial implements Serializable, Comparable<MixedMateri
 
     @Override
     public MixedMaterial clone() {
-        return new MixedMaterial(name.startsWith("Copy of ") ? name : "Copy of " + name, rows, biome, mode, scale, colour, (variation != null) ? variation.clone() : null, layerXSlope, layerYSlope, repeat);
+        final MixedMaterial clone = copy(name.startsWith("Copy of ") ? name : "Copy of " + name);
+        if (variation != null) {
+            clone.variation = variation.clone();
+            clone.init();
+        }
+        return clone;
     }
 
     /**
@@ -442,6 +521,8 @@ public final class MixedMaterial implements Serializable, Comparable<MixedMateri
         random = null;
         simpleMaterial = null;
         layerNoiseheightMap = null;
+        pattern = null;
+        patternLevels = null;
         layerNoiseOffset = patternHeight = totalCount = 0;
 
         for (Row row: rows) {
@@ -481,6 +562,9 @@ public final class MixedMaterial implements Serializable, Comparable<MixedMateri
                     cumulativePermillage += permillage * (1000 - cumulativePermillage) / 1000;
                     sortedRows[i].chance = PerlinNoise.getLevelForPromillage(cumulativePermillage);
                 }
+                if (noisePattern != null) {
+                    initPattern();
+                }
                 break;
             case LAYERED:
                 if (rows.length < 2) {
@@ -505,6 +589,25 @@ public final class MixedMaterial implements Serializable, Comparable<MixedMateri
         }
     }
 
+    private void initPattern() {
+        final NoisePattern pattern;
+        try {
+            pattern = NoisePattern.parse(noisePattern);
+        } catch (IllegalArgumentException e) {
+            // Probably from a newer version. Use it as a blobby material
+            logger.error("Noise pattern \"{}\" of material {} not supported", noisePattern, name, e);
+            return;
+        }
+        final float[] parts = new float[rows.length - 1];
+        int sum = 0;
+        for (int i = 0; i < parts.length; i++) {
+            sum += rows[i].occurrence;
+            parts[i] = sum / (float) totalCount;
+        }
+        patternLevels = pattern.getLevels(parts);
+        this.pattern = pattern;
+    }
+
     private final UUID id = UUID.randomUUID();
     private String name;
     private int biome;
@@ -517,12 +620,16 @@ public final class MixedMaterial implements Serializable, Comparable<MixedMateri
     private NoiseSettings variation;
     private boolean repeat;
     private double layerXSlope, layerYSlope;
+    /** The settings of the noise pattern as text, so that versions of WorldPainter without them can load the material. */
+    private String noisePattern;
     private transient Row[] sortedRows;
     private transient PerlinNoise[] noiseGenerators;
     private transient Material[] materials;
     private transient Random random;
     private transient Material simpleMaterial;
     private transient NoiseHeightMap layerNoiseheightMap;
+    private transient NoisePattern pattern;
+    private transient float[] patternLevels;
     private transient int layerNoiseOffset, patternHeight, totalCount;
 
     public static class Row implements Serializable {
@@ -581,6 +688,7 @@ public final class MixedMaterial implements Serializable, Comparable<MixedMateri
     public enum Mode {SIMPLE, BLOBS, NOISE, LAYERED}
 
     private static final BufferedImage UNKNOWN_ICON = IconUtils.loadScaledImage("org/pepsoft/worldpainter/icons/unknown_pattern.png");
+    private static final Logger logger = LoggerFactory.getLogger(MixedMaterial.class);
     private static final long NOISE_SEED_OFFSET = 55904327L;
     private static final ThreadLocal<Boolean> DUPLICATE_MATERIALS = ThreadLocal.withInitial(() -> false);
     private static final long serialVersionUID = 1L;

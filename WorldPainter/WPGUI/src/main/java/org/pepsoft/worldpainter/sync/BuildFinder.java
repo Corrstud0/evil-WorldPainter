@@ -3,12 +3,14 @@ package org.pepsoft.worldpainter.sync;
 import org.pepsoft.worldpainter.Dimension;
 import org.pepsoft.worldpainter.operations.Highlight;
 import org.pepsoft.worldpainter.sync.Builds.*;
+import org.pepsoft.worldpainter.sync.Cellar.ChunkCellar;
 import org.pepsoft.worldpainter.sync.ExistingMap.StandingObjects;
 
 import java.awt.*;
 import java.util.List;
 import java.util.*;
 import java.util.function.BooleanSupplier;
+import java.util.stream.IntStream;
 
 import static org.pepsoft.worldpainter.Constants.*;
 import static org.pepsoft.worldpainter.sync.Builds.MAX_BLOCKS;
@@ -66,12 +68,12 @@ public final class BuildFinder {
         }
         for (Build build: builds.list) {
             for (Placement placement: build.placements) {
-                final int sourceX = x - placement.dx, sourceZ = z - placement.dz, sourceColumn = (sourceX & 0xf) | ((sourceZ & 0xf) << 4);
+                final int sourceX = placement.getSourceX(x, z), sourceZ = placement.getSourceZ(x, z), sourceColumn = (sourceX & 0xf) | ((sourceZ & 0xf) << 4);
                 final ChunkBlocks blocks = build.blocks.getChunk(ObjectGroups.getKey(sourceX >> 4, sourceZ >> 4));
                 if (blocks == null) {
                     continue;
                 }
-                final int offset = dimension.getMinHeight() + build.blocks.getShift(dimension, placement);
+                final int offset = dimension.getMinHeight() + build.blocks.getShift(dimension, builds, placement);
                 for (int position: blocks.positions) {
                     if (((position & 0xff) == sourceColumn) && (getDistance((position >> 8) + offset, height) <= best)) {
                         // What was put there last is what you see
@@ -91,7 +93,7 @@ public final class BuildFinder {
                 return null;
             }
             final boolean complete = selectConnected(bestChunk, bestIndex, cancelled);
-            final Blocks blocks = cancelled.getAsBoolean() ? null : createBlocks();
+            final Blocks blocks = cancelled.getAsBoolean() ? null : createBlocks(null);
             return (blocks != null) ? createSelection(Collections.singletonList(new BuildSelection.Part(null, null, blocks, null)), complete) : null;
         } finally {
             reset();
@@ -128,7 +130,7 @@ public final class BuildFinder {
                     trimTiles();
                 }
             }
-            final Blocks blocks = createBlocks();
+            final Blocks blocks = createBlocks(area);
             if (blocks != null) {
                 parts.add(new BuildSelection.Part(null, null, blocks, null));
             }
@@ -171,7 +173,7 @@ public final class BuildFinder {
     }
 
     private BuildSelection.Part selectPart(Build build, Placement placement, Rectangle area) {
-        final Rectangle sourceArea = new Rectangle(area.x - placement.dx, area.y - placement.dz, area.width, area.height);
+        final Rectangle sourceArea = placement.getSourceArea(area);
         final Blocks blocks = build.blocks;
         if (! blocks.building) {
             return sourceArea.contains(blocks.contacts[0], blocks.contacts[1]) ? new BuildSelection.Part(blocks, placement, blocks, null) : null;
@@ -187,11 +189,11 @@ public final class BuildFinder {
             }
             final int count = selected.cardinality();
             if (count > 0) {
-                inside.add((count == chunk.positions.length) ? chunk : getPart(chunk, selected));
+                inside.add((count == chunk.positions.length) ? chunk : chunk.getPart(selected));
             }
             if (count < chunk.positions.length) {
                 selected.flip(0, chunk.positions.length);
-                outside.add((count == 0) ? chunk : getPart(chunk, selected));
+                outside.add((count == 0) ? chunk : chunk.getPart(selected));
             }
         }
         if (inside.isEmpty()) {
@@ -200,17 +202,17 @@ public final class BuildFinder {
             return new BuildSelection.Part(blocks, placement, blocks, null);
         }
         // Keep the same contacts for both parts, or they might end up at a different height
-        return new BuildSelection.Part(blocks, placement, new Blocks(inside, blocks.palette, blocks.contacts, blocks.heights, blocks.floating),
-                new Blocks(outside, blocks.palette, blocks.contacts, blocks.heights, blocks.floating));
+        return new BuildSelection.Part(blocks, placement, new Blocks(inside, blocks.palette, blocks.contacts, blocks.heights, blocks.floating, getPart(blocks.cellar, inside, (x, z) -> sourceArea.contains(x, z))),
+                new Blocks(outside, blocks.palette, blocks.contacts, blocks.heights, blocks.floating, getPart(blocks.cellar, outside, (x, z) -> ! sourceArea.contains(x, z))));
     }
 
-    private static ChunkBlocks getPart(ChunkBlocks chunk, BitSet selected) {
-        final int[] indices = selected.stream().toArray();
-        final byte[] kinds = new byte[indices.length];
-        for (int i = 0; i < kinds.length; i++) {
-            kinds[i] = chunk.kinds[indices[i]];
+    private static Cellar getPart(Cellar cellar, List<ChunkBlocks> chunks, Cellar.ColumnFilter filter) {
+        if (cellar == null) {
+            return null;
         }
-        return new ChunkBlocks(chunk.x, chunk.z, Arrays.stream(indices).map(i -> chunk.positions[i]).toArray(), Arrays.stream(indices).map(i -> chunk.materials[i]).toArray(), kinds);
+        final Set<Long> keys = new HashSet<>();
+        chunks.forEach(chunk -> keys.add(ObjectGroups.getKey(chunk.x, chunk.z)));
+        return cellar.getPart((x, z) -> filter.test(x, z) && keys.contains(ObjectGroups.getKey(x >> 4, z >> 4)));
     }
 
     /**
@@ -230,8 +232,15 @@ public final class BuildFinder {
             for (Point coords: part.blocks.chunkCoords) {
                 final ChunkView chunk = getChunk(coords.x, coords.y);
                 final ChunkBlocks blocks = part.blocks.getChunk(ObjectGroups.getKey(coords.x, coords.y));
+                final Map<Integer, Integer> rooms = (part.blocks.cellar != null) ? getRooms(coords.x, coords.y) : Collections.emptyMap();
                 for (int i = 0; i < blocks.positions.length; i++) {
                     final int index = (chunk != null) ? Arrays.binarySearch(chunk.positions, blocks.positions[i]) : -1;
+                    if ((index < 0) && (part.blocks.cellar != null)) {
+                        final Integer material = rooms.get(blocks.positions[i]);
+                        if ((material != null) && (material >= 0) && Builds.isSameBlock(existingMap.getName(material), part.blocks.palette.get(blocks.materials[i]))) {
+                            continue;
+                        }
+                    }
                     if ((index < 0) || chunk.removed.get(index) || (! Builds.isSameBlock(existingMap.getName(chunk.materials[index]), part.blocks.palette.get(blocks.materials[i])))) {
                         return false;
                     }
@@ -315,11 +324,15 @@ public final class BuildFinder {
 
     /**
      * Get everything that has been selected on the server.
+     *
+     * @param area Where to look, or {@code null} for everywhere.
      */
-    private Blocks createBlocks() {
+    private Blocks createBlocks(Rectangle area) {
         if (selectedCount == 0) {
             return null;
         }
+        final Map<Long, TreeMap<Integer, Integer>> rooms = new HashMap<>();
+        final Cellar cellar = findCellar(area, rooms);
         final List<ChunkBlocks> chunks = new ArrayList<>();
         final List<String> palette = new ArrayList<>();
         final Map<Integer, Integer> numbers = new HashMap<>();
@@ -349,8 +362,11 @@ public final class BuildFinder {
                     lowest = Math.min(lowest, view.positions[i] >> 8);
                 }
             }
-            chunks.add(chunk);
+            final TreeMap<Integer, Integer> room = rooms.remove(ObjectGroups.getKey(view.x, view.z));
+            chunks.add((room != null) ? addRoom(chunk, room, numbers, palette) : chunk);
         }
+        // Rooms can extend to where nothing stands on the ground
+        rooms.forEach((key, room) -> chunks.add(addRoom(new ChunkBlocks((int) (key >> 32), (int) (long) key, new int[0], new int[0], new byte[0]), room, numbers, palette)));
         for (int floating = 0; (floating < 2) && contacts.isEmpty(); floating++) {
             for (ChunkBlocks chunk: chunks) {
                 final ExistingMap.Landscape landscape = existingMap.getLandscape(chunk.x >> 3, chunk.z >> 3);
@@ -360,8 +376,9 @@ public final class BuildFinder {
                 for (int i = 0; i < chunk.positions.length; i++) {
                     final int position = chunk.positions[i], index = ExistingMap.getIndex((chunk.x & 7) | ((chunk.z & 7) << 3), position & 0xff);
                     final int ground = landscape.heights[index];
+                    final int rise = (cellar != null) ? cellar.getRise((chunk.x << 4) | (position & 0xf), (chunk.z << 4) | ((position >> 4) & 0xf)) : 0;
                     if (isSolid(chunk.kinds[i]) && ((floating == 0) ? ((position >> 8) + dimension.getMinHeight() == ground + 1) : (position >> 8 == lowest))) {
-                        contacts.add(new int[] {(chunk.x << 4) | (position & 0xf), (chunk.z << 4) | ((position >> 4) & 0xf), (floating == 0) ? ground : Math.max(ground, landscape.getWaterLevel(index)), floating});
+                        contacts.add(new int[] {(chunk.x << 4) | (position & 0xf), (chunk.z << 4) | ((position >> 4) & 0xf), (floating == 0) ? (ground + rise) : Math.max(ground, landscape.getWaterLevel(index)), floating});
                     }
                 }
             }
@@ -379,7 +396,201 @@ public final class BuildFinder {
             coords[i * 2 + 1] = contact[1];
             heights[i] = contact[2];
         }
-        return new Blocks(chunks, palette, coords, heights, contacts.get(0)[3] == 1);
+        return new Blocks(chunks, palette, coords, heights, contacts.get(0)[3] == 1, cellar);
+    }
+
+    /**
+     * @param room Per position the number of the material, or -1 if there is nothing there.
+     */
+    private ChunkBlocks addRoom(ChunkBlocks chunk, TreeMap<Integer, Integer> room, Map<Integer, Integer> numbers, List<String> palette) {
+        final TreeMap<Integer, int[]> blocks = new TreeMap<>();
+        for (int i = 0; i < chunk.positions.length; i++) {
+            blocks.put(chunk.positions[i], new int[] {chunk.materials[i], chunk.kinds[i]});
+        }
+        room.forEach((position, material) -> {
+            if (material >= 0) {
+                blocks.put(position, new int[] {numbers.computeIfAbsent(material, key -> {
+                    palette.add(existingMap.getName(key));
+                    return palette.size() - 1;
+                }), BlockKind.BUILDING.ordinal()});
+            }
+        });
+        final ChunkBlocks result = new ChunkBlocks(chunk.x, chunk.z, new int[blocks.size()], new int[blocks.size()], new byte[blocks.size()]);
+        int count = 0;
+        for (Map.Entry<Integer, int[]> entry: blocks.entrySet()) {
+            result.positions[count] = entry.getKey();
+            result.materials[count] = entry.getValue()[0];
+            result.kinds[count++] = (byte) entry.getValue()[1];
+        }
+        return result;
+    }
+
+    /**
+     * Find out whether the selected blocks stand in a hole in the ground, and also select everything else that is in it.
+     * That is the case if the ground below them is lower than all around it, and they are at about the same height as
+     * the ground around it.
+     *
+     * @param area  Where to look, or {@code null} for everywhere.
+     * @param rooms What is in the rooms in the ground that are connected to it will be added to this, per chunk and position.
+     *              It is -1 for what is open.
+     * @return {@code null} if there is no hole.
+     */
+    private Cellar findCellar(Rectangle area, Map<Long, TreeMap<Integer, Integer>> rooms) {
+        int minX = Integer.MAX_VALUE, minZ = Integer.MAX_VALUE, maxX = Integer.MIN_VALUE, maxZ = Integer.MIN_VALUE;
+        final List<ChunkView> views = new ArrayList<>();
+        for (ChunkView view: chunkList) {
+            boolean found = false;
+            for (int i = view.selected.nextSetBit(0); i >= 0; i = view.selected.nextSetBit(i + 1)) {
+                if (view.kinds[i] == BlockKind.BUILDING.ordinal()) {
+                    final int x = (view.x << 4) | (view.positions[i] & 0xf), z = (view.z << 4) | ((view.positions[i] >> 4) & 0xf);
+                    minX = Math.min(minX, x);
+                    minZ = Math.min(minZ, z);
+                    maxX = Math.max(maxX, x);
+                    maxZ = Math.max(maxZ, z);
+                    found = true;
+                }
+            }
+            if (found) {
+                views.add(view);
+            }
+        }
+        if (views.isEmpty()) {
+            return null;
+        }
+        minX -= RIM;
+        minZ -= RIM;
+        final int width = maxX + RIM - minX + 1, depth = maxZ + RIM - minZ + 1;
+        if ((long) width * depth > MAX_CELLAR_AREA) {
+            return null;
+        }
+        final Ground ground = new Ground(minX, minZ, width, depth);
+        // The levels at which there is something close to the surface
+        final BitSet covered = new BitSet(), flush = new BitSet();
+        for (ChunkView view: views) {
+            for (int i = view.selected.nextSetBit(0); i >= 0; i = view.selected.nextSetBit(i + 1)) {
+                if (isSolid(view.kinds[i])) {
+                    final int index = ((view.x << 4) | (view.positions[i] & 0xf)) - minX + (((view.z << 4) | ((view.positions[i] >> 4) & 0xf)) - minZ) * width;
+                    final int height = (view.positions[i] >> 8) - ground.surfaces[index];
+                    if (Math.abs(height) <= 1) {
+                        covered.set(index);
+                        if (height == 0) {
+                            flush.set(index);
+                        }
+                    }
+                }
+            }
+        }
+        final BitSet hole = ground.findHoles(covered, flush);
+        final List<ChunkCellar> chunks = new ArrayList<>();
+        for (ChunkView view: views) {
+            final int[] indices = IntStream.range(0, 256).filter(column -> {
+                final int x = (view.x << 4) | (column & 0xf), z = (view.z << 4) | (column >> 4);
+                return (x >= ground.x) && (x < ground.x + width) && (z >= ground.z) && (z < ground.z + depth) && hole.get(x - ground.x + (z - ground.z) * width) && ((area == null) || area.contains(x, z));
+            }).toArray();
+            if (indices.length == 0) {
+                continue;
+            }
+            final int[] grounds = new int[indices.length], surfaces = new int[indices.length], rimX = new int[indices.length], rimZ = new int[indices.length];
+            for (int i = 0; i < indices.length; i++) {
+                final int index = ((view.x << 4) | (indices[i] & 0xf)) - ground.x + (((view.z << 4) | (indices[i] >> 4)) - ground.z) * width;
+                grounds[i] = ground.grounds[index];
+                surfaces[i] = ground.surfaces[index];
+                rimX[i] = ground.x + ground.origins[index] % width;
+                rimZ[i] = ground.z + ground.origins[index] / width;
+            }
+            final ChunkCellar chunk = new ChunkCellar(view.x, view.z, indices, grounds, surfaces, rimX, rimZ, new int[0]);
+            // Also what is not attached to the rest, like a chest on the floor
+            final BitSet present = new BitSet();
+            for (int i = 0; i < view.positions.length; i++) {
+                if ((! view.removed.get(i)) && chunk.contains(view.positions[i])) {
+                    select(view, i);
+                    present.set(view.positions[i]);
+                }
+            }
+            final IntStream.Builder open = IntStream.builder();
+            for (int i = 0; i < indices.length; i++) {
+                for (int level = grounds[i] + 1; level <= surfaces[i]; level++) {
+                    if (! present.get((level << 8) | indices[i])) {
+                        open.add((level << 8) | indices[i]);
+                    }
+                }
+            }
+            chunks.add(new ChunkCellar(view.x, view.z, indices, grounds, surfaces, rimX, rimZ, open.build().sorted().toArray()));
+        }
+        if (chunks.isEmpty()) {
+            return null;
+        }
+        findRooms(chunks, area, rooms);
+        rooms.forEach((key, room) -> addRoom(chunks, (int) (key >> 32), (int) (long) key, room));
+        return new Cellar(chunks, true);
+    }
+
+    /**
+     * Find the rooms that are connected to a hole.
+     */
+    private void findRooms(List<ChunkCellar> chunks, Rectangle area, Map<Long, TreeMap<Integer, Integer>> rooms) {
+        final Map<Long, Map<Integer, Integer>> available = new HashMap<>();
+        final Deque<int[]> queue = new ArrayDeque<>();
+        for (ChunkCellar chunk: chunks) {
+            for (int i = 0; i < chunk.columns.length; i++) {
+                for (int level = chunk.grounds[i] + 1; level <= chunk.surfaces[i]; level++) {
+                    queue.add(new int[] {(chunk.x << 4) | (chunk.columns[i] & 0xf), (chunk.z << 4) | (chunk.columns[i] >> 4), level});
+                }
+            }
+        }
+        while (! queue.isEmpty()) {
+            final int[] block = queue.remove();
+            for (int n = 0; n < 27; n++) {
+                final int dx = n % 3 - 1, dz = n / 3 % 3 - 1, x = block[0] + dx, z = block[1] + dz, level = block[2] + n / 9 - 1;
+                final long key = ObjectGroups.getKey(x >> 4, z >> 4);
+                final Map<Integer, Integer> chunk = available.computeIfAbsent(key, k -> getRooms(x >> 4, z >> 4));
+                final int position = (level << 8) | ((z & 0xf) << 4) | (x & 0xf);
+                final Integer material = chunk.get(position);
+                // What is open has to be connected by its sides
+                if ((material == null) || ((material < 0) && (Math.abs(dx) + Math.abs(dz) + Math.abs(level - block[2]) != 1)) || ((area != null) && (! area.contains(x, z)))) {
+                    continue;
+                }
+                chunk.remove(position);
+                rooms.computeIfAbsent(key, k -> new TreeMap<>()).put(position, material);
+                queue.add(new int[] {x, z, level});
+            }
+        }
+    }
+
+    private Map<Integer, Integer> getRooms(int chunkX, int chunkZ) {
+        final int[][][] tile = roomTiles.computeIfAbsent(ObjectGroups.getKey(chunkX >> 3, chunkZ >> 3), key -> Optional.ofNullable(existingMap.getRooms(chunkX >> 3, chunkZ >> 3))).orElse(null);
+        final Map<Integer, Integer> result = new HashMap<>();
+        if (tile != null) {
+            final int[][] chunk = tile[(chunkX & 7) | ((chunkZ & 7) << 3)];
+            for (int i = 0; i < chunk[0].length; i++) {
+                result.put(chunk[0][i], chunk[1][i]);
+            }
+        }
+        return result;
+    }
+
+    /**
+     * Add the columns of a room to the ones of the holes.
+     */
+    private void addRoom(List<ChunkCellar> chunks, int chunkX, int chunkZ, TreeMap<Integer, Integer> room) {
+        final ChunkCellar present = chunks.stream().filter(chunk -> (chunk.x == chunkX) && (chunk.z == chunkZ)).findFirst().orElse(null);
+        chunks.remove(present);
+        final TreeMap<Integer, int[]> columns = new TreeMap<>();
+        for (int i = 0; (present != null) && (i < present.columns.length); i++) {
+            columns.put(present.columns[i], new int[] {present.grounds[i], present.surfaces[i], present.rimX[i], present.rimZ[i]});
+        }
+        final ExistingMap.Landscape landscape = existingMap.getLandscape(chunkX >> 3, chunkZ >> 3);
+        for (int position: room.keySet()) {
+            columns.computeIfAbsent(position & 0xff, column -> {
+                final int ground = landscape.heights[ExistingMap.getIndex((chunkX & 7) | ((chunkZ & 7) << 3), column)] - dimension.getMinHeight();
+                return new int[] {ground, ground, (chunkX << 4) | (column & 0xf), (chunkZ << 4) | (column >> 4)};
+            });
+        }
+        final int[][] values = columns.values().toArray(new int[0][]);
+        chunks.add(new ChunkCellar(chunkX, chunkZ, columns.keySet().stream().mapToInt(column -> column).toArray(),
+                Arrays.stream(values).mapToInt(value -> value[0]).toArray(), Arrays.stream(values).mapToInt(value -> value[1]).toArray(),
+                Arrays.stream(values).mapToInt(value -> value[2]).toArray(), Arrays.stream(values).mapToInt(value -> value[3]).toArray(),
+                IntStream.concat((present != null) ? Arrays.stream(present.open) : IntStream.empty(), room.entrySet().stream().filter(entry -> entry.getValue() < 0).mapToInt(Map.Entry::getKey)).sorted().distinct().toArray()));
     }
 
     private BuildSelection createSelection(List<BuildSelection.Part> parts, boolean complete) {
@@ -388,16 +599,17 @@ public final class BuildFinder {
             final int width = maxX - minX + 1, stride = (pass > 0) ? Highlight.getStride(width) : 0;
             final int[] bits = (pass > 0) ? new int[stride * (maxZ - minZ + 1)] : null;
             for (BuildSelection.Part part: parts) {
-                final int dx = (part.placement != null) ? part.placement.dx : 0, dz = (part.placement != null) ? part.placement.dz : 0;
+                final Placement placement = (part.placement != null) ? part.placement : Placement.ORIGINAL;
                 if (pass == 0) {
-                    final int shift = (part.placement != null) ? part.blocks.getShift(dimension, part.placement) : 0;
+                    final int shift = (part.placement != null) ? part.blocks.getShift(dimension, builds, part.placement) : 0;
                     count += part.blocks.count;
                     lowest = Math.min(lowest, part.blocks.lowest + shift);
                     highest = Math.max(highest, part.blocks.highest + shift);
                 }
                 for (Point coords: part.blocks.chunkCoords) {
                     for (int position: part.blocks.getChunk(ObjectGroups.getKey(coords.x, coords.y)).positions) {
-                        final int x = ((coords.x << 4) | (position & 0xf)) + dx, z = ((coords.y << 4) | ((position >> 4) & 0xf)) + dz;
+                        final int sourceX = (coords.x << 4) | (position & 0xf), sourceZ = (coords.y << 4) | ((position >> 4) & 0xf);
+                        final int x = placement.getX(sourceX, sourceZ), z = placement.getZ(sourceX, sourceZ);
                         if (pass == 0) {
                             minX = Math.min(minX, x);
                             minZ = Math.min(minZ, z);
@@ -469,14 +681,135 @@ public final class BuildFinder {
     private final ExistingMap existingMap;
     private final Builds builds;
     private final Map<Long, ChunkView[]> tiles = new HashMap<>();
+    private final Map<Long, Optional<int[][][]>> roomTiles = new HashMap<>();
     private final List<ChunkView> chunkList = new ArrayList<>();
     /** The selected blocks in the order in which they were found: the number of the chunk and of the block. */
     private long[] queue = new long[1024];
     private int queueLength, selectedCount;
 
+    /** How far around a build to look at the ground, and how large it may be to look for a cellar. */
+    private static final int RIM = 2, MAX_CELLAR_AREA = 4_000_000, MAX_CELLAR_DEPTH = 64;
     private static final int MARGIN = 32, MAX_TILES = 4, MAX_CONTACTS = 32;
     private static final int[] DX = {1, -1, 0, 0, 0, 0}, DZ = {0, 0, 1, -1, 0, 0}, DY = {0, 0, 0, 0, 1, -1};
     private static final ChunkView[] NO_CHUNKS = {};
+
+    /**
+     * The ground around and below something on the server, and how high it would be if all of the holes in it were filled.
+     */
+    private final class Ground {
+        Ground(int x, int z, int width, int depth) {
+            this.x = x;
+            this.z = z;
+            this.width = width;
+            this.depth = depth;
+            final int size = width * depth, minHeight = dimension.getMinHeight(), levels = dimension.getMaxHeight() - minHeight + 1;
+            grounds = new int[size];
+            Arrays.fill(grounds, -1);
+            for (int tileX = x >> TILE_SIZE_BITS; tileX <= (x + width - 1) >> TILE_SIZE_BITS; tileX++) {
+                for (int tileZ = z >> TILE_SIZE_BITS; tileZ <= (z + depth - 1) >> TILE_SIZE_BITS; tileZ++) {
+                    final ExistingMap.Landscape landscape = existingMap.getLandscape(tileX, tileZ);
+                    if (landscape == null) {
+                        continue;
+                    }
+                    for (int worldZ = Math.max(z, tileZ << TILE_SIZE_BITS); worldZ < Math.min(z + depth, (tileZ + 1) << TILE_SIZE_BITS); worldZ++) {
+                        for (int worldX = Math.max(x, tileX << TILE_SIZE_BITS); worldX < Math.min(x + width, (tileX + 1) << TILE_SIZE_BITS); worldX++) {
+                            final int tileIndex = (worldX & TILE_SIZE_MASK) | ((worldZ & TILE_SIZE_MASK) << TILE_SIZE_BITS), index = worldX - x + (worldZ - z) * width;
+                            if (landscape.isPresent(tileIndex)) {
+                                grounds[index] = Math.max(-1, Math.min(landscape.heights[tileIndex] - minHeight, levels - 2));
+                                if (landscape.getWaterLevel(tileIndex) > landscape.heights[tileIndex]) {
+                                    wet.set(index);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Like water that rises from the edges: the lowest place first. The levels are one higher, because of the -1
+            surfaces = new int[size];
+            origins = new int[size];
+            Arrays.fill(surfaces, Integer.MIN_VALUE);
+            final int[] first = new int[levels], next = new int[size];
+            Arrays.fill(first, -1);
+            for (int i = 0; i < size; i++) {
+                if ((i % width == 0) || (i % width == width - 1) || (i < width) || (i >= size - width)) {
+                    surfaces[i] = grounds[i];
+                    origins[i] = i;
+                    next[i] = first[grounds[i] + 1];
+                    first[grounds[i] + 1] = i;
+                }
+            }
+            for (int level = 0; level < levels; level++) {
+                while (first[level] >= 0) {
+                    final int index = first[level];
+                    first[level] = next[index];
+                    for (int direction = 0; direction < 4; direction++) {
+                        final int neighbour = getNeighbour(index, direction);
+                        if ((neighbour >= 0) && (surfaces[neighbour] == Integer.MIN_VALUE)) {
+                            surfaces[neighbour] = Math.max(grounds[neighbour], surfaces[index]);
+                            origins[neighbour] = (surfaces[neighbour] > grounds[neighbour]) ? origins[index] : neighbour;
+                            next[neighbour] = first[surfaces[neighbour] + 1];
+                            first[surfaces[neighbour] + 1] = neighbour;
+                        }
+                    }
+                }
+            }
+        }
+
+        private int getNeighbour(int index, int direction) {
+            final int column = index % width + DX[direction], row = index / width + DZ[direction];
+            return ((column >= 0) && (column < width) && (row >= 0) && (row < depth)) ? (column + row * width) : -1;
+        }
+
+        /**
+         * Find the holes that belong to what stands there, rather than to the landscape.
+         *
+         * @param covered The columns in which there is something at most one block above or below the surface.
+         * @param flush   The columns in which there is something at the surface itself.
+         */
+        BitSet findHoles(BitSet covered, BitSet flush) {
+            final BitSet result = new BitSet(), visited = new BitSet();
+            final int[] queue = new int[surfaces.length];
+            for (int start = 0; start < surfaces.length; start++) {
+                final int height = surfaces[start] - grounds[start];
+                if (height < 2) {
+                    // Perhaps a floor or a wall that starts in the ground
+                    result.set(start, (height == 1) && flush.get(start) && (! wet.get(start)));
+                    continue;
+                } else if (visited.get(start)) {
+                    continue;
+                }
+                int length = 0, coveredCount = 0, wetCount = 0, deepest = 0;
+                queue[length++] = start;
+                visited.set(start);
+                for (int i = 0; i < length; i++) {
+                    final int index = queue[i];
+                    coveredCount += covered.get(index) ? 1 : 0;
+                    wetCount += wet.get(index) ? 1 : 0;
+                    deepest = Math.max(deepest, surfaces[index] - grounds[index]);
+                    for (int direction = 0; direction < 4; direction++) {
+                        final int neighbour = getNeighbour(index, direction);
+                        if ((neighbour >= 0) && (! visited.get(neighbour)) && (surfaces[neighbour] - grounds[neighbour] >= 2)) {
+                            visited.set(neighbour);
+                            queue[length++] = neighbour;
+                        }
+                    }
+                }
+                if ((coveredCount * 2 >= length) && (wetCount * 2 < length) && (deepest <= MAX_CELLAR_DEPTH)) {
+                    for (int i = 0; i < length; i++) {
+                        result.set(queue[i]);
+                    }
+                }
+            }
+            return result;
+        }
+
+        final int x, z, width, depth;
+        /** Per column (x changing fastest) the level of the ground, and of the surface without the holes. */
+        final int[] grounds, surfaces;
+        /** Per column the number of the one next to the hole from which the surface was determined, or its own number. */
+        final int[] origins;
+        private final BitSet wet = new BitSet();
+    }
 
     /**
      * What stands in one chunk on the server.

@@ -137,8 +137,22 @@ public class MaterialSelector extends javax.swing.JPanel {
             ((TitledBorder) jScrollPane1.getBorder()).setTitle("Modern properties");
         } else {
             remove(1);
+            final JPanel searchPanel = new JPanel(new BorderLayout());
+            searchPanel.setBorder(BorderFactory.createEmptyBorder(SettingsForm.scale(8), SettingsForm.scale(8), 0, SettingsForm.scale(8)));
+            searchPanel.add(new BlockSearch(this::selectBlock));
+            // Not higher than necessary, however much space there is
+            searchPanel.setMaximumSize(new java.awt.Dimension(Integer.MAX_VALUE, searchPanel.getPreferredSize().height));
+            add(searchPanel, 0);
         }
         setControlStates();
+    }
+
+    /**
+     * The user has chosen a block with the search field.
+     */
+    private void selectBlock(String name) {
+        setMaterial(Material.getPrototype(name));
+        firePropertyChange("material", null, getMaterial());
     }
 
     /**

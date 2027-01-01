@@ -35,7 +35,12 @@ Moving, copying and deleting builds: in the 3D view of WorldPainter, press T and
 delete buildings and trees of a world that was pulled. The next merge does the same on the server, also in locked areas:
 - What is in chests, on signs, in item frames, etc. moves along, and so do villagers, animals and armor stands that are
   inside. If a build is copied everything is copied except for what lives.
-- Only what is above the ground is moved. Cellars and other things below it stay behind.
+- Cellars come along, also when a build is copied, turned or deleted. WorldPainter asks before it digs a hole, and says so
+  if there is a cave or water there. You can also leave the cellar behind. The hole at the old place is filled with ground.
+  Large caves below a build are not moved. If something was built in the ground at the new place, nothing is moved.
+  Version 1.15.0 or later of this plugin also moves item frames on a bare stone wall in the cellar, and brings players and
+  animals who are in a hole that is filled back above the ground.
+- Press R or L after picking something up to turn it. This needs version 1.14.0 or later of this plugin.
 - If someone has changed the build since you pulled the world, or has built something in its new location, that build is
   left alone and WorldPainter reports it.
 - A build is only taken away once it is complete in its new location. If the server stops halfway, merge again.
@@ -84,6 +89,8 @@ and chat: false to config.yml and type wpsync reload.
 - Only the chat that the console sees is shown, and joining, leaving, deaths and advancements. Messages between two players
   are not, and neither is what is only shown to some players or hidden by another plugin.
 - Players who are hidden with a vanish plugin are not shown.
+- Players are shown with their own skins, with version 1.14.0 or later of this plugin. WorldPainter downloads those from
+  textures.minecraft.net, like the game does.
 - Like the map, the locations and the chat are not encrypted on their way to and from the server.
 - If the plugin DiscordSRV is installed, the chat works with Discord too: what is said in WorldPainter goes to the Discord
   channel of the chat, and what is said there is shown in WorldPainter. The settings of DiscordSRV (filters, mentions,

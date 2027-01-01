@@ -12,7 +12,7 @@ Once all dependencies are installed and the toolchains set up you can build Worl
 Once it is built, you can run WorldPainter by invoking the `exec:exec` goal on the `WPGUI` module, or by running the main class: `org.pepsoft.worldpainter.Main`.
 
 ## Build the server plugin
-The `WorldPainterSync` directory is a separate Maven project, which needs a Java 25 JDK. Build it with the `package` goal.
+The `WorldPainterSync` directory is a separate Maven project, which needs a Java 25 JDK. Build it with the `package` goal. `WorldPainterSync-Calcite` is an early version of it for [Calcite](https://calcitemc.com/) servers, which can do the same except for replacing a whole world; see `build.sh` and `README.txt` in it.
 
 ## Make a release
 WorldPainter looks at the latest release on GitHub to see whether there is an update, so:

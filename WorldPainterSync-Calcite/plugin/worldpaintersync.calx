@@ -1,0 +1,1293 @@
+// WorldPainter Sync for Calcite.
+//
+// A plugin of Calcite can't listen for connections itself, so this one starts a small helper program, a Java one, which
+// WorldPainter connects to and which reads the files of the worlds. The two talk through a connection inside the
+// computer, with one instruction per line:
+//
+//     from the plugin                                  from the helper
+//     hello <token> <version> <port> <bind address>    key <key>
+//     settings <blocks per tick> <backups>             save <number>
+//         <show players> <chat> <worlds>
+//     worlds <name>,<lowest level>,<height> ...        wake
+//     players <how many there are>                     run <command>
+//     tick                                             states <number> <file>
+//     saved <number>                                   edit <number> <world> <blocks per tick> <blocks> <what to keep> <file>
+//     states <number>                                  guard <world> <x> <z>, or unguard
+//     edited <number> <phase> <changed> <conflicts>    who <number>
+//         <failed> <files with what undoes it>         watch <world>
+//     who <number> <uuid>,<world>,<x>,<y>,<z> ...
+//     changed <world> <chunk>;<chunk> ...
+//     missed <world> <how many>                        say <text>
+//     chat <text>, event <text>, or died <name>        look
+//     at <player> ...                                  camera <number> <world> <x> <y> <z> <yaw> <pitch>
+//     details <player> ...                                 <colour> <name>, or hide <number>
+//
+// Files are in the folder files. The helper decides what is changed; this only passes it on to the server.
+import calcite.{AbiError, AsyncOp, BLOCK_UPDATE_CLIENTS, BLOCK_UPDATE_KNOWN_SHAPE, BLOCK_UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS, BLOCK_UPDATE_SKIP_ON_PLACE, BLOCK_UPDATE_SUPPRESS_DROPS, BlockPos, GAME_MODE_SPECTATOR, GlobalCtx, LOG_LEVEL_INFO, LOG_LEVEL_WARN, Location, Player, PlayerInfo, REGISTRY_BIOME, STATUS_NOT_FOUND, ServerCtx, VIRTUAL_KIND_CAMERA, VIRTUAL_KIND_FAKE_ENTITY, VirtualObject, World}
+import calcite.abi
+import calcite.attrs.{Access, Owner, Priority, command, config, every, io, nbt, on, permission, plugin, save, session, task}
+import calcite.kit.{CommandInput, Event, FileOp, IoResult, Nbt, Part, Socket, Source, TaskOn, Text, arg_spec, arg_text, checked, command_spec, file, from_bytes, is_command, log, reply, send_bytes, socket, suggest, to_bytes}
+import calcite.world_tools.{CAUSE_PISTON, EDIT_DONE, CAUSE_FLUID_FORM, CAUSE_GROWTH, CAUSE_OTHER, CAUSE_PLUGIN, CAUSE_SPREAD, CAUSE_WATER_FLOW, copy_area, end_edit, queue_rows, read_edit}
+import std.bytes.{i32_le, i64_le, u32_le}
+import std.fs
+import std.math
+import std.nbt.{Tag}
+import std.process.{Command, Stdio}
+import std.zip.{Zip}
+
+const VERSION: str = "0.3.0"
+const FOLDER: str = "plugins/worldpaintersync"
+const ID: str = "worldpaintersync"
+const NOWHERE: i32 = -2147483648
+
+@plugin(id: "worldpaintersync", name: "WorldPainter Sync", version: "0.3.0")
+pub struct WorldPainterSync {
+    config: Config
+    admin: Admin
+    use_cameras: UseCameras
+    link: Link
+    tick: Tick
+    found: Found
+    received: Received
+    saved: Saved
+    edits: Edits
+    guarding: Guarding
+    watching: Watching
+    looking: Looking
+    cameras: Cameras
+    visitors: Visitors
+    origin: Origin
+    go_on: GoOn
+    chatted: Chatted
+    joined: Joined
+    departed: Departed
+    died: Died
+    wpsync: Wpsync
+    camera_commands: CameraCommands
+}
+
+@config
+pub struct Config {
+    /// The port on which to listen for WorldPainter. It must be opened in the firewall of the server.
+    pub port: i32 = 25580
+    /// The address on which to listen. Use 127.0.0.1 if you connect through an SSH tunnel.
+    pub bind_address: String = "0.0.0.0"
+    /// The Java program that runs the helper, version 21 or later: java, or the whole path of it.
+    pub java: String = "java"
+    /// The worlds into which changes from WorldPainter may be merged, for example ["world"]. Every world can be pulled; that
+    /// does not change it.
+    pub merge_worlds: List<String> = []
+    /// How many previous versions to keep of the parts of the map that were changed by merges.
+    pub backups: i32 = 3
+    /// How many blocks may be changed per tick while players are online, up to 65536. A lower number makes merging slower,
+    /// and leaves more room for the players.
+    pub blocks_per_tick: i32 = 4096
+    /// Whether the 3D view of WorldPainter may show where the players are.
+    pub show_players: bool = true
+    /// Whether WorldPainter may show what is said in the chat, and say something itself.
+    pub chat: bool = true
+}
+
+@permission("worldpaintersync.admin", default: Access.Op, level: 4)
+pub struct Admin {}
+
+/// Going to the cameras of WorldPainter and looking through them.
+@permission("worldpaintersync.camera", default: Access.Op, level: 2)
+pub struct UseCameras {}
+
+/// The connection with the helper.
+@session(per: Owner.Global)
+pub struct Link {
+    /// The socket, or 0.
+    pub op: u64 = 0
+    pub connected: bool = false
+    pub token: String = ""
+    /// What has arrived of the next line.
+    pub rest: String = ""
+    pub key: String = ""
+    /// How many seconds until the next attempt.
+    pub wait: i32 = 0
+    pub attempts: i32 = 0
+}
+
+/// The edits that the server is busy with, one per line: the number the helper gave it, the world, the number the server
+/// gave it, what to keep, how many rows of what undoes it have been read, in how many files, the file, and how many blocks
+/// it is. And those that have not been started yet, the way the helper has sent them.
+@session(per: Owner.Global)
+pub struct Edits {
+    pub lines: String = ""
+    pub waiting: String = ""
+}
+
+/// The edit that never does anything, during which nothing falls off a wall.
+@session(per: Owner.Global)
+pub struct Guarding {
+    pub world: u64 = 0
+    pub number: i64 = 0
+}
+
+/// The worlds of which the changes are passed on, one per line: the name, the world, and up to where they have been read.
+@session(per: Owner.Global)
+pub struct Watching {
+    pub lines: String = ""
+}
+
+/// For how many more ticks WorldPainter wants to know where the players are.
+@session(per: Owner.Global)
+pub struct Looking {
+    pub ticks: i32 = 0
+}
+
+/// A camera of the 3D view of WorldPainter.
+@nbt
+pub struct Camera {
+    pub number: i32
+    pub world: u64
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub yaw: f32
+    pub pitch: f32
+    pub label: String
+    /// What the players see of it. The last one is its name.
+    pub parts: List<u64>
+}
+
+/// The cameras that are shown, the one that was moved last at the end.
+@session(per: Owner.Global)
+pub struct Cameras {
+    pub list: List<Camera> = []
+}
+
+const GOING: i32 = 0
+const WATCHING: i32 = 1
+const RETURNING: i32 = 2
+const VISITING: i32 = 3
+const LANDING: i32 = 4
+
+/// A player who looks through a camera, is on their way back from that, or wants to be taken to one.
+@nbt
+pub struct Visitor {
+    pub player: u64
+    pub camera: i32
+    pub phase: i32
+    /// How long it has been in this phase.
+    pub ticks: i32
+    /// What the game of the player uses as its camera, or 0.
+    pub eye: u64
+    /// Whether they were sneaking the last time.
+    pub sneaking: bool
+    /// Where they have been put.
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+@session(per: Owner.Global)
+pub struct Visitors {
+    pub list: List<Visitor> = []
+}
+
+/// Where a player was before they looked through a camera. Saved with the player, so that they can also be taken back if
+/// they leave or the server stops.
+@save(per: Owner.Player)
+pub struct Origin {
+    pub world: String = ""
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub z: f64 = 0.0
+    pub yaw: f32 = 0.0f32
+    pub pitch: f32 = 0.0f32
+    pub mode: u32 = 0
+    pub flying: bool = false
+}
+
+@every(ticks: 20)
+pub fn tick(ctx: ServerCtx) ! AbiError {
+    // The server stops a plugin that fails a few times, and merging must go on
+    if let err(e) = check_players(ctx) { try log(ctx, LOG_LEVEL_WARN, "Could not show the cameras: {e.name()}") }
+    var link = try Link.of(ctx)
+    if link.op != 0 {
+        if link.connected {
+            let about = if (try Looking.of(ctx)).ticks > 0 { match details(ctx) { ok(d) => d, err(_) => String() } } else { String() }
+            if let err(_) = send_bytes(ctx, AsyncOp { raw: link.op }, "tick\n{try describe(ctx)}{about}".to_bytes()) {
+                try Link.clear(ctx)
+            }
+        }
+        return
+    }
+    if link.wait > 0 {
+        link.wait -= 1
+        try link.put(ctx)
+        return
+    }
+    link.wait = 5
+    try link.put(ctx)
+    // The helper writes where it listens in this file
+    _ = try file(ctx, FileOp.Read, String("link.txt"), [], Found.callback())
+}
+
+@io
+pub fn found(ctx: ServerCtx, r: IoResult) ! AbiError {
+    var link = try Link.of(ctx)
+    if link.op != 0 { return }
+    let words = (String.from_utf8(r.data.copy()) ?? String()).trim().split(" ")
+    if not r.ok or words.len() != 2 {
+        try start(ctx)
+        return
+    }
+    link.token = words[1].copy()
+    link.connected = false
+    link.op = (try socket(ctx, Socket.Tcp, "127.0.0.1:{words[0]}", Received.callback())).raw
+    try link.put(ctx)
+}
+
+@io
+pub fn received(ctx: ServerCtx, r: IoResult) ! AbiError {
+    var link = try Link.of(ctx)
+    if not r.ok {
+        let connected = link.connected
+        link.op = 0
+        link.connected = false
+        link.rest = String()
+        try link.put(ctx)
+        // Nobody is waiting for the outcome any more
+        try Edits {}.put(ctx)
+        try unguard(ctx)
+        try hide_all(ctx)
+        if connected {
+            try log(ctx, LOG_LEVEL_WARN, String("The helper has stopped; starting it again"))
+        }
+        try start(ctx)
+        return
+    }
+    if not link.connected {
+        let c = try Config.get(ctx)
+        link.connected = true
+        link.attempts = 0
+        try send_bytes(ctx, AsyncOp { raw: link.op }, "hello {link.token} {VERSION} {c.port} {c.bind_address}\nsettings {c.blocks_per_tick} {c.backups} {c.show_players} {c.chat} {c.merge_worlds.join("/")}\n{try describe(ctx)}".to_bytes())
+    }
+    link.rest = "{link.rest}{String.from_utf8(r.data.copy()) ?? String()}"
+    let lines = link.rest.split("\n")
+    for i in 0..lines.len() - 1 {
+        let line = lines[i].copy()
+        if line.starts_with("key ") {
+            link.key = line[4..].copy()
+            let c = try Config.get(ctx)
+            try log(ctx, LOG_LEVEL_INFO, "Listening for WorldPainter on port {c.port}")
+        } else if line.starts_with("save ") {
+            // It is done at the end of this tick
+            try ctx.command_run_console(String("save-all flush"))
+            _ = try Saved.after(ctx, TaskOn.Global, 1, 0, line[5..].to_bytes())
+        } else if line.starts_with("log ") {
+            try log(ctx, LOG_LEVEL_WARN, line[4..].copy())
+        } else if line.starts_with("run ") {
+            try ctx.command_run_console(line[4..].copy())
+        } else if line == "wake" {
+            // The server does nothing while nobody is on it. This makes it go on for another while
+            try ctx.command_run_console(String("tick sprint 1"))
+        } else if line == "unguard" {
+            try unguard(ctx)
+        } else if line == "look" {
+            try Looking { ticks: 200 }.put(ctx)
+        } else if line.starts_with("say ") {
+            try ctx.server_broadcast(to_bytes(coloured("[WorldPainter] ", "#55c8ff", [coloured(line[4..].copy(), "white", [])])), String())
+        } else {
+            let words = line.split(" ")
+            let answer = match perform(ctx, words) { ok(a) => a, err(e) => "refused {words[0]} {if words.len() > 1 { words[1].copy() } else { String() }} {e.code}\n" }
+            if not answer.is_empty() { try send_bytes(ctx, AsyncOp { raw: link.op }, answer.to_bytes()) }
+        }
+    }
+    link.rest = lines[lines.len() - 1].copy()
+    try link.put(ctx)
+}
+
+@task
+pub fn saved(ctx: ServerCtx, number: List<u8>) ! AbiError {
+    let link = try Link.of(ctx)
+    if link.op == 0 { return }
+    // It fails if this had to wait until after a restart, and then nobody needs it any more
+    if let err(_) = send_bytes(ctx, AsyncOp { raw: link.op }, "saved {String.from_utf8(number.copy()) ?? String()}\n".to_bytes()) { return }
+}
+
+/// Does something else that the helper asks for.
+fn perform(ctx: ServerCtx, words: List<String>) -> String ! AbiError {
+    if words[0] == "states" and words.len() == 3 {
+        let names = match fs.read("{FOLDER}/files/{words[2]}") { ok(b) => String.from_utf8(b) ?? String(), err(_) => String() }
+        var numbers = String()
+        for name in names.split("\n") {
+            if name.len() < 3 { continue }
+            let number = if name.starts_with("m ") {
+                match ctx.id_resolve(REGISTRY_BIOME, name[2..].copy()) { ok(e) => i64.wrap(e.raw & 0xFFFFFFFFu64), err(_) => -1i64 }
+            } else {
+                match ctx.block_state_resolve(name[2..].copy()) { ok(id) => i64(id), err(_) => -1i64 }
+            }
+            numbers = "{numbers}{number}\n"
+        }
+        if let err(e) = fs.write("{FOLDER}/files/{words[2]}.out", numbers.to_bytes()) { try log(ctx, LOG_LEVEL_WARN, "Could not write: {e}") }
+        return "states {words[1]}\n"
+    }
+    if words[0] == "edit" and words.len() == 7 {
+        _ = try ctx.world_by_name(words[2].copy())
+        var edits = try Edits.of(ctx)
+        edits.waiting = "{edits.waiting}{words.join(" ")}\n"
+        try edits.put(ctx)
+        return String()
+    }
+    if words[0] == "guard" and words.len() == 4 {
+        try unguard(ctx)
+        let world = try ctx.world_by_name(words[1].copy())
+        let x = i32.parse(words[2]) ?? 0
+        let z = i32.parse(words[3]) ?? 0
+        for info in try ctx.server_worlds() {
+            if info.world != world.raw { continue }
+            // One block per tick, so that it lasts longer than any merge
+            let number = try copy_area(ctx, world, BlockPos { x: x * 16, y: info.min_y, z: z * 16 }, BlockPos { x: x * 16 + 15, y: info.min_y + info.height - 1, z: z * 16 + 15 }, false, false, 1)
+            try Guarding { world: world.raw, number: number }.put(ctx)
+        }
+        return String()
+    }
+    if words[0] == "who" and words.len() == 2 {
+        var answer = "who {words[1]}"
+        for p in try ctx.server_players() {
+            answer = "{answer} {p.uuid_most}:{p.uuid_least},{try ctx.world_name(World { raw: p.world })},{p.x},{p.y},{p.z}"
+        }
+        return "{answer}\n"
+    }
+    if words[0] == "camera" and words.len() >= 10 {
+        let world = try ctx.world_by_name(words[2].copy())
+        try show_camera(ctx, Camera { number: i32.parse(words[1]) ?? 0, world: world.raw, x: f64.parse(words[3]) ?? 0.0, y: f64.parse(words[4]) ?? 0.0, z: f64.parse(words[5]) ?? 0.0, yaw: f32.parse(words[6]) ?? 0.0f32, pitch: f32.parse(words[7]) ?? 0.0f32, label: words[9..].join(" "), parts: [] }, i32.parse(words[8]) ?? 0xFFFFFF)
+        return String()
+    }
+    if words[0] == "hide" and words.len() == 2 {
+        try hide_camera(ctx, i32.parse(words[1]) ?? 0)
+        return String()
+    }
+    if words[0] == "watch" and words.len() == 2 {
+        let world = try ctx.world_by_name(words[1].copy())
+        var watching = try Watching.of(ctx)
+        for known in watching.lines.split("\n") { if known.starts_with("{words[1]} {world.raw} ") { return String() } }
+        // Only blocks, not what is in them
+        _ = try checked(abi.world_changes_watch(ctx.tick_token(), world.raw, 1u32))
+        var lines = String()
+        for known in watching.lines.split("\n") { if not known.is_empty() and not known.starts_with("{words[1]} ") { lines = "{lines}{known}\n" } }
+        watching.lines = "{lines}{words[1]} {world.raw} 0\n"
+        try watching.put(ctx)
+    }
+    return String()
+}
+
+fn unguard(ctx: ServerCtx) ! AbiError {
+    let guarding = try Guarding.of(ctx)
+    if guarding.number == 0 { return }
+    try Guarding {}.put(ctx)
+    // It is gone already if the server was restarted
+    if let err(_) = end_edit(ctx, World { raw: guarding.world }, guarding.number) { return }
+}
+
+/// Checks how far the edits are, what has been changed, and where the players are.
+@every(ticks: 1)
+pub fn go_on(ctx: ServerCtx) ! AbiError {
+    if let err(e) = follow_cameras(ctx) {
+        try log(ctx, LOG_LEVEL_WARN, "Could not follow the cameras: {e.name()}")
+        try Visitors {}.put(ctx)
+    }
+    let link = try Link.of(ctx)
+    if link.op == 0 or not link.connected { return }
+    var answer = String()
+    var looking = try Looking.of(ctx)
+    if looking.ticks > 0 {
+        looking.ticks -= 1
+        try looking.put(ctx)
+        if looking.ticks % 4 == 0 { answer = match positions(ctx) { ok(a) => a, err(_) => String() } }
+    }
+    var edits = try Edits.of(ctx)
+    if not edits.lines.is_empty() or not edits.waiting.is_empty() {
+        var lines = String()
+        var count = 0
+        var blocks = 0i64
+        var largest = 0i64
+        for line in edits.lines.split("\n") {
+            if line.is_empty() { continue }
+            let left = try follow(ctx, line.copy(), mut answer)
+            if left.is_empty() { continue }
+            lines = "{lines}{left}"
+            let size = i64.parse(line.split(" ")[7]) ?? 0
+            count += 1
+            blocks += size
+            largest = largest.max(size)
+        }
+        var waiting = String()
+        var started = 0i64
+        var full = false
+        for line in edits.waiting.split("\n") {
+            if line.is_empty() { continue }
+            let words = line.split(" ")
+            let most = (i64.parse(words[3]) ?? 4096).max(1).min(65536)
+            let size = i64.parse(words[4]) ?? 0
+            // The server divides what it can do in a tick, which is 65536 blocks, among all edits, including the one that
+            // guards. All of an edit has to be done in the same tick, so that nobody sees half of it, and half of it is never
+            // saved. Those that have been started before may still be waiting for a chunk
+            if full or (count > 0 and (started + size > most or blocks + size > most * 4 or i64(count + 2) * largest.max(size) > 65536)) {
+                full = true
+                waiting = "{waiting}{line}\n"
+                continue
+            }
+            match begin(ctx, words) {
+                ok(l) => {
+                    lines = "{lines}{l}"
+                    count += 1
+                    started += size
+                    blocks += size
+                    largest = largest.max(size)
+                },
+                err(e) => { answer = "{answer}refused edit {words[1]} {e.code}\n" },
+            }
+        }
+        edits.lines = lines
+        edits.waiting = waiting
+        try edits.put(ctx)
+    }
+    var watching = try Watching.of(ctx)
+    if not watching.lines.is_empty() {
+        var lines = String()
+        for line in watching.lines.split("\n") {
+            if line.is_empty() { continue }
+            lines = "{lines}{try look(ctx, line.copy(), mut answer)}"
+        }
+        if lines != watching.lines {
+            watching.lines = lines
+            try watching.put(ctx)
+        }
+    }
+    if not answer.is_empty() {
+        if let err(_) = send_bytes(ctx, AsyncOp { raw: link.op }, answer.to_bytes()) { return }
+    }
+}
+
+/// Has the server start with an edit, and gives the line to remember.
+fn begin(ctx: ServerCtx, words: List<String>) -> String ! AbiError {
+    let world = try ctx.world_by_name(words[2].copy())
+    let rows = match fs.read("{FOLDER}/files/{words[6]}") { ok(b) => b, err(_) => fail AbiError { code: STATUS_NOT_FOUND } }
+    // Without physics, so that nothing falls down, pops off or flows away halfway through
+    let flags = BLOCK_UPDATE_CLIENTS | BLOCK_UPDATE_KNOWN_SHAPE | BLOCK_UPDATE_SUPPRESS_DROPS | BLOCK_UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS | BLOCK_UPDATE_SKIP_ON_PLACE
+    let number = try queue_rows(ctx, world, rows, 65536, none, flags)
+    return "{words[1]} {world.raw} {number} {words[5]} 0 0 {words[6]} {words[4]}\n"
+}
+
+/// Checks how far an edit is, and gives the line to remember, or nothing if it is done.
+fn follow(ctx: ServerCtx, line: String, answer: mut String) -> String ! AbiError {
+    let words = line.split(" ")
+    let world = World { raw: u64.parse(words[1]) ?? 0 }
+    let number = i64.parse(words[2]) ?? 0
+    let from = i64.parse(words[4]) ?? 0
+    let count = i32.parse(words[5]) ?? 0
+    let status = match read_edit(ctx, world, number, from, if words[3] == "0" { 0 } else { 8192 }) {
+        ok(s) => s,
+        err(e) => {
+            // It isn't there yet in the tick in which it was queued
+            if e.code == STATUS_NOT_FOUND and count > -20 { return "{words[0]} {words[1]} {words[2]} {words[3]} {from} {count - 1} {words[6]} {words[7]}\n" }
+            answer = "{answer}refused edit {words[0]} {e.code}\n"
+            return String()
+        },
+    }
+    if status.phase < EDIT_DONE { return "{words[0]} {words[1]} {words[2]} {words[3]} 0 0 {words[6]} {words[7]}\n" }
+    var files = count.max(0)
+    // What undoes it, if the helper always wants to know, or if it isn't complete
+    if words[3] == "2" or (words[3] == "1" and (status.phase != EDIT_DONE or status.conflicts + status.failed > 0)) {
+        if not status.undo.is_empty() {
+            if let err(e) = fs.write("{FOLDER}/files/{words[6]}.undo{files}", status.undo) { try log(ctx, LOG_LEVEL_WARN, "Could not write: {e}") }
+            files += 1
+        }
+        if status.next < status.undo_total { return "{words[0]} {words[1]} {words[2]} {words[3]} {status.next} {files} {words[6]} {words[7]}\n" }
+    }
+    try end_edit(ctx, world, number)
+    answer = "{answer}edited {words[0]} {status.phase} {status.changed} {status.conflicts} {status.failed} {files}\n"
+    return String()
+}
+
+/// The columns of a chunk in which something was changed, and the highest level where that was.
+struct Seen {
+    x: i32
+    z: i32
+    levels: List<i32>
+}
+
+/// Reads what has been changed in a world since the last time by anything but this plugin, and gives the line to remember.
+fn look(ctx: ServerCtx, line: String, answer: mut String) -> String ! AbiError {
+    let words = line.split(" ")
+    let world = u64.parse(words[1]) ?? 0
+    var from = i64.parse(words[2]) ?? 0
+    var seen = LinkedMap<i64, Seen>()
+    let id = String(ID).to_bytes()
+    // This plugin itself may change a lot at once
+    for _ in 0..4 {
+        var b = List<u8>()
+        if let err(_) = checked(abi.world_changes_read(ctx.tick_token(), world, from, 16384, mut b)) {
+            // The world has been closed, or the server was restarted
+            answer = "{answer}missed {words[0]} -1\n"
+            return String()
+        }
+        if b.len() < 40 { break }
+        let count = i32_le(b, 32)
+        let missed = i64_le(b, 16)
+        if missed > 0 and from != 0 { answer = "{answer}missed {words[0]} {missed}\n" }
+        from = i64_le(b, 0)
+        if count == 0 { break }
+        // Per cause: 0 to leave it out, 1 to pass it on, 2 only on the surface, 3 only if it is a tree
+        var causes = List<i32>()
+        var at = 40 + usize.wrap(count) * 56
+        for _ in 0..i32_le(b, 36) {
+            let kind = i32_le(b, at)
+            at += 36
+            at += 4 + usize.wrap(i32_le(b, at))
+            let size = usize.wrap(i32_le(b, at))
+            var ours = size == ID.len()
+            if ours { for i in 0..size { if b[at + 4 + i] != id[i] { ours = false } } }
+            at += 4 + size
+            causes.push(if kind == CAUSE_PLUGIN and ours { 0 } else if kind == CAUSE_GROWTH { 3 } else if kind == CAUSE_OTHER or (kind >= CAUSE_WATER_FLOW and kind <= CAUSE_FLUID_FORM) { 2 } else if kind >= CAUSE_SPREAD or kind == CAUSE_PISTON { 0 } else { 1 })
+        }
+        for i in 0..usize.wrap(count) {
+            let r = 40 + i * 56
+            let what = causes[usize.wrap(i32_le(b, r + 36))]
+            if what == 0 or i32_le(b, r + 32) != 0 { continue }
+            if what == 3 {
+                let name = try ctx.block_state_name(u32_le(b, r + 24))
+                if not (name.contains("_log") or name.contains("_leaves") or name.contains("_stem[") or name.contains("mushroom_block") or name.contains("_roots")) { continue }
+            }
+            let x = i32_le(b, r + 8)
+            let y = i32_le(b, r + 12)
+            let z = i32_le(b, r + 16)
+            let key = (i64(x >> 4) << 32) | i64(u32.wrap(z >> 4))
+            if not seen.contains(key) {
+                var levels = List<i32>()
+                for _ in 0..256 { levels.push(NOWHERE) }
+                seen.insert(key, Seen { x: x >> 4, z: z >> 4, levels: levels })
+            }
+            let column = usize.wrap(((z & 15) << 4) | (x & 15))
+            // Odd if it only counts on the surface
+            let level = y * 2 + (if what == 2 { 1 } else { 0 })
+            if level > seen[key].levels[column] { seen[key].levels[column] = level }
+        }
+        if i64_le(b, 24) == 0 { break }
+    }
+    if not seen.is_empty() {
+        var chunks = String()
+        for (_, chunk) in seen {
+            var columns = String()
+            for i in 0..256usize { if chunk.levels[i] != NOWHERE { columns = "{columns},{i}:{chunk.levels[i]}" } }
+            chunks = "{chunks}{if chunks.is_empty() { "" } else { ";" }}{chunk.x},{chunk.z}{columns}"
+        }
+        answer = "{answer}changed {words[0]} {chunks}\n"
+    }
+    return "{words[0]} {words[1]} {from}\n"
+}
+
+fn describe(ctx: ServerCtx) -> String ! AbiError {
+    var line = String("worlds")
+    for info in try ctx.server_worlds() {
+        line = "{line} {try ctx.world_name(World { raw: info.world })},{info.min_y},{info.height}"
+    }
+    return "{line}\nplayers {(try ctx.server_players()).len()}\n"
+}
+
+/// Says where the players are, except for those who are looking through a camera: they are not really there.
+fn positions(ctx: ServerCtx) -> String ! AbiError {
+    let visitors = try Visitors.of(ctx)
+    var line = String("at")
+    for p in try ctx.server_players() {
+        if visitors.list.any(|v| v.player == p.player and v.phase != VISITING and v.phase != LANDING) { continue }
+        let player = Player { raw: p.player }
+        // Those who are dead have none
+        let ok(entity) = ctx.player_entity(player) else continue
+        let ok(now) = ctx.entity_snapshot(entity) else continue
+        line = "{line} {try ctx.world_name(World { raw: p.world })},{now.x},{now.y},{now.z},{now.yaw},{now.pitch},{p.game_mode},{now.flags},{try ctx.player_name(player)}"
+    }
+    return "{line}\n"
+}
+
+/// Says what else the players look like, which takes longer to find out and doesn't change often.
+fn details(ctx: ServerCtx) -> String ! AbiError {
+    var line = String("details")
+    for p in try ctx.server_players() {
+        let player = Player { raw: p.player }
+        var scale = 1.0
+        var posture = ""
+        let ok(entity) = ctx.player_entity(player) else continue
+        if let ok(bytes) = ctx.entity_nbt_read(entity) {
+            if let ok(Tag.Compound(data)) = from_bytes(bytes) {
+                scale = get_scale(data)
+                if data.contains("RootVehicle") { posture = "SITTING" }
+                if data.contains("sleeping_pos") { posture = "LYING" }
+                if let tag = data.find("FallFlying") { if let Tag.Byte(gliding) = tag { if gliding != 0 { posture = "LYING" } } }
+            }
+        }
+        var skin = String()
+        if let ok(bytes) = ctx.player_skin(player) {
+            if let ok(Tag.Compound(data)) = from_bytes(bytes) {
+                skin = text_of(data, "value")
+            }
+        }
+        line = "{line} {scale},{posture},{skin},{try ctx.player_name(player)}"
+    }
+    return "{line}\n"
+}
+
+fn decimal(data: LinkedMap<String, Tag>, name: str, otherwise: f64) -> f64 {
+    if let tag = data.find(name) {
+        return match tag {
+            Tag.Double(d) => d,
+            Tag.Float(f) => f64(f),
+            _ => otherwise,
+        }
+    }
+    return otherwise
+}
+
+fn text_of(data: LinkedMap<String, Tag>, name: str) -> String {
+    if let tag = data.find(name) { if let Tag.String(s) = tag { return s.copy() } }
+    return String()
+}
+
+/// How large a player is compared to normal.
+fn get_scale(data: LinkedMap<String, Tag>) -> f64 {
+    let entry = data.find("attributes") else return 1.0
+    let Tag.List(attributes) = entry else return 1.0
+    for attribute in attributes {
+        let Tag.Compound(a) = attribute else continue
+        if text_of(a, "id") != "minecraft:scale" { continue }
+        let base = decimal(a, "base", 1.0)
+        var added = base
+        var more = 0.0
+        var times = 1.0
+        if let list = a.find("modifiers") {
+            if let Tag.List(modifiers) = list {
+                for modifier in modifiers {
+                    let Tag.Compound(m) = modifier else continue
+                    let amount = decimal(m, "amount", 0.0)
+                    let operation = text_of(m, "operation")
+                    if operation == "add_value" { added += amount }
+                    if operation == "add_multiplied_base" { more += amount }
+                    if operation == "add_multiplied_total" { times *= 1.0 + amount }
+                }
+            }
+        }
+        return (added * (1.0 + more) * times).max(0.0625).min(16.0)
+    }
+    return 1.0
+}
+
+/// Passes something on for the chat in WorldPainter. Never fails, because the server stops a plugin that does that often.
+fn tell_helper(ctx: ServerCtx, line: String) ! AbiError {
+    let link = try Link.of(ctx)
+    if link.op == 0 or not link.connected or not (try Config.get(ctx)).chat { return }
+    if let err(_) = send_bytes(ctx, AsyncOp { raw: link.op }, "{line.replace("\n", " ").replace("\r", " ")}\n".to_bytes()) { return }
+}
+
+/// What a player has said, the way others see it, unless another plugin has stopped it.
+@on("player_chat", priority: Priority.Observe)
+pub fn chatted(ctx: ServerCtx, e: Event) ! AbiError {
+    if try ctx.event_cancelled() { return }
+    let player = e.player("player") else return
+    var prefix = String()
+    if let ok(b) = ctx.player_prefix(player) { if not b.is_empty() { if let ok(t) = ctx.text_plain(b) { prefix = t } } }
+    try tell_helper(ctx, "chat <{prefix}{try ctx.player_name(player)}> {text_of(e.fields, "message")}")
+}
+
+/// The message about someone who has joined or left, if there is one.
+fn tell_event(ctx: ServerCtx, e: Event) ! AbiError {
+    if let message = e.fields.find("message") {
+        if let ok(line) = ctx.text_plain(to_bytes(message.copy())) { try tell_helper(ctx, "event {line}") }
+    }
+}
+
+@on("player_join", priority: Priority.Observe)
+pub fn joined(ctx: ServerCtx, e: Event) ! AbiError {
+    try tell_event(ctx, e)
+}
+
+@on("player_quit", priority: Priority.Observe)
+pub fn departed(ctx: ServerCtx, e: Event) ! AbiError {
+    try tell_event(ctx, e)
+}
+
+/// The server doesn't tell plugins what it says about it, but the helper can find that in its log.
+@on("player_death", priority: Priority.Observe)
+pub fn died(ctx: ServerCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    try tell_helper(ctx, "died {try ctx.player_name(player)}")
+}
+
+// The cameras. What the players see of them only exists in what the server sends to their games, so nothing is ever saved
+// in the world.
+
+/// The camera: the block, position and size of each part, in pixels, and how far it is turned around the lens. It looks
+/// towards positive z, and the lens is in the middle. The same shape as in WorldPainter.
+struct Shape {
+    block: str
+    x: f64
+    y: f64
+    z: f64
+    width: f64
+    height: f64
+    depth: f64
+    angle: f64 = 0.0
+}
+
+fn shapes() -> List<Shape> {
+    var list: List<Shape> = [
+        Shape { block: "cyan_terracotta", x: -4.0, y: -4.0, z: -12.0, width: 8.0, height: 8.0, depth: 12.0 },
+        Shape { block: "black_concrete", x: -2.0, y: -2.0, z: 0.0, width: 4.0, height: 4.0, depth: 0.15 },
+        Shape { block: "redstone_block", x: -3.0, y: 2.0, z: 0.0, width: 1.0, height: 1.0, depth: 0.15 },
+    ]
+    for i in 0..8 { list.push(Shape { block: "cyan_terracotta", x: -1.245, y: 2.0, z: 0.0, width: 2.49, height: 1.0, depth: 3.0, angle: f64(i) * 45.0 }) }
+    list.push(Shape { block: "glass", x: -2.05, y: -2.05, z: 1.9, width: 4.1, height: 4.1, depth: 0.1 })
+    return list
+}
+
+/// The size of a pixel of the camera, in blocks.
+const PIXEL: f64 = 0.0875
+
+fn floats(numbers: List<f64>) -> Tag {
+    var list = List<Tag>()
+    for n in numbers { list.push(Tag.Float(f32.nearest(n))) }
+    return Tag.List(list)
+}
+
+fn as_tag(fields: List<(str, Tag)>) -> Tag {
+    var map = LinkedMap<String, Tag>()
+    for (name, value) in fields { map.insert(String(name), value.copy()) }
+    return Tag.Compound(map)
+}
+
+fn coloured(text: String, colour: String, more: List<Tag>) -> Tag {
+    var map = LinkedMap<String, Tag>()
+    map.insert(String("text"), Tag.String(text.copy()))
+    map.insert(String("color"), Tag.String(colour.copy()))
+    if not more.is_empty() { map.insert(String("extra"), Tag.List(more.copy())) }
+    return Tag.Compound(map)
+}
+
+/// Where something is, as the server wants to know it.
+fn place(ctx: ServerCtx, camera: Camera) -> List<(str, Tag)> ! AbiError {
+    return [
+        ("world", Tag.String(try ctx.world_name(World { raw: camera.world }))),
+        ("pos", Tag.List([Tag.Double(camera.x), Tag.Double(camera.y), Tag.Double(camera.z)])),
+        ("rotation", Tag.List([Tag.Float(camera.yaw), Tag.Float(camera.pitch)])),
+    ]
+}
+
+fn display(transformation: Tag) -> List<(str, Tag)> {
+    return [
+        ("transformation", transformation.copy()),
+        ("teleport_duration", Tag.Int(6)),
+        ("brightness", as_tag([("sky", Tag.Int(15)), ("block", Tag.Int(15))])),
+        ("view_range", Tag.Float(4.0f32)),
+    ]
+}
+
+fn name_tag(camera: Camera, colour: i32) -> Tag {
+    let digits = "0123456789abcdef"
+    var hex = String("#")
+    for i in 0..6 {
+        let digit = usize.wrap((colour >> (20 - i * 4)) & 15)
+        hex = "{hex}{digits[digit..digit + 1]}"
+    }
+    return coloured(camera.label, hex, [])
+}
+
+fn show_camera(ctx: ServerCtx, camera: own Camera, colour: i32) ! AbiError {
+    var cameras = try Cameras.of(ctx)
+    let at = try place(ctx, camera)
+    if let i = cameras.list.position(|c| c.number == camera.number) {
+        let old = cameras.list.remove(i)
+        camera.parts = old.parts.copy()
+        for part in camera.parts { try ctx.virtual_update(VirtualObject { raw: part }, to_bytes(as_tag(at))) }
+        if old.label != camera.label {
+            try ctx.virtual_update(VirtualObject { raw: camera.parts[camera.parts.len() - 1] }, to_bytes(as_tag([("nbt", as_tag([("text", name_tag(camera, colour))]))])))
+        }
+        cameras.list.push(camera)
+        try cameras.put(ctx)
+        return
+    }
+    for shape in shapes() {
+        let turn = shape.angle * math.PI / 180.0
+        // The part is turned around the lens, and not around its own corner
+        let x = (shape.x * math.cos(turn) - shape.y * math.sin(turn)) * PIXEL
+        let y = (shape.x * math.sin(turn) + shape.y * math.cos(turn)) * PIXEL
+        var fields = display(as_tag([
+            ("translation", floats([x, y, shape.z * PIXEL])),
+            ("left_rotation", floats([0.0, 0.0, math.sin(turn / 2.0), math.cos(turn / 2.0)])),
+            ("scale", floats([shape.width * PIXEL, shape.height * PIXEL, shape.depth * PIXEL])),
+            ("right_rotation", floats([0.0, 0.0, 0.0, 1.0])),
+        ]))
+        fields.push(("block_state", Tag.String("minecraft:{shape.block}")))
+        var spec = at.copy()
+        spec.push(("type", Tag.String(String("minecraft:block_display"))))
+        spec.push(("nbt", as_tag(fields)))
+        camera.parts.push((try ctx.virtual_create(VIRTUAL_KIND_FAKE_ENTITY, to_bytes(as_tag(spec)))).raw)
+    }
+    var fields = display(as_tag([
+        ("translation", floats([0.0, 0.6, 0.0])),
+        ("left_rotation", floats([0.0, 0.0, 0.0, 1.0])),
+        ("scale", floats([1.0, 1.0, 1.0])),
+        ("right_rotation", floats([0.0, 0.0, 0.0, 1.0])),
+    ]))
+    fields.push(("text", name_tag(camera, colour)))
+    fields.push(("billboard", Tag.String(String("center"))))
+    fields.push(("see_through", Tag.Byte(1)))
+    var spec = at.copy()
+    spec.push(("type", Tag.String(String("minecraft:text_display"))))
+    spec.push(("nbt", as_tag(fields)))
+    camera.parts.push((try ctx.virtual_create(VIRTUAL_KIND_FAKE_ENTITY, to_bytes(as_tag(spec)))).raw)
+    for p in try ctx.server_players() { try show_parts(ctx, camera, Player { raw: p.player }, true) }
+    cameras.list.push(camera)
+    try cameras.put(ctx)
+}
+
+/// Shows or hides the marker of a camera for a player.
+fn show_parts(ctx: ServerCtx, camera: Camera, player: Player, shown: bool) ! AbiError {
+    for part in camera.parts {
+        let object = VirtualObject { raw: part }
+        // It fails if they have just left
+        if shown {
+            if let err(_) = ctx.virtual_show(object, player) { return }
+        } else {
+            if let err(_) = ctx.virtual_hide(object, player) { return }
+        }
+    }
+}
+
+fn hide_camera(ctx: ServerCtx, number: i32) ! AbiError {
+    var cameras = try Cameras.of(ctx)
+    let i = cameras.list.position(|c| c.number == number) else return
+    let camera = cameras.list.remove(i)
+    for part in camera.parts { try ctx.virtual_destroy(VirtualObject { raw: part }) }
+    try cameras.put(ctx)
+}
+
+fn hide_all(ctx: ServerCtx) ! AbiError {
+    for camera in (try Cameras.of(ctx)).list { try hide_camera(ctx, camera.number) }
+}
+
+/// Shows the cameras to those who have joined, and takes those back who left while they were looking through one.
+fn check_players(ctx: ServerCtx) ! AbiError {
+    let cameras = try Cameras.of(ctx)
+    var visitors = try Visitors.of(ctx)
+    var changed = false
+    for p in try ctx.server_players() {
+        let player = Player { raw: p.player }
+        let visitor = visitors.list.position(|v| v.player == p.player)
+        for camera in cameras.list {
+            if let i = visitor { if visitors.list[i].camera == camera.number and visitors.list[i].phase <= WATCHING { continue } }
+            try show_parts(ctx, camera, player, true)
+        }
+        if visitor == none and not (try Origin.of(ctx, player)).world.is_empty() {
+            visitors.list.push(Visitor { player: p.player, camera: 0, phase: RETURNING, ticks: 0, eye: 0, sneaking: false, x: 0.0, y: 0.0, z: 0.0 })
+            changed = true
+        }
+    }
+    if changed { try visitors.put(ctx) }
+}
+
+fn say_to(ctx: ServerCtx, player: Player, text: String) ! AbiError {
+    try ctx.player_send(player, try Text.plain(text).component(ctx), false)
+}
+
+fn let_go(ctx: ServerCtx, visitor: mut Visitor) ! AbiError {
+    if visitor.eye != 0 { try ctx.virtual_destroy(VirtualObject { raw: visitor.eye }) }
+    visitor.eye = 0
+}
+
+/// A bit behind a camera: for someone who looks through it, so that others who do the same don't see them, and for a
+/// visitor, so that they can see the camera, and what it is looking at.
+fn behind(camera: Camera) -> Location {
+    let yaw = f64(camera.yaw) * math.PI / 180.0
+    let pitch = f64(camera.pitch) * math.PI / 180.0
+    return Location { world: camera.world, x: camera.x + math.sin(yaw) * math.cos(pitch) * 4.0, y: camera.y + math.sin(pitch) * 4.0, z: camera.z - math.cos(yaw) * math.cos(pitch) * 4.0, yaw: camera.yaw, pitch: camera.pitch }
+}
+
+/// Moves everyone who looks through a camera along with it, and everyone else who is on their way somewhere.
+fn follow_cameras(ctx: ServerCtx) ! AbiError {
+    var visitors = try Visitors.of(ctx)
+    if visitors.list.is_empty() { return }
+    let cameras = try Cameras.of(ctx)
+    let players = try ctx.server_players()
+    var left = List<Visitor>()
+    for v in visitors.list {
+        var visitor = v
+        let i = players.position(|p| p.player == visitor.player) else {
+            // They have left. They will be taken back when they come back
+            try let_go(ctx, mut visitor)
+            continue
+        }
+        let camera = cameras.list.position(|c| c.number == visitor.camera)
+        let stays = match move_visitor(ctx, mut visitor, players[i], if let c = camera { some(cameras.list[c].copy()) } else { none }) {
+            ok(b) => b,
+            err(e) => {
+                try log(ctx, LOG_LEVEL_WARN, "{try ctx.player_name(Player { raw: visitor.player })} could not be taken to or from a camera: {e.name()}")
+                if visitor.phase == GOING or visitor.phase == WATCHING {
+                    try turn_back(ctx, mut visitor, none, "You can't look through the camera any more because of an error")
+                    true
+                } else { visitor.phase == RETURNING and visitor.ticks < 200 }
+            },
+        }
+        if stays { left.push(visitor) }
+    }
+    visitors.list = left
+    try visitors.put(ctx)
+}
+
+fn turn_back(ctx: ServerCtx, visitor: mut Visitor, camera: Camera?, reason: str) ! AbiError {
+    let player = Player { raw: visitor.player }
+    try let_go(ctx, mut visitor)
+    if let c = camera { try show_parts(ctx, c, player, true) }
+    if not reason.is_empty() { try say_to(ctx, player, String(reason)) }
+    visitor.phase = RETURNING
+    visitor.ticks = 0
+}
+
+fn is_near(info: PlayerInfo, world: u64, x: f64, y: f64, z: f64, distance: f64) -> bool {
+    return info.world == world and (info.x - x).abs() < distance and (info.y - y).abs() < distance and (info.z - z).abs() < distance
+}
+
+/// Does what has to be done for a visitor in this tick, and says whether they are still one.
+fn move_visitor(ctx: ServerCtx, visitor: mut Visitor, info: PlayerInfo, camera: Camera?) -> bool ! AbiError {
+    let player = Player { raw: visitor.player }
+    visitor.ticks += 1
+    if visitor.phase == RETURNING {
+        let origin = try Origin.of(ctx, player)
+        let world = match ctx.world_by_name(origin.world.copy()) { ok(w) => w, err(_) => {
+            // It doesn't exist any more, so they have to stay
+            try ctx.player_set_game_mode(player, origin.mode)
+            try Origin {}.put(ctx, player)
+            return false
+        } }
+        if visitor.ticks == 1 {
+            try ctx.player_teleport(player, Location { world: world.raw, x: origin.x, y: origin.y, z: origin.z, yaw: origin.yaw, pitch: origin.pitch })
+            return true
+        }
+        // The server may have to load that part of the world first
+        if not is_near(info, world.raw, origin.x, origin.y, origin.z, 4.0) and visitor.ticks < 200 { return true }
+        try ctx.player_set_game_mode(player, origin.mode)
+        if origin.flying {
+            var abilities = try ctx.player_abilities(player)
+            if abilities.flags & 4 != 0 {
+                abilities.flags |= 2
+                try ctx.player_set_abilities(player, abilities)
+            }
+        }
+        try Origin {}.put(ctx, player)
+        return false
+    }
+    if visitor.phase == LANDING {
+        if not is_near(info, info.world, visitor.x, visitor.y, visitor.z, 4.0) { return visitor.ticks < 200 }
+        var abilities = try ctx.player_abilities(player)
+        if abilities.flags & 4 != 0 {
+            abilities.flags |= 2
+            try ctx.player_set_abilities(player, abilities)
+        }
+        return false
+    }
+    let shown = camera else {
+        if visitor.phase == VISITING {
+            try say_to(ctx, player, String("The camera is not shown any more"))
+            return false
+        }
+        try turn_back(ctx, mut visitor, none, "The camera is not shown any more")
+        return true
+    }
+    if visitor.phase == VISITING { return try visit(ctx, mut visitor, info, shown) }
+    let target = behind(shown)
+    if visitor.phase == GOING {
+        if visitor.ticks == 1 {
+            try let_go(ctx, mut visitor)
+            try ctx.player_set_game_mode(player, GAME_MODE_SPECTATOR)
+            try show_parts(ctx, shown, player, false)
+            try ctx.player_teleport(player, target)
+            visitor.x = target.x
+            visitor.y = target.y
+            visitor.z = target.z
+            return true
+        }
+        if visitor.ticks > 200 {
+            try turn_back(ctx, mut visitor, some(shown.copy()), "You can't look through the camera now. Try again later")
+            return true
+        }
+        if not is_near(info, shown.world, visitor.x, visitor.y, visitor.z, 4.0) { return true }
+        let eye = try ctx.virtual_create(VIRTUAL_KIND_CAMERA, to_bytes(as_tag(try place(ctx, shown))))
+        visitor.eye = eye.raw
+        try ctx.virtual_show(eye, player)
+        visitor.phase = WATCHING
+        visitor.ticks = 0
+        // So that it doesn't stop immediately if they are still sneaking
+        visitor.sneaking = true
+        return true
+    }
+    if info.game_mode != GAME_MODE_SPECTATOR {
+        // Someone chose another one, so keep that
+        var origin = try Origin.of(ctx, player)
+        origin.mode = info.game_mode
+        try origin.put(ctx, player)
+        try turn_back(ctx, mut visitor, some(shown.copy()), "")
+        return true
+    }
+    let sneaking = (try ctx.entity_snapshot(try ctx.player_entity(player))).flags & 2 != 0
+    if sneaking and not visitor.sneaking {
+        try turn_back(ctx, mut visitor, some(shown.copy()), "")
+        return true
+    }
+    visitor.sneaking = sneaking
+    if info.world != shown.world or (target.x - visitor.x).abs() > 48.0 or (target.z - visitor.z).abs() > 48.0 {
+        // Too far to follow it there: their game would not know that part of the world yet
+        visitor.phase = GOING
+        visitor.ticks = 0
+        return true
+    }
+    try ctx.virtual_update(VirtualObject { raw: visitor.eye }, to_bytes(as_tag(try place(ctx, shown))))
+    // Their game only knows the world around where they are, so they have to come along, but not for every step
+    if (target.x - visitor.x).abs() > 4.0 or (target.y - visitor.y).abs() > 4.0 or (target.z - visitor.z).abs() > 4.0 {
+        try ctx.player_teleport(player, target)
+        visitor.x = target.x
+        visitor.y = target.y
+        visitor.z = target.z
+    }
+    return true
+}
+
+fn block_name(ctx: ServerCtx, world: World, x: i32, y: i32, z: i32) -> String ! AbiError {
+    let name = try ctx.block_state_name(try ctx.block_get(world, BlockPos { x: x, y: y, z: z }))
+    return name.split("[")[0].copy()
+}
+
+fn is_air(name: String) -> bool {
+    return name == "minecraft:air" or name == "minecraft:cave_air" or name == "minecraft:void_air"
+}
+
+fn floor(x: f64) -> i32 {
+    return i32.saturate(x.floor())
+}
+
+/// Takes a player to a camera once that part of the world has been loaded: to the camera itself if they can fly, and to the
+/// ground below it if not.
+fn visit(ctx: ServerCtx, visitor: mut Visitor, info: PlayerInfo, camera: Camera) -> bool ! AbiError {
+    let player = Player { raw: visitor.player }
+    let world = World { raw: camera.world }
+    let back = behind(camera)
+    var loaded = true
+    for (x, z) in [(floor(camera.x), floor(camera.z)), (floor(back.x), floor(back.z))] {
+        if not try ctx.chunk_loaded(world, x >> 4, z >> 4) {
+            loaded = false
+            _ = try checked(abi.terrain_request(ctx.tick_token(), world.raw, x, z))
+        }
+    }
+    if not loaded {
+        if visitor.ticks < 200 { return true }
+        try say_to(ctx, player, String("The part of the world where the camera is could not be loaded"))
+        return false
+    }
+    var min = 0
+    var max = 0
+    for w in try ctx.server_worlds() { if w.world == camera.world { min = w.min_y; max = w.min_y + w.height } }
+    if info.game_mode == GAME_MODE_SPECTATOR or (try ctx.player_abilities(player)).flags & 4 != 0 {
+        var target = back
+        target.y -= 1.62
+        for y in [floor(target.y), floor(back.y)] {
+            if y >= min and y < max and not is_air(try block_name(ctx, world, floor(back.x), y, floor(back.z))) {
+                target = Location { world: camera.world, x: camera.x, y: camera.y - 1.62, z: camera.z, yaw: camera.yaw, pitch: camera.pitch }
+            }
+        }
+        try ctx.player_teleport(player, target)
+        visitor.x = target.x
+        visitor.y = target.y
+        visitor.z = target.z
+        visitor.phase = LANDING
+        visitor.ticks = 0
+        return true
+    }
+    let x = floor(camera.x)
+    let z = floor(camera.z)
+    // The first place below it where there is room to stand
+    var above = 0
+    var y = floor(camera.y).min(max - 1)
+    while y >= min {
+        let name = try block_name(ctx, world, x, y, z)
+        if is_air(name) {
+            above += 1
+        } else if name == "minecraft:lava" {
+            break
+        } else if above >= 2 or y == max - 1 {
+            for danger in ["fire", "magma_block", "campfire", "cactus", "sweet_berry_bush", "wither_rose", "powder_snow", "nether_portal", "end_portal"] {
+                if name.contains(danger) { above = -1 }
+            }
+            if above < 0 { break }
+            let height = if name == "minecraft:water" { 0.5 } else { 1.0 }
+            try ctx.player_teleport(player, Location { world: camera.world, x: f64(x) + 0.5, y: f64(y) + height, z: f64(z) + 0.5, yaw: camera.yaw, pitch: 0.0f32 })
+            try say_to(ctx, player, String("You are on the ground below the camera, because you can't fly"))
+            return false
+        } else {
+            above = 0
+        }
+        y -= 1
+    }
+    try say_to(ctx, player, String("There is no safe ground below the camera. You can go there in creative or spectator mode"))
+    return false
+}
+
+/// Finds a camera by its name, or the only one of which the name starts with it, or the one that was moved last.
+fn find_camera(ctx: ServerCtx, name: String) -> Camera ! Text {
+    let cameras = try Cameras.of(ctx)
+    if cameras.list.is_empty() {
+        fail Text.plain("No WorldPainter camera is shown now. It is turned on in the 3D view, with Options > Show my camera on the server")
+    }
+    if name.is_empty() { return cameras.list[cameras.list.len() - 1].copy() }
+    let wanted = name.to_lower_root()
+    var matches = List<Camera>()
+    for c in cameras.list {
+        if c.label.to_lower_root() == wanted { return c.copy() }
+        if c.label.to_lower_root().starts_with(wanted) { matches.push(c.copy()) }
+    }
+    if matches.len() == 1 { return matches[0].copy() }
+    fail Text.plain("There is no camera named {name}. These are shown now: {labels(cameras)}")
+}
+
+fn labels(cameras: Cameras) -> String {
+    var all = List<String>()
+    for c in cameras.list { all.push(c.label.copy()) }
+    return all.join(", ")
+}
+
+/// The commands for players. Their argument is the name of a camera, which may contain spaces, or nothing.
+pub struct CameraCommands {}
+
+impl Part for CameraCommands {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        for name in ["wpcamera", "wpspectate"] {
+            _ = try ctx.command_register(command_spec([String(name)], [arg_spec("name", "greedy_string", LinkedMap<String, Tag>(), true)], 0, "worldpaintersync.camera", "region"))
+        }
+    }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        if not is_command(kind) { return none }
+        let ok(cmd) = CommandInput.read(data) else return none
+        if cmd.command != "wpcamera" and cmd.command != "wpspectate" { return none }
+        let player = cmd.sender.player() else return none
+        let ctx = ServerCtx { token: token }
+        match run_camera(ctx, cmd, player) {
+            ok(answer) => { if let a = answer { if let err(e) = reply(ctx, a, false) { return some(e.code) } } },
+            err(problem) => { if let err(e) = reply(ctx, problem, true) { return some(e.code) } },
+        }
+        return some(0)
+    }
+}
+
+fn run_camera(ctx: ServerCtx, cmd: CommandInput, player: Player) -> Text? ! Text {
+    if let (_, partial) = cmd.suggest {
+        var matching = List<String>()
+        for c in (try Cameras.of(ctx)).list { if c.label.to_lower_root().starts_with(partial.to_lower_root()) { matching.push(c.label.copy()) } }
+        try suggest(ctx, matching)
+        return none
+    }
+    let name = ((try arg_text(cmd, "name")) ?? String()).trim()
+    return some(if cmd.command == "wpcamera" { try go_to_camera(ctx, player, name) } else { try look_through(ctx, player, name) })
+}
+
+fn go_to_camera(ctx: ServerCtx, player: Player, name: String) -> Text ! Text {
+    let camera = try find_camera(ctx, name)
+    var visitors = try Visitors.of(ctx)
+    if let i = visitors.list.position(|v| v.player == player.raw) {
+        if visitors.list[i].phase < VISITING { fail Text.plain("You are looking through a camera. Sneak to go back first") }
+        _ = visitors.list.remove(i)
+    }
+    visitors.list.push(Visitor { player: player.raw, camera: camera.number, phase: VISITING, ticks: 0, eye: 0, sneaking: false, x: 0.0, y: 0.0, z: 0.0 })
+    try visitors.put(ctx)
+    let cameras = try Cameras.of(ctx)
+    return Text.plain(if cameras.list.len() > 1 { "This is {camera.label}. To choose another one, type /wpcamera <name>: {labels(cameras)}" } else { "This is {camera.label}" })
+}
+
+fn look_through(ctx: ServerCtx, player: Player, wanted: String) -> Text ! Text {
+    var visitors = try Visitors.of(ctx)
+    let at = visitors.list.position(|v| v.player == player.raw)
+    if let i = at {
+        if visitors.list[i].phase == RETURNING { fail Text.plain("You are still on your way back. Try again in a moment") }
+        if visitors.list[i].phase <= WATCHING and wanted.is_empty() {
+            let cameras = try Cameras.of(ctx)
+            var visitor = visitors.list[i]
+            let c = cameras.list.position(|c| c.number == visitor.camera)
+            try turn_back(ctx, mut visitor, if let n = c { some(cameras.list[n].copy()) } else { none }, "")
+            visitors.list[i] = visitor
+            try visitors.put(ctx)
+            return Text.plain("You are going back to where you were")
+        }
+    }
+    let camera = try find_camera(ctx, wanted)
+    let started = Visitor { player: player.raw, camera: camera.number, phase: GOING, ticks: 0, eye: 0, sneaking: false, x: 0.0, y: 0.0, z: 0.0 }
+    var known = false
+    if let i = at {
+        var visitor = visitors.list[i]
+        known = visitor.phase <= WATCHING
+        if known and visitor.camera != camera.number {
+            try let_go(ctx, mut visitor)
+            for c in (try Cameras.of(ctx)).list { if c.number == visitor.camera { try show_parts(ctx, c, player, true) } }
+        }
+        if not known or visitor.camera != camera.number { visitors.list[i] = started }
+    } else {
+        visitors.list.push(started)
+    }
+    if not known {
+        let now = try ctx.entity_snapshot(try ctx.player_entity(player))
+        if now.health <= 0.0f32 { fail Text.plain("You can't do that now") }
+        let here = try ctx.player_location(player)
+        try Origin { world: try ctx.world_name(World { raw: here.world }), x: here.x, y: here.y, z: here.z, yaw: here.yaw, pitch: here.pitch, mode: try ctx.player_game_mode(player), flying: (try ctx.player_abilities(player)).flags & 2 != 0 }.put(ctx, player)
+    }
+    try visitors.put(ctx)
+    return Text.plain("You are looking through {camera.label}. Sneak to go back to where you were")
+}
+
+/// Starts the helper, which is inside the file of this plugin.
+fn start(ctx: ServerCtx) ! AbiError {
+    var link = try Link.of(ctx)
+    link.attempts += 1
+    // A little longer each time
+    link.wait = 5 * link.attempts.min(12)
+    try link.put(ctx)
+    let c = try Config.get(ctx)
+    match launch(c) {
+        ok => {
+            if link.attempts == 3 {
+                try log(ctx, LOG_LEVEL_WARN, "The helper does not start. See {FOLDER}/helper.log")
+            }
+        },
+        err(reason) => try log(ctx, LOG_LEVEL_WARN, "Could not start the helper: {reason}. It needs Java 21 or later; set java in {FOLDER}/config.toml"),
+    }
+}
+
+fn launch(c: Config) ! String {
+    let jar = "{FOLDER}/helper.jar"
+    let bundle = match fs.read(String("plugins/worldpaintersync.calcite")) { ok(b) => b, err(e) => fail "plugins/worldpaintersync.calcite: {e}" }
+    let archive = match Zip.open(bundle) { ok(z) => z, err(e) => fail "plugins/worldpaintersync.calcite: {e}" }
+    let contents = match archive.read_named(String("assets/helper.jar")) { ok(b) => b, err(e) => fail "assets/helper.jar: {e}" }
+    // On Windows it can't be replaced while a helper is still stopping, but usually it is the right one already
+    let current = match fs.read(jar) { ok(b) => b == contents, err(_) => false }
+    if not current {
+        if let err(e) = fs.write(jar, contents) { fail "{jar}: {e}" }
+    }
+    let program = Command.new(c.java).args([String("-Xmx512M"), String("-jar"), jar, String(FOLDER), "{c.port}", c.bind_address.copy()]).stdin(Stdio.Null).stdout(Stdio.File("{FOLDER}/helper.log")).stderr(Stdio.Stdout).outlives_this()
+    if let err(e) = program.spawn() { fail "{e}" }
+}
+
+@command("wpsync", requires: "worldpaintersync.admin")
+pub fn wpsync(ctx: ServerCtx, src: Source, action: String = "status") -> Text ! Text {
+    let link = try Link.of(ctx)
+    if action == "key" {
+        match src {
+            Source.Console => {
+                return Text.plain(if link.key.is_empty() { String("There is no key yet; wait until the helper runs") } else { "Key to enter in WorldPainter: {link.key}" })
+            },
+            _ => fail Text.plain("For safety the key is only shown on the server console, and in {FOLDER}/files/key.txt"),
+        }
+    }
+    if action != "status" { fail Text.plain("Type: wpsync status, or wpsync key on the console") }
+    let c = try Config.get(ctx)
+    return Text.plain(if link.connected and not link.key.is_empty() { "Listening for WorldPainter on port {c.port}" } else { "Not listening for WorldPainter; see {FOLDER}/helper.log" })
+}

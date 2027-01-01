@@ -59,6 +59,7 @@ public class MixedMaterialManager {
                         && (existingMaterial.getLayerXSlope() == material.getLayerXSlope())
                         && (existingMaterial.getLayerYSlope() == material.getLayerYSlope())
                         && ((existingMaterial.getVariation() == null) ? (material.getVariation() == null) : existingMaterial.getVariation().equals(material.getVariation()))
+                        && Objects.equals(existingMaterial.getNoisePattern(), material.getNoisePattern())
                         && Arrays.equals(existingMaterial.getRows(), material.getRows())) {
                     return existingMaterial;
                 }
@@ -80,7 +81,7 @@ public class MixedMaterialManager {
      * @return The actual material to use instead of the specified one.
      */
     public synchronized MixedMaterial registerAsNew(MixedMaterial material) {
-        material = new MixedMaterial(material.getName(), material.getRows(), material.getBiome(), material.getMode(), material.getScale(), material.getColour(), material.getVariation(), material.getLayerXSlope(), material.getLayerYSlope(), material.isRepeat());
+        material = material.copy(material.getName());
         materialsById.put(material.getId(), material);
         return material;
     }

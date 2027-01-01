@@ -143,6 +143,34 @@ final class SyncClient {
         return status.getProperty("plugin") != null;
     }
 
+    /**
+     * Check whether the plugin on the server can replace whole worlds. The one for Calcite can't.
+     */
+    static void checkCanBeReplaced(Properties status) throws SyncException {
+        final String reason = status.getProperty("mergeOnly", status.getProperty("readOnly"));
+        if (reason != null) {
+            throw new SyncException(reason);
+        }
+    }
+
+    /**
+     * Check whether the plugin on the server can change worlds at all. The first version of the one for Calcite can't.
+     */
+    private static void checkCanBeChanged(Properties status) throws SyncException {
+        final String reason = status.getProperty("readOnly");
+        if (reason != null) {
+            throw new SyncException(reason);
+        }
+    }
+
+    /**
+     * Describe how the owner of the server can allow a world to be changed.
+     */
+    static String getConfigHint(Properties status) {
+        return "Calcite".equals(status.getProperty("server")) ? "Add it to merge_worlds in plugins/worldpaintersync/config.toml,\nand restart the server."
+                : "Add it to the list in plugins/WorldPainterSync/config.yml,\nand type \"wpsync reload\" on the server console.";
+    }
+
     private static void checkCurrent(Properties status) throws SyncException {
         if (! isCurrent(status)) {
             throw new SyncException(OLD_PLUGIN_MESSAGE, Problem.OLD_PLUGIN);
@@ -402,7 +430,8 @@ final class SyncClient {
                 // The server doesn't know it any more if the plugin was reloaded, so try again with a new one
                 return repeat(method, path, version);
             }
-            if (compareVersions(getStatus().getProperty("plugin", "0"), version) < 0) {
+            final Properties status = getStatus();
+            if ((status.getProperty("readOnly") == null) && (compareVersions(status.getProperty("plugin", "0"), version) < 0)) {
                 throw new SyncException(OLD_PLUGIN_MESSAGE, Problem.OLD_PLUGIN);
             }
             throw e;
@@ -602,6 +631,7 @@ final class SyncClient {
      * Get the worlds into which changes can be merged.
      */
     static List<String> getMergeWorlds(Properties status) throws SyncException {
+        checkCanBeChanged(status);
         if (status.getProperty("mergeWorlds") == null) {
             throw new SyncException(OLD_PLUGIN_MESSAGE, Problem.OLD_PLUGIN);
         }
@@ -619,6 +649,8 @@ final class SyncClient {
         checkCurrent(status);
         if ((! edits.getBuilds().isEmpty()) && (compareVersions(status.getProperty("plugin"), BUILDS_VERSION) < 0)) {
             throw new SyncException("To move, copy or delete builds, the server needs version " + BUILDS_VERSION + " or later of the WorldPainterSync plugin.\nInstall the new WorldPainterSync.jar on the server and restart it.");
+        } else if (BuildPlan.isTurned(edits.getBuilds()) && (compareVersions(status.getProperty("plugin"), TURNED_BUILDS_VERSION) < 0)) {
+            throw new SyncException("To turn builds, the server needs version " + TURNED_BUILDS_VERSION + " or later of the WorldPainterSync plugin.\nInstall the new WorldPainterSync.jar on the server and restart it.");
         }
         final Merger merger = new Merger(world, edits);
         final Map<String, String> origin = world.getAttribute(ATTRIBUTE_ORIGIN).orElse(null);
@@ -833,7 +865,7 @@ final class SyncClient {
                             pulledChunks.add(new Point((tileCoords.x << 3) | (i & 7), (tileCoords.y << 3) | (i >> 3)));
                         }
                     }
-                    existingMap = ExistingMap.create(dimension).update(world, dimension, store, pulledChunks, Collections.emptyMap(), builtChunks, subProgressReceiver);
+                    existingMap = ExistingMap.create(dimension).update(world, dimension, store, pulledChunks, Collections.emptyMap(), Collections.emptyMap(), builtChunks, subProgressReceiver);
                 }
             }
             existingMap.store(world);
@@ -1366,6 +1398,8 @@ final class SyncClient {
     private static final String PARTIAL_PULL_VERSION = "1.7.0";
     /** The first version of the plugin that can move builds. */
     private static final String BUILDS_VERSION = "1.8.0";
+    /** The first version of the plugin that can turn builds. */
+    private static final String TURNED_BUILDS_VERSION = "1.14.0";
     /** If more than this part of a map is needed, all of it is downloaded. */
     private static final double MAX_CHANGED_PART = 0.7;
     private static final int MAX_QUERY_LENGTH = 6000, MAX_ATTEMPTS = 3;

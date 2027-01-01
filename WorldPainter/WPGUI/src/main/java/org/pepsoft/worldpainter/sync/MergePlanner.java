@@ -190,6 +190,10 @@ final class MergePlanner {
                             break;
                         }
                     }
+                    if (((value & Edits.LAYERS) != 0) && tile.getBitLayerValue(HalfBlocks.INSTANCE, x, y)) {
+                        // The block at the surface may become a slab or layers of snow, so replace that too
+                        value |= Edits.HEIGHT;
+                    }
                 }
                 edits[column] = (byte) value;
                 edited |= value != 0;
@@ -402,7 +406,7 @@ final class MergePlanner {
      */
     void plan(Dimension current, JavaChunkStore currentStore, JavaChunkStore exportStore, Path file, ProgressReceiver progressReceiver) throws IOException, SyncClient.SyncException, OperationCancelled {
         this.current = current;
-        scan = ExistingMap.scan(currentStore, current, area, Collections.emptySet(), true, true, new SubProgressReceiver(progressReceiver, 0.0f, 0.3f));
+        scan = ExistingMap.scan(currentStore, current, area, Collections.emptySet(), true, false, true, new SubProgressReceiver(progressReceiver, 0.0f, 0.3f));
         if (! scan.complete) {
             throw new SyncClient.SyncException("There is not enough memory to merge this.");
         }
@@ -432,7 +436,7 @@ final class MergePlanner {
         }
         try (DataOutputStream out = new DataOutputStream(new BufferedOutputStream(new GZIPOutputStream(Files.newOutputStream(file), 65536), 65536))) {
             // The old format if possible, for servers with an older version of the plugin
-            out.writeInt((buildPlan != null) ? MAGIC_BUILDS : MAGIC);
+            out.writeInt((buildPlan == null) ? MAGIC : (buildPlan.isTurned() ? MAGIC_TURNED : MAGIC_BUILDS));
             out.writeInt(minHeight);
             out.writeInt(maxHeight);
             for (List<String> names: Arrays.asList(blockNames, biomeNames)) {
@@ -482,7 +486,8 @@ final class MergePlanner {
             buildPlan.takeAway();
             protect();
             findShifts();
-        } while (! buildPlan.place(this::getFinalHeight, (x, z) -> dimension.isTilePresent(x >> TILE_SIZE_BITS, z >> TILE_SIZE_BITS) ? dimension.getWaterLevelAt(x, z) : Integer.MIN_VALUE, this::isNew));
+        } while (! buildPlan.place(this::getFinalHeight, (x, z) -> dimension.isTilePresent(x >> TILE_SIZE_BITS, z >> TILE_SIZE_BITS) ? dimension.getIntHeightAt(x, z) : Integer.MIN_VALUE,
+                (x, z) -> dimension.isTilePresent(x >> TILE_SIZE_BITS, z >> TILE_SIZE_BITS) ? dimension.getWaterLevelAt(x, z) : Integer.MIN_VALUE, this::isNew));
         whole.lockedColumns.forEach((coords, columns) -> {
             if (editedChunks.containsKey(coords) && (! columns.isEmpty())) {
                 skippedColumns.computeIfAbsent(coords, key -> new BitSet()).or(columns);
@@ -748,7 +753,7 @@ final class MergePlanner {
     private final Map<String, Integer> blockNumbers = new HashMap<>(), biomeNumbers = new HashMap<>();
     private final Map<Material, Integer> materialNumbers = new HashMap<>();
 
-    private static final int MAGIC = 0x57504d31, MAGIC_BUILDS = 0x57504d32;
+    private static final int MAGIC = 0x57504d31, MAGIC_BUILDS = 0x57504d32, MAGIC_TURNED = 0x57504d33;
     static final int MAX_ROUNDS = 3;
     /** The size of the parts in which a large merge is divided, in chunks. Only modified by tests. */
     static int partSize = 64;
@@ -846,7 +851,7 @@ final class MergePlanner {
                 // These come last, so they replace what is there
                 for (int column = 0; column < 256; column++) {
                     final int currentColumn = column;
-                    buildChanges.visitPlaced(column, (level, material, kind, tree, foot) -> add(currentColumn, level + minHeight, null, material));
+                    buildChanges.visitPlaced(column, (level, material, kind, tree, foot, inGround) -> add(currentColumn, level + minHeight, null, material));
                 }
             }
             findBiomes();
@@ -885,6 +890,14 @@ final class MergePlanner {
             return (exported != null) && (! forLater) && (exported.getHighestNonAirBlock(column & 0xf, column >> 4) > Math.max(getWorldHeight(column), getWaterLevel(column)));
         }
 
+        /**
+         * Whether the ground is finished with a slab or layers of snow, where it goes up by less than a block.
+         */
+        private boolean isHalfStep(int column, int height) {
+            return (height >= minHeight) && (height + 1 < maxHeight)
+                    && (objects.halfSteps.get(column) || (get(height).isNamed("minecraft:snow_block") && (BlockKind.of(get(height + 1)) == SNOW)));
+        }
+
         private int getWorldHeight(int column) {
             return tile.getIntHeight(((coords.x & 7) << 4) | (column & 0xf), ((coords.y & 7) << 4) | (column >> 4));
         }
@@ -920,6 +933,12 @@ final class MergePlanner {
                 placeBuilds(column, height);
                 store(column);
                 return;
+            }
+
+            halfStepRemoved = ((columnEdits & (Edits.HEIGHT | Edits.TERRAIN)) != 0) && isHalfStep(column, oldHeight);
+            if (halfStepRemoved) {
+                // It belonged to the old shape of the ground
+                set(oldHeight + 1, "true".equals(get(oldHeight + 1).getProperty("waterlogged")) ? WATER : AIR);
             }
 
             // The surface of the water, which is anything fluid that touches the ground
@@ -1023,8 +1042,8 @@ final class MergePlanner {
         private void takeBuildsAway(int column, int waterLevel) {
             if (buildChanges != null) {
                 Arrays.fill(takenBy, -1);
-                buildChanges.visitTaken(column, (level, build) -> {
-                    newBlocks[level] = (level + minHeight <= waterLevel) ? WATER : AIR;
+                buildChanges.visitTaken(column, (level, build, fill) -> {
+                    newBlocks[level] = (fill != null) ? fill : ((level + minHeight <= waterLevel) ? WATER : AIR);
                     takenBy[level] = build;
                 });
             }
@@ -1037,8 +1056,19 @@ final class MergePlanner {
             if (buildChanges == null) {
                 return;
             }
-            buildChanges.visitPlaced(column, (level, material, kind, tree, foot) -> {
+            buildChanges.visitPlaced(column, (level, material, kind, tree, foot, inGround) -> {
                 final int y = level + minHeight;
+                if (inGround && ((y <= height) || (BlockKind.of(get(y)) == GROUND))) {
+                    set(y, material);
+                    if ((kind == BlockKind.AIR) && (y >= height) && (y + 1 < maxHeight) && ((BlockKind.of(get(y + 1)) == PLANT) || (BlockKind.of(get(y + 1)) == SNOW))) {
+                        // There is no longer anything below it
+                        set(y + 1, AIR);
+                    }
+                    return;
+                } else if (kind == BlockKind.AIR) {
+                    // The ground is lower here
+                    return;
+                }
                 final boolean solid = (kind == BUILDING) || (kind == LOG);
                 if (((y <= height) && (! solid)) || (tree && (y <= height)) || ((! solid) && (kind != FLUID) && (! canReplace(BlockKind.of(get(y)), kind)))) {
                     return;
@@ -1109,7 +1139,7 @@ final class MergePlanner {
          * Create the water, ice and snow on the ground.
          */
         private void createSurface(int column, int columnEdits, int oldHeight, int height, int oldWaterLevel) {
-            final Material oldSnow = (oldHeight + 1 < maxHeight) ? oldBlocks[oldHeight + 1 - minHeight] : AIR;
+            final Material oldSnow = ((oldHeight + 1 < maxHeight) && (! halfStepRemoved)) ? oldBlocks[oldHeight + 1 - minHeight] : AIR;
             if ((columnEdits & (Edits.HEIGHT | Edits.WATER | Edits.FROST)) != 0) {
                 // If only the frost was edited, keep the level that is on the server
                 final int waterLevel = Math.min(((columnEdits & (Edits.HEIGHT | Edits.WATER)) != 0) ? getWaterLevel(column) : oldWaterLevel, maxHeight - 1);
@@ -1331,6 +1361,7 @@ final class MergePlanner {
         private boolean isNew;
 
         // The current column
+        private boolean halfStepRemoved;
         private final Material[] oldBlocks = new Material[maxHeight - minHeight], newBlocks = new Material[maxHeight - minHeight];
         /** The number of the build that was in a location and has been taken away, or -1. */
         private final int[] takenBy = new int[maxHeight - minHeight];

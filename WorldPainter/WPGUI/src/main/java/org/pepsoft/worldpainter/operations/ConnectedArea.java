@@ -135,6 +135,13 @@ class ConnectedArea {
     }
 
     /**
+     * Paint anything that should be shown on the map in addition to the columns, in world coordinates.
+     */
+    void paint(Graphics2D g2) {
+        // Nothing by default
+    }
+
+    /**
      * Indicate that this is only a part of the area, because it is too large.
      */
     final void setIncomplete() {

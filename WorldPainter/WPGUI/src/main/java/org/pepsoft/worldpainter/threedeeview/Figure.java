@@ -5,6 +5,7 @@ import org.pepsoft.worldpainter.sync.ServerView.Posture;
 import org.pepsoft.worldpainter.threedeeview.ServerOverlay.Projection;
 
 import java.awt.Rectangle;
+import java.awt.image.BufferedImage;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -14,13 +15,14 @@ import java.util.List;
  */
 final class Figure {
     /**
+     * @param skin  The skin of a player, or {@code null} to make something up.
      * @param swing How far the arms and legs are moved forward and back, from -1 to 1.
      */
-    static Figure create(ServerView.Entity entity, ServerView.Position position, double swing) {
-        return entity.camera ? createCamera(position) : createPlayer(entity, position, swing);
+    static Figure create(ServerView.Entity entity, ServerView.Position position, BufferedImage skin, double swing) {
+        return entity.camera ? createCamera(position) : createPlayer(entity, position, skin, swing);
     }
 
-    private static Figure createPlayer(ServerView.Entity entity, ServerView.Position position, double swing) {
+    private static Figure createPlayer(ServerView.Entity entity, ServerView.Position position, BufferedImage skin, double swing) {
         final boolean lying = entity.posture == Posture.LYING, sitting = entity.posture == Posture.SITTING, sneaking = entity.posture == Posture.SNEAKING;
         final Figure figure = new Figure();
         final int hash = entity.name.hashCode() * 0x9e3779b1;
@@ -36,20 +38,37 @@ final class Figure {
         final double lean = sneaking ? 28 : 0, hip = (sneaking ? 10 : 12) * SCALE, legSwing = swing * 40, armSwing = swing * 35;
         for (int side = -1; side <= 1; side += 2) {
             final Transform leg = body.move(side * 2 * SCALE, hip, sneaking ? (-3 * SCALE) : 0).tilt(sitting ? -80 : (side * legSwing));
+            if (skin != null) {
+                figure.add(leg, -2, -12, -2, 4, 12, 4, skin, (side < 0) ? 0 : 16, (side < 0) ? 16 : 48, 0, (side < 0) ? 32 : 48);
+                continue;
+            }
             figure.add(leg, -2, -10, -2, 2, 0, 2, trousers, null);
             figure.add(leg, -2, -12, -2, 2, -10, 2, SHOES, null);
         }
         final Transform torso = body.move(0, hip, sneaking ? (-3 * SCALE) : 0).tilt(lean);
-        figure.add(torso, -4, 0, -2, 4, 12, 2, shirt, null);
+        if (skin != null) {
+            figure.add(torso, -4, 0, -2, 8, 12, 4, skin, 16, 16, 16, 32);
+        } else {
+            figure.add(torso, -4, 0, -2, 4, 12, 2, shirt, null);
+        }
         for (int side = -1; side <= 1; side += 2) {
             final Transform arm = torso.move(side * 6 * SCALE, 11 * SCALE, 0).tilt(sitting ? -35 : (-side * armSwing));
+            if (skin != null) {
+                // Thin arms are still next to the body
+                figure.add(arm, (entity.slim && (side < 0)) ? -1 : -2, -11, -2, entity.slim ? 3 : 4, 12, 4, skin, (side < 0) ? 40 : 32, (side < 0) ? 16 : 48, (side < 0) ? 40 : 48, (side < 0) ? 32 : 48);
+                continue;
+            }
             figure.add(arm, -2, -3, -2, 2, 1, 2, shirt, null);
             figure.add(arm, -2, -11, -2, 2, -3, 2, SKIN, null);
         }
         // The head points in its own direction
         final Transform neck = torso.move(0, 12 * SCALE, 0);
         final Transform head = lying ? neck.tilt(-60) : new Transform(neck.x, neck.y, neck.z, position.scale).turn(position.yaw).tilt(position.pitch);
-        figure.add(head, -4, 0, -4, 4, 8, 4, SKIN, new int[] {hair});
+        if (skin != null) {
+            figure.add(head, -4, 0, -4, 8, 8, 8, skin, 0, 0, 32, 0);
+        } else {
+            figure.add(head, -4, 0, -4, 4, 8, 4, SKIN, new int[] {hair});
+        }
         figure.ghost = entity.posture == Posture.SPECTATING;
         return figure;
     }
@@ -63,7 +82,22 @@ final class Figure {
 
     private void add(Transform transform, double x1, double y1, double z1, double x2, double y2, double z2, int colour, int[] face) {
         final double scale = SCALE * transform.scale;
-        boxes.add(new Box(transform, x1 * scale, y1 * scale, z1 * scale, x2 * scale, y2 * scale, z2 * scale, colour, face));
+        boxes.add(new Box(transform, x1 * scale, y1 * scale, z1 * scale, x2 * scale, y2 * scale, z2 * scale, colour, face, null));
+    }
+
+    /**
+     * Add a part of a player with a skin, and what they wear over it.
+     *
+     * @param u      The location on the skin, in the usual layout. Likewise for the others.
+     * @param outerU The location on the skin of the outer layer.
+     */
+    private void add(Transform transform, double x, double y, double z, int width, int height, int depth, BufferedImage skin, int u, int v, int outerU, int outerV) {
+        final double scale = SCALE * transform.scale;
+        for (int layer = 0; layer < 2; layer++) {
+            final double margin = (layer == 0) ? 0 : ((height == 8) ? 0.5 : 0.25);
+            boxes.add(new Box(transform, (x - margin) * scale, (y - margin) * scale, (z - margin) * scale, (x + width + margin) * scale, (y + height + margin) * scale, (z + depth + margin) * scale,
+                    0, null, new Texture(skin, (layer == 0) ? u : outerU, (layer == 0) ? v : outerV, width, height, depth)));
+        }
     }
 
     /**
@@ -104,7 +138,7 @@ final class Figure {
             final double lx = box.cameraX, ly = box.cameraY, lz = box.cameraZ;
             final double ldx = dx * m[0] + dy * m[1] + dz * m[2], ldy = dx * m[3] + dy * m[4] + dz * m[5], ldz = dx * m[6] + dy * m[7] + dz * m[8];
             double tIn = 0.0, tOut = nearest;
-            int axis = -1;
+            int axis = -1, exitAxis = -1;
             for (int i = 0; i < 3; i++) {
                 final double origin = (i == 0) ? lx : ((i == 1) ? ly : lz), direction = (i == 0) ? ldx : ((i == 1) ? ldy : ldz);
                 final double min = box.min[i], max = box.max[i];
@@ -119,14 +153,31 @@ final class Figure {
                     tIn = tNear;
                     axis = i;
                 }
-                tOut = Math.min(tOut, tFar);
+                if (tFar < tOut) {
+                    tOut = tFar;
+                    exitAxis = i;
+                }
             }
             if ((axis == -1) || (tIn >= tOut)) {
                 continue;
             }
-            nearest = tIn;
-            final double direction = (axis == 0) ? ldx : ((axis == 1) ? ldy : ldz), sign = (direction > 0) ? -1 : 1;
+            double direction = (axis == 0) ? ldx : ((axis == 1) ? ldy : ldz), sign = (direction > 0) ? -1 : 1;
             int boxColour = box.colour;
+            if (box.texture != null) {
+                boxColour = box.getColour(axis, sign, lx + ldx * tIn, ly + ldy * tIn, lz + ldz * tIn);
+                if ((boxColour == -1) && (exitAxis != -1)) {
+                    // Through a hole in the clothes the inside of the other side can be seen
+                    axis = exitAxis;
+                    direction = (axis == 0) ? ldx : ((axis == 1) ? ldy : ldz);
+                    sign = (direction > 0) ? 1 : -1;
+                    tIn = tOut;
+                    boxColour = box.getColour(axis, sign, lx + ldx * tIn, ly + ldy * tIn, lz + ldz * tIn);
+                }
+                if (boxColour == -1) {
+                    continue;
+                }
+            }
+            nearest = tIn;
             if (box.hair != null) {
                 boxColour = getHeadColour(box, axis, sign, (lx + ldx * tIn) / box.transform.scale, (ly + ldy * tIn) / box.transform.scale, (lz + ldz * tIn) / box.transform.scale);
             }
@@ -266,10 +317,11 @@ final class Figure {
     }
 
     private static final class Box extends Part {
-        Box(Transform transform, double x1, double y1, double z1, double x2, double y2, double z2, int colour, int[] hair) {
+        Box(Transform transform, double x1, double y1, double z1, double x2, double y2, double z2, int colour, int[] hair, Texture texture) {
             super(transform);
             this.colour = colour;
             this.hair = hair;
+            this.texture = texture;
             min = new double[] {x1, y1, z1};
             max = new double[] {x2, y2, z2};
         }
@@ -283,10 +335,61 @@ final class Figure {
             return corners;
         }
 
+        /**
+         * Get the colour of the skin.
+         *
+         * @param sign Whether it is the side with the highest coordinate along the axis (1) or the lowest one (-1).
+         * @return The colour, or {@code -1} if there is nothing there.
+         */
+        int getColour(int axis, double sign, double x, double y, double z) {
+            return texture.getColour(axis, sign > 0, (x - min[0]) / (max[0] - min[0]), (y - min[1]) / (max[1] - min[1]), (z - min[2]) / (max[2] - min[2]));
+        }
+
         final double[] min, max;
         final int colour;
+        /** The part of the skin, or {@code null} if it has one colour. */
+        final Texture texture;
         /** The colour of the hair if this is a head. */
         final int[] hair;
+    }
+
+    /**
+     * The part of a skin that belongs to a box, in the layout that the game uses for all creatures.
+     */
+    private static final class Texture {
+        Texture(BufferedImage image, int u, int v, int width, int height, int depth) {
+            this.image = image;
+            this.u = u;
+            this.v = v;
+            this.width = width;
+            this.height = height;
+            this.depth = depth;
+        }
+
+        /** Get the colour at a location, from zero to one towards the left, the top and the front, or {@code -1}. */
+        int getColour(int axis, boolean highest, double left, double up, double front) {
+            final int column, row;
+            if (axis == 1) {
+                column = u + depth + (highest ? 0 : width) + toPixel(left, width);
+                row = v + toPixel(front, depth);
+            } else {
+                row = v + depth + toPixel(1 - up, height);
+                if (axis == 0) {
+                    column = highest ? (u + depth + width + toPixel(1 - front, depth)) : (u + toPixel(front, depth));
+                } else {
+                    column = highest ? (u + depth + toPixel(left, width)) : (u + 2 * depth + width + toPixel(1 - left, width));
+                }
+            }
+            final int pixel = image.getRGB(column, row);
+            return ((pixel >>> 24) >= 128) ? (pixel & 0xffffff) : -1;
+        }
+
+        private static int toPixel(double location, int size) {
+            return Math.max(0, Math.min((int) (location * size), size - 1));
+        }
+
+        private final BufferedImage image;
+        private final int u, v, width, height, depth;
     }
 
     /**

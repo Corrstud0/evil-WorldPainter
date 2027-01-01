@@ -55,6 +55,34 @@ public final class Highlight {
         return new Highlight(x + dx, y + dy, width, height, bits, style);
     }
 
+    /**
+     * Get the same highlight, turned around the column at 0,0.
+     *
+     * @param turns The number of quarter turns, clockwise.
+     */
+    public Highlight turn(int turns) {
+        Highlight result = this;
+        for (int i = 0; i < (turns & 3); i++) {
+            result = result.turn();
+        }
+        return result;
+    }
+
+    private Highlight turn() {
+        // What was the bottom is on the left now
+        final Highlight result = new Highlight(-(y + height - 1), x, height, width, new int[getStride(height) * width], style);
+        final int stride = getStride(width), newStride = getStride(height);
+        for (int dy = 0; dy < height; dy++) {
+            for (int dx = 0; dx < width; dx++) {
+                if ((bits[dy * stride + (dx >> 5)] & (1 << (dx & 31))) != 0) {
+                    final int newX = height - 1 - dy;
+                    result.bits[dx * newStride + (newX >> 5)] |= 1 << (newX & 31);
+                }
+            }
+        }
+        return result;
+    }
+
     public boolean contains(int x, int y) {
         x -= this.x;
         y -= this.y;

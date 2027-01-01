@@ -9,6 +9,7 @@ import com.google.common.collect.ImmutableSet;
 import org.pepsoft.minecraft.Material;
 import org.pepsoft.util.IconUtils;
 import org.pepsoft.util.PerlinNoise;
+import org.pepsoft.worldpainter.util.PerlinColumnBound;
 import org.pepsoft.util.RandomField;
 import org.pepsoft.worldpainter.layers.plants.Plant;
 import org.pepsoft.worldpainter.layers.plants.Plants;
@@ -1092,28 +1093,29 @@ public enum Terrain {
     STONE_MIX("Stone Mix", "stone or deepslate with patches of granite, diorite, andesite and tuff", BIOME_PLAINS) {
         @Override
         public Material getMaterial(Platform platform, long seed, int x, int y, int z, int height) {
-            if (graniteNoise.getSeed() != (seed + GRANITE_SEED_OFFSET)) {
-                graniteNoise.setSeed(seed + GRANITE_SEED_OFFSET);
-                dioriteNoise.setSeed(seed + DIORITE_SEED_OFFSET);
-                andesiteNoise.setSeed(seed + ANDESITE_SEED_OFFSET);
-                RANDOM.setSeed(seed);
+            Patches patches = PATCHES.get();
+            if ((patches == null) || (patches.seed != seed)) {
+                patches = new Patches(seed);
+                PATCHES.set(patches);
             }
-            if ((z >= 0) || ((z >= -4) && (z >= -RANDOM.nextInt(5)))) { // TODO this is not stable
-                if (graniteNoise.getPerlinNoise(x / SMALL_BLOBS, y / SMALL_BLOBS, z / SMALL_BLOBS) > GRANITE_CHANCE) {
+            final double noiseX = x / SMALL_BLOBS, noiseY = y / SMALL_BLOBS, noiseZ = z / SMALL_BLOBS;
+            final boolean granite = patches.granite.exceeds(noiseX, noiseY, noiseZ, GRANITE_CHANCE);
+            if ((z >= 0) || ((z >= -4) && (z >= -patches.random.nextInt(5)))) { // TODO this is not stable
+                if (granite) {
                     return Material.GRANITE;
-                } else if (dioriteNoise.getPerlinNoise(x / SMALL_BLOBS, y / SMALL_BLOBS, z / SMALL_BLOBS) > DIORITE_CHANCE) {
+                } else if (patches.diorite.exceeds(noiseX, noiseY, noiseZ, DIORITE_CHANCE)) {
                     return Material.DIORITE;
-                } else if (andesiteNoise.getPerlinNoise(x / SMALL_BLOBS, y / SMALL_BLOBS, z / SMALL_BLOBS) > ANDESITE_CHANCE) {
+                } else if (patches.andesite.exceeds(noiseX, noiseY, noiseZ, ANDESITE_CHANCE)) {
                     return Material.ANDESITE;
                 } else {
                     return Material.STONE;
                 }
             } else {
-                if (graniteNoise.getPerlinNoise(x / SMALL_BLOBS, y / SMALL_BLOBS, z / SMALL_BLOBS) > GRANITE_CHANCE) {
+                if (granite) {
                     return Material.TUFF;
-                } else if (dioriteNoise.getPerlinNoise(x / SMALL_BLOBS, y / SMALL_BLOBS, z / SMALL_BLOBS) > DIORITE_CHANCE) {
+                } else if (patches.diorite.exceeds(noiseX, noiseY, noiseZ, DIORITE_CHANCE)) {
                     return Material.DEEPSLATE_X;
-                } else if (andesiteNoise.getPerlinNoise(x / SMALL_BLOBS, y / SMALL_BLOBS, z / SMALL_BLOBS) > ANDESITE_CHANCE) {
+                } else if (patches.andesite.exceeds(noiseX, noiseY, noiseZ, ANDESITE_CHANCE)) {
                     return Material.DEEPSLATE_Z;
                 } else {
                     return Material.DEEPSLATE_Y;
@@ -1121,15 +1123,11 @@ public enum Terrain {
             }
         }
 
-        private final PerlinNoise graniteNoise  = new PerlinNoise(0);
-        private final PerlinNoise dioriteNoise  = new PerlinNoise(0);
-        private final PerlinNoise andesiteNoise = new PerlinNoise(0);
-
-        private static final int GRANITE_SEED_OFFSET  = 145827825;
-        private static final int DIORITE_SEED_OFFSET  =  59606124;
-        private static final int ANDESITE_SEED_OFFSET =  87772192;
-
-        private final Random RANDOM = new Random();
+        /**
+         * One set for every thread, because they remember which column was asked about last, and because the noise
+         * generators can't be used by other threads while their seed is being set.
+         */
+        private final ThreadLocal<Patches> PATCHES = new ThreadLocal<>();
     },
     CUSTOM_25("Custom 25",                                  "custom material twenty-five", BIOME_PLAINS) {
         @Override public Material getMaterial(Platform platform, long seed, int x, int y, int z, int height) {return helper.getMaterial(seed, x, y, z, height);}
@@ -3025,6 +3023,41 @@ public enum Terrain {
             values.addAll(customValues);
         }
         return values.toArray(new Terrain[values.size()]);
+    }
+
+    /**
+     * The patches of other kinds of stone in {@link #STONE_MIX}, for one seed. Not thread safe.
+     */
+    private static final class Patches {
+        Patches(long seed) {
+            this.seed = seed;
+            granite = new Patch(seed + 145827825);
+            diorite = new Patch(seed + 59606124);
+            andesite = new Patch(seed + 87772192);
+            random = new Random(seed);
+        }
+
+        final long seed;
+        final Patch granite, diorite, andesite;
+        final Random random;
+    }
+
+    private static final class Patch {
+        Patch(long seed) {
+            noise = new PerlinNoise(seed);
+            bound = PerlinColumnBound.create(noise);
+        }
+
+        /**
+         * Asks the noise only where its bound does not rule out that it is above the level, which gives exactly the
+         * same result.
+         */
+        boolean exceeds(double x, double y, double z, float level) {
+            return ((bound == null) || bound.mayExceed(x, y, z, level)) && (noise.getPerlinNoise(x, y, z) > level);
+        }
+
+        private final PerlinNoise noise;
+        private final PerlinColumnBound bound;
     }
 
     private final Material topMaterial, topLayerMaterial;

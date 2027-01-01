@@ -7,7 +7,9 @@ import org.bukkit.attribute.Attribute;
 import org.bukkit.attribute.AttributeInstance;
 import org.bukkit.entity.Player;
 import org.bukkit.metadata.MetadataValue;
+import org.bukkit.profile.PlayerTextures;
 
+import java.net.URL;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -40,7 +42,7 @@ final class Players {
                     continue;
                 }
                 if (! isHidden(player)) {
-                    newPlayers.computeIfAbsent(player.getWorld().getName(), key -> new ArrayList<>()).add(new PlayerInfo(describe(player), getScale(player)));
+                    newPlayers.computeIfAbsent(player.getWorld().getName(), key -> new ArrayList<>()).add(new PlayerInfo(describe(player), getScale(player), getSkin(player)));
                 }
             }
         }
@@ -75,7 +77,7 @@ final class Players {
                 default -> Posture.STANDING;
             };
         }
-        return round(location.getX()) + " " + round(location.getY()) + " " + round(location.getZ()) + " " + round(player.getBodyYaw()) + " " + round(location.getYaw()) + " " + round(location.getPitch()) + " " + posture + " " + player.getName();
+        return CameraList.round(location.getX()) + " " + CameraList.round(location.getY()) + " " + CameraList.round(location.getZ()) + " " + CameraList.round(player.getBodyYaw()) + " " + CameraList.round(location.getYaw()) + " " + CameraList.round(location.getPitch()) + " " + posture + " " + player.getName();
     }
 
     /** How large a player is compared to normal, including the effects of items and so on. */
@@ -83,6 +85,16 @@ final class Players {
         final AttributeInstance scale = player.getAttribute(Attribute.SCALE);
         // Small players can be 0.0625, so more precise than the locations
         return (scale != null) ? (Math.round(scale.getValue() * 10000) / 10000.0) : 1.0;
+    }
+
+    /** Get the last part of the address of the skin on the server of Minecraft, and the shape of the arms. */
+    private static String getSkin(Player player) {
+        final PlayerTextures textures = player.getPlayerProfile().getTextures();
+        final URL address = textures.getSkin();
+        if ((address == null) || (! "textures.minecraft.net".equals(address.getHost()))) {
+            return null;
+        }
+        return address.getPath().substring(address.getPath().lastIndexOf('/') + 1) + ((textures.getSkinModel() == PlayerTextures.SkinModel.SLIM) ? " slim" : " wide");
     }
 
     /**
@@ -99,12 +111,11 @@ final class Players {
                 // Separate, because versions of WorldPainter that don't know it would take it for a part of the name
                 response.setProperty("player." + i + ".scale", Double.toString(player.scale));
             }
+            if (player.skin != null) {
+                response.setProperty("player." + i + ".skin", player.skin);
+            }
         }
         response.setProperty("players", Integer.toString(list.size()));
-    }
-
-    static double round(double value) {
-        return Math.round(value * 100) / 100.0;
     }
 
     private final SyncPlugin plugin;
@@ -116,7 +127,8 @@ final class Players {
     /** In nanoseconds. */
     private static final long MAX_AGE = TimeUnit.SECONDS.toNanos(10);
 
-    private record PlayerInfo(String description, double scale) {}
+    /** @param skin The name of the skin, or {@code null} if it is not known. */
+    private record PlayerInfo(String description, double scale, String skin) {}
 
     private enum Posture {STANDING, SNEAKING, SITTING, LYING, SPECTATING}
 }

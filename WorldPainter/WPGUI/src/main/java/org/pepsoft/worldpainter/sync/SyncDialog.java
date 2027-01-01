@@ -63,10 +63,11 @@ public class SyncDialog extends ServerDialog {
     List<String> getWorlds(Properties status) throws SyncException {
         if (isMerge()) {
             if (! SyncClient.getMergeWorlds(status).contains(pulledFrom)) {
-                throw new SyncException("The server does not allow " + pulledFrom + " to be changed, or it is not loaded.\nAdd it to the list in plugins/WorldPainterSync/config.yml,\nand type \"wpsync reload\" on the server console.");
+                throw new SyncException("The server does not allow " + pulledFrom + " to be changed, or it is not loaded.\n" + SyncClient.getConfigHint(status));
             }
             return Collections.singletonList(pulledFrom);
         }
+        SyncClient.checkCanBeReplaced(status);
         final List<String> worlds = SyncClient.getWorlds(status);
         if (worlds.isEmpty()) {
             throw new SyncException("No worlds may be replaced on this server.\nAdd one in plugins/WorldPainterSync/config.yml.");

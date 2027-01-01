@@ -79,7 +79,7 @@ public class InfoPanel extends javax.swing.JPanel implements MouseMotionListener
             return;
         }
         final float scale = dim.getScale();
-        setTextIfDifferent(labelCoords, INT_NUMBER_FORMAT.format(Math.round(worldCoords.x * scale)) + ", " + INT_NUMBER_FORMAT.format(Math.round(worldCoords.y * scale)));
+        setTextIfDifferent(labelCoords, INT_NUMBER_FORMAT.format(Math.round(worldCoords.x * (double) scale)) + ", " + INT_NUMBER_FORMAT.format(Math.round(worldCoords.y * (double) scale)));
         Tile tile = dim.getTile(worldCoords.x >> TILE_SIZE_BITS, worldCoords.y >> TILE_SIZE_BITS);
         if (tile == null) {
             clearFields();

@@ -1,8 +1,13 @@
 package org.pepsoft.worldpainter.threedeeview;
 
+import org.json.simple.JSONArray;
+import org.json.simple.JSONObject;
 import org.pepsoft.minecraft.Material;
+import org.pepsoft.worldpainter.sync.BlockDetails;
 
+import java.awt.image.BufferedImage;
 import java.util.*;
+import java.util.List;
 
 /**
  * The shapes of the blocks which Minecraft doesn't describe in its files, because it draws them the way it draws creatures:
@@ -104,7 +109,15 @@ final class EntityModel {
         final String colour = name.substring(0, name.length() - (wall ? 12 : 7));
         texture("entity/banner/base", 64);
         tint = DYES.getOrDefault(colour, 0xffffff);
+        image = createPatterns(tint);
         box(0, 0, -10, wall ? -20.5 : -44, wall ? 8.5 : -2, 20, 40, 1);
+        if (image != null) {
+            final List<BlockModel.Face> pieces = new ArrayList<>();
+            faces.forEach(face -> pieces.addAll(face.split()));
+            faces.clear();
+            faces.addAll(pieces);
+            image = null;
+        }
         texture("entity/banner/banner_base", 64);
         tint = 0xffffff;
         if (! wall) {
@@ -120,6 +133,46 @@ final class EntityModel {
         }
         move(8, part * -16, 8);
         turn(1, wall ? -getYaw() : (getRotation() * -22.5));
+    }
+
+    /**
+     * Paint the patterns on a banner on top of each other.
+     *
+     * @return The texture, or {@code null} if it doesn't have any patterns.
+     */
+    private BufferedImage createPatterns(int colour) {
+        final JSONObject details = BlockDetails.get(material);
+        final BufferedImage base = BlockTextures.getImage(texture);
+        if ((details == null) || (! (details.get("patterns") instanceof JSONArray)) || (base == null) || (base.getWidth() != 64) || (base.getHeight() != 64)) {
+            return null;
+        }
+        final BufferedImage result = new BufferedImage(64, 64, BufferedImage.TYPE_INT_ARGB);
+        addLayer(result, base, colour);
+        final JSONArray patterns = (JSONArray) details.get("patterns");
+        for (int i = 0; i + 1 < patterns.size(); i += 2) {
+            final String name = (String) patterns.get(i);
+            final int colon = name.indexOf(':');
+            final BufferedImage pattern = BlockTextures.getImage(name.substring(0, colon + 1) + "entity/banner/" + name.substring(colon + 1));
+            if ((pattern != null) && (pattern.getWidth() == 64) && (pattern.getHeight() == 64)) {
+                addLayer(result, pattern, DYES.getOrDefault((String) patterns.get(i + 1), 0xffffff));
+            }
+        }
+        return result;
+    }
+
+    private static void addLayer(BufferedImage image, BufferedImage layer, int colour) {
+        for (int y = 0; y < 64; y++) {
+            for (int x = 0; x < 64; x++) {
+                final int pixel = BlockTextures.tint(BlockTextures.getPixel(layer, x, y), colour), alpha = pixel >>> 24, below = image.getRGB(x, y);
+                if (alpha > 0) {
+                    int mixed = Math.max(alpha, below >>> 24) << 24;
+                    for (int shift = 0; shift <= 16; shift += 8) {
+                        mixed |= (((pixel >> shift) & 0xff) * alpha + ((below >> shift) & 0xff) * (255 - alpha)) / 255 << shift;
+                    }
+                    image.setRGB(x, y, mixed);
+                }
+            }
+        }
     }
 
     private void createHead() {
@@ -140,6 +193,12 @@ final class EntityModel {
                 break;
             case "player":
                 texture("entity/player/wide/steve", 64);
+                final String skin = getSkin(material);
+                image = (skin != null) ? Skins.get(skin) : null;
+                if (image != null) {
+                    // The hat, around the head itself
+                    box(32, 0, -4, -8, -4, 8, 8, 8, 0.5);
+                }
                 break;
             case "piglin":
                 texture("entity/piglin/piglin", 64);
@@ -153,6 +212,12 @@ final class EntityModel {
         flip();
         move(8, wall ? 4 : 0, wall ? 12 : 8);
         turn(1, wall ? (180 - getYaw()) : (getRotation() * -22.5));
+    }
+
+    /** Get the name of the skin of a head, or {@code null} if it doesn't have one. */
+    static String getSkin(Material material) {
+        final JSONObject details = material.name.endsWith("head") ? BlockDetails.get(material) : null;
+        return ((details != null) && (details.get("skin") instanceof String)) ? (String) details.get("skin") : null;
     }
 
     /** Get the direction in degrees: 0 is south, 90 is west, etc. */
@@ -184,8 +249,15 @@ final class EntityModel {
      * @param u The location on the texture in pixels. Likewise for {@code v}.
      */
     private void box(int u, int v, double x, double y, double z, double width, double height, double depth) {
+        box(u, v, x, y, z, width, height, depth, 0);
+    }
+
+    /**
+     * @param margin How much larger to make it on all sides, without changing the texture.
+     */
+    private void box(int u, int v, double x, double y, double z, double width, double height, double depth, double margin) {
         final double u2 = u + depth, u3 = u2 + width, u4 = u3 + width, u5 = u3 + depth, v2 = v + depth, v3 = v2 + height;
-        box(x, y, z, width, height, depth, new double[][] {
+        box(x - margin, y - margin, z - margin, width + 2 * margin, height + 2 * margin, depth + 2 * margin, new double[][] {
                 {u2 * scale, v * scale, u3 * scale, v2 * scale},
                 {u3 * scale, v2 * scale, u4 * scale, v * scale},
                 {u * scale, v2 * scale, u2 * scale, v3 * scale},
@@ -209,7 +281,8 @@ final class EntityModel {
                 {{x2, y, z2}, {-width, 0, 0}, {0, height, 0}}};
         for (int i = 0; i < 6; i++) {
             if (sides[i] != null) {
-                faces.add(new BlockModel.Face(shapes[i][0], shapes[i][1], shapes[i][2], sides[i], 0, texture, false, false, null, tint));
+                faces.add((image != null) ? new BlockModel.Face(shapes[i][0], shapes[i][1], shapes[i][2], sides[i], image)
+                        : new BlockModel.Face(shapes[i][0], shapes[i][1], shapes[i][2], sides[i], 0, texture, false, false, null, tint));
             }
         }
     }
@@ -244,6 +317,8 @@ final class EntityModel {
     private final int part;
     private final List<BlockModel.Face> faces = new ArrayList<>();
     private String texture;
+    /** What to use instead of the texture, or {@code null}. */
+    private BufferedImage image;
     private double scale;
     private int tint = 0xffffff;
 

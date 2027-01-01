@@ -26,9 +26,11 @@ public interface PreviewOperation extends Operation {
     }
 
     /**
-     * Set what should be told about the area that will be changed.
+     * Add something that should be told about the area that will be changed.
      *
-     * @param listener Will be invoked with {@code null} if there is no such area. May itself be {@code null}.
+     * @param listener Will be invoked with {@code null} if there is no such area.
      */
-    void setPreviewListener(Consumer<Highlight> listener);
+    void addPreviewListener(Consumer<Highlight> listener);
+
+    void removePreviewListener(Consumer<Highlight> listener);
 }

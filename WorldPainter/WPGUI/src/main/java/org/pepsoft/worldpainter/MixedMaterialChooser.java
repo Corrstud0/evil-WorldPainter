@@ -124,6 +124,14 @@ public class MixedMaterialChooser extends javax.swing.JPanel {
     }
 
     private void editMaterial() {
+        final MixedMaterial selectedMaterial = (MixedMaterial) jComboBox1.getSelectedItem();
+        if (selectedMaterial.getNoisePattern() != null) {
+            if (NoisePresetDialog.edit(SwingUtilities.getWindowAncestor(this), platform, extendedBlockIds, selectedMaterial)) {
+                jComboBox1.repaint();
+                firePropertyChange("material", null, selectedMaterial);
+            }
+            return;
+        }
         CustomMaterialDialog dialog = new CustomMaterialDialog(SwingUtilities.getWindowAncestor(this), platform, (MixedMaterial) jComboBox1.getSelectedItem(), extendedBlockIds, colourScheme);
         dialog.setVisible(true);
         if (! dialog.isCancelled()) {

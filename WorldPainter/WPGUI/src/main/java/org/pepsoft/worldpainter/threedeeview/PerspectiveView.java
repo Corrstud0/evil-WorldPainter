@@ -41,6 +41,7 @@ import java.util.List;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 
 import static java.awt.event.KeyEvent.*;
 import static org.pepsoft.minecraft.Material.WATER;
@@ -53,7 +54,10 @@ import static org.pepsoft.worldpainter.threedeeview.Tile3DRenderer.LayerVisibili
  * on background threads, which run while the component is displayable.
  */
 class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Listener {
-    PerspectiveView(Dimension dimension, ColourScheme colourScheme, CustomBiomeManager customBiomeManager, LayerVisibilityMode layerVisibility, Set<Layer> hiddenLayers) {
+    /**
+     * @param memoryShare Which part to use of the memory that is available for 3D views, because there may be more of them.
+     */
+    PerspectiveView(Dimension dimension, ColourScheme colourScheme, CustomBiomeManager customBiomeManager, LayerVisibilityMode layerVisibility, Set<Layer> hiddenLayers, double memoryShare) {
         this.dimension = dimension;
         this.colourScheme = TextureColourScheme.create(colourScheme);
         this.customBiomeManager = customBiomeManager;
@@ -80,13 +84,13 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
         renderer = new PerspectiveRenderer(palette, waterColour, skyColour, horizonColour);
 
         final Configuration config = Configuration.getInstance();
-        final int viewDistance = Math.min((config != null) ? config.getThreeDeeViewDistance() : 2000, getMaxViewDistance());
+        final int viewDistance = Math.min((config != null) ? config.getThreeDeeViewDistance() : 2000, getMaxViewDistance(memoryShare));
         tileRadius = Math.max(3, (viewDistance + TILE_SIZE / 2) / TILE_SIZE);
-        detailRadius = Math.min(tileRadius, getMaxDetailRadius());
+        detailRadius = Math.min(tileRadius, getMaxDetailRadius(memoryShare));
         // Trees and other objects can take up much more memory than the terrain, so only show them closer by. They can
         // extend into the next tile, which therefore has to have all details
         objectRadius = Math.max(Math.min(Math.min(Math.max(MIN_OBJECT_RADIUS, tileRadius / 2), MAX_OBJECT_RADIUS), (detailRadius < tileRadius) ? (detailRadius - 1) : tileRadius), 1);
-        maxObjectMemory = Runtime.getRuntime().maxMemory() / 6;
+        maxObjectMemory = (long) (Runtime.getRuntime().maxMemory() / 6 * memoryShare);
         scene = new Scene(0, 0, 0, new TerrainTile[0], dimension.getMinHeight(), tileRadius * TILE_SIZE);
 
         cavePreview = createCavePreview();
@@ -139,19 +143,19 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
      * Get the number of tiles around the camera that can be shown with all details without using more than about an eighth
      * of the memory.
      */
-    private static int getMaxDetailRadius() {
-        final long maxTiles = Runtime.getRuntime().maxMemory() / 8 / BYTES_PER_TILE;
+    private static int getMaxDetailRadius(double memoryShare) {
+        final double maxTiles = Runtime.getRuntime().maxMemory() * memoryShare / 8 / BYTES_PER_TILE;
         return Math.max(3, Math.min((int) ((Math.sqrt(maxTiles) - 1) / 2), MAX_DETAIL_RADIUS));
     }
 
     /**
      * Get the largest view distance in blocks for which there is enough memory.
      */
-    static int getMaxViewDistance() {
+    static int getMaxViewDistance(double memoryShare) {
         // The tiles in the distance may use about a tenth of the memory
-        final double middleSize = getMaxDetailRadius() * 4 + 1;
-        final double maxTiles = Math.max(Runtime.getRuntime().maxMemory() / 10.0 - middleSize * middleSize * BYTES_PER_MIDDLE_TILE, 0) / BYTES_PER_FAR_TILE;
-        return Math.max((int) ((Math.sqrt(maxTiles) - 1) / 2), getMaxDetailRadius()) * TILE_SIZE;
+        final double middleSize = getMaxDetailRadius(memoryShare) * 4 + 1;
+        final double maxTiles = Math.max(Runtime.getRuntime().maxMemory() * memoryShare / 10.0 - middleSize * middleSize * BYTES_PER_MIDDLE_TILE, 0) / BYTES_PER_FAR_TILE;
+        return Math.max((int) ((Math.sqrt(maxTiles) - 1) / 2), getMaxDetailRadius(memoryShare)) * TILE_SIZE;
     }
 
     /**
@@ -190,6 +194,21 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
      */
     void setServerView(ServerView serverView) {
         serverOverlay = new ServerOverlay(this, renderer, serverView);
+        serverOverlay.setChatShown(active);
+    }
+
+    /**
+     * Set whether this is the view that the user is working in, if there is another one next to it. What only has to be shown
+     * once is shown there.
+     */
+    void setActive(boolean active) {
+        if (active != this.active) {
+            this.active = active;
+            if (serverOverlay != null) {
+                serverOverlay.setChatShown(active);
+            }
+            repaint();
+        }
     }
 
     /**
@@ -227,6 +246,26 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
         synchronized (cameraLock) {
             final Camera camera = view.camera;
             setCamera(camera.x, camera.y, camera.z, camera.yaw, camera.pitch);
+        }
+    }
+
+    /**
+     * Look at the same thing as another view, but from the other side.
+     */
+    void copyCameraFromOtherSide(PerspectiveView view) {
+        final Camera camera = view.camera;
+        if ((camera.pitch > MAX_OTHER_SIDE_PITCH) || (camera.z < dimension.getIntHeightAt((int) Math.floor(camera.x), (int) Math.floor(camera.y), dimension.getMinHeight()))) {
+            // It is looking at the horizon, or is in a cave
+            setCameraPosition(view.getCameraPosition());
+        } else {
+            double distance = view.getPivot(view.getWidth() / 2, view.getHeight() / 2)[3];
+            if (distance >= DEFAULT_DISTANCE * 4) {
+                // Nothing may have been loaded yet
+                distance = DEFAULT_DISTANCE;
+            }
+            synchronized (cameraLock) {
+                setCamera(camera.x + camera.forwardX * distance * 2, camera.y + camera.forwardY * distance * 2, camera.z, camera.yaw + Math.PI, camera.pitch);
+            }
         }
     }
 
@@ -415,9 +454,18 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
     }
 
     /**
+     * Turn the build that the user has picked up.
+     *
+     * @return Whether there is one.
+     */
+    boolean turnBuild(int turns) {
+        return (tools != null) && (tool instanceof EditBuilds) && ((EditBuilds) tool).turn(turns);
+    }
+
+    /**
      * Check which tool and brush are selected. They can change at any time.
      */
-    private void updateTool() {
+    void updateTool() {
         final Operation newTool = (tools != null) ? tools.getTool() : null;
         if (newTool != tool) {
             final Operation previousTool = tool;
@@ -427,14 +475,15 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
             brushHighlight = null;
             hoverLocation = null;
             if (previousTool instanceof PreviewOperation) {
-                ((PreviewOperation) previousTool).setPreviewListener(null);
+                ((PreviewOperation) previousTool).removePreviewListener(previewListener);
             }
             if (newTool instanceof PreviewOperation) {
-                ((PreviewOperation) newTool).setPreviewListener(highlight -> {
-                    preview = highlight;
-                    requestRender();
-                });
+                ((PreviewOperation) newTool).addPreviewListener(previewListener);
             }
+            if (tools != null) {
+                tools.toolChanged();
+            }
+            requestRender();
             repaint();
         }
         final Brush newBrush = (newTool instanceof BrushOperation) ? ((BrushOperation) newTool).getBrush() : null;
@@ -577,6 +626,8 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
         if (moving) {
             return;
         }
+        Skins.addListener(skinsListener);
+        updateSkins();
         dimension.addDimensionListener(this);
         builds = Builds.get(dimension);
         dimension.addPropertyChangeListener(Dimension.PROPERTY_MANAGED_ATTRIBUTES, buildsListener);
@@ -673,7 +724,7 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
      */
     List<String> getNotices() {
         final List<String> notices = new ArrayList<>();
-        if (tools != null) {
+        if ((tools != null) && active) {
             final Operation tool = tools.getTool();
             if (tool == null) {
                 notices.add("Choose a tool to use it here");
@@ -1637,6 +1688,16 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
 
     // Rendering
 
+    /** Show the skins of heads and players that have been loaded. */
+    private void updateSkins() {
+        if (palette.updateSkins()) {
+            requestRender();
+        }
+        if (serverOverlay != null) {
+            repaint();
+        }
+    }
+
     /** This has its own lock, because the event thread should never have to wait until the scene has been updated. */
     private void requestRender() {
         synchronized (frameLock) {
@@ -1901,6 +1962,7 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
     /** What has been moved, copied or deleted of what is on the server. */
     private volatile Builds builds = Builds.NONE;
     private final PropertyChangeListener buildsListener = e -> updateBuilds();
+    private final Runnable skinsListener = this::updateSkins;
     /** The tiles for which it is not known what stands on them on the server. */
     private volatile Set<Point> missingObjects = Collections.emptySet();
     /** The tiles on which there are buildings that were on the server, as far as is known. */
@@ -1960,7 +2022,7 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
     private ServerOverlay serverOverlay;
     private volatile int quality = 1;
     private volatile boolean showBlockName = true, showBlockLocation;
-    private boolean moving;
+    private boolean moving, active = true;
     private final BlockIndicator blockIndicator = new BlockIndicator(this::repaint);
 
     // The fields for the tools are only changed by the event thread, except where specified otherwise
@@ -1972,6 +2034,10 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
     private Brush brush;
     private int brushRadius;
     private volatile Highlight brushHighlight, preview;
+    private final Consumer<Highlight> previewListener = highlight -> {
+        preview = highlight;
+        requestRender();
+    };
     /** Where the mouse is, or {@code null} if it is somewhere else. */
     private volatile Point mouse;
     /** The location that the tool knows about. Set by the renderer. */
@@ -1982,7 +2048,7 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
     /** What the ground looked like when the user pressed the button. */
     private volatile Scene toolScene;
 
-    private static final double DEFAULT_YAW = Math.toRadians(30), DEFAULT_PITCH = Math.toRadians(-35), MAX_PITCH = Math.toRadians(89);
+    private static final double DEFAULT_YAW = Math.toRadians(30), DEFAULT_PITCH = Math.toRadians(-35), MAX_PITCH = Math.toRadians(89), MAX_OTHER_SIDE_PITCH = Math.toRadians(-8);
     private static final double DEFAULT_DISTANCE = 250;
     private static final int BYTES_PER_TILE = 400_000, BYTES_PER_MIDDLE_TILE = 16_000, BYTES_PER_FAR_TILE = 4_800;
     private static final int MAX_DETAIL_RADIUS = 24, MIN_OBJECT_RADIUS = 8, MAX_OBJECT_RADIUS = 16;
@@ -2026,6 +2092,9 @@ class PerspectiveView extends JComponent implements Dimension.Listener, Tile.Lis
 
         /** Make the brush smaller or larger. */
         void changeRadius(int steps, boolean byOne);
+
+        /** Another tool has been selected. */
+        void toolChanged();
     }
 
     private static final class Edit {

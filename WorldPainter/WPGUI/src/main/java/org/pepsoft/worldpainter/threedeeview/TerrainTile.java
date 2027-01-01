@@ -402,6 +402,13 @@ final class TerrainTile {
             return (existingBuildings != null) && existingBuildings.hasBuildings(builds, tileX, tileY);
         }
 
+        /**
+         * Get a tile, including the holes in which something stands that was moved or copied.
+         */
+        private Tile getTile(int x, int y) {
+            return builds.getShownTile(dimension, dimension.getTile(x, y));
+        }
+
         private static TileRenderer createTileRenderer(Dimension dimension, ColourScheme colourScheme, CustomBiomeManager customBiomeManager, LayerVisibilityMode layerVisibility, Set<Layer> hiddenLayers, int zoom) {
             final TileRenderer tileRenderer = new TileRenderer(dimension, colourScheme, customBiomeManager, zoom, true, null);
             tileRenderer.setContourLines(false);
@@ -428,7 +435,8 @@ final class TerrainTile {
             return tileRenderer;
         }
 
-        TerrainTile build(Tile tile) {
+        TerrainTile build(Tile originalTile) {
+            final Tile tile = builds.getShownTile(dimension, originalTile);
             final TerrainTile result = new TerrainTile();
             result.stoneColour = stoneColour;
             result.stoneMaterial = stoneMaterial;
@@ -445,8 +453,8 @@ final class TerrainTile {
             }
 
             // Gather the heights, including those of the edges of the adjacent tiles
-            final Tile west = dimension.getTile(tile.getX() - 1, tile.getY()), east = dimension.getTile(tile.getX() + 1, tile.getY());
-            final Tile north = dimension.getTile(tile.getX(), tile.getY() - 1), south = dimension.getTile(tile.getX(), tile.getY() + 1);
+            final Tile west = getTile(tile.getX() - 1, tile.getY()), east = getTile(tile.getX() + 1, tile.getY());
+            final Tile north = getTile(tile.getX(), tile.getY() - 1), south = getTile(tile.getX(), tile.getY() + 1);
             for (int i = 0; i < TILE_SIZE; i++) {
                 setHeights(west, TILE_SIZE - 1, i, -1, i);
                 setHeights(east, 0, i, TILE_SIZE, i);
@@ -561,7 +569,8 @@ final class TerrainTile {
          *
          * @param lod The level of detail; see {@link TerrainTile#lod}. Not zero.
          */
-        TerrainTile buildCoarse(Tile tile, int lod) {
+        TerrainTile buildCoarse(Tile originalTile, int lod) {
+            final Tile tile = builds.getShownTile(dimension, originalTile);
             final TerrainTile result = new TerrainTile(lod);
             final int size = TILE_SIZE >> lod, scale = 1 << lod;
             if (coarseTileRenderers[lod] == null) {
@@ -571,8 +580,8 @@ final class TerrainTile {
             coarseTileRenderers[lod].renderTile(tile, coarseImages[lod], 0, 0);
             System.arraycopy(((DataBufferInt) coarseImages[lod].getRaster().getDataBuffer()).getData(), 0, result.colours, 0, size * size);
             // The heights in the northwest corners of the columns, because those are the colours too
-            final Tile west = dimension.getTile(tile.getX() - 1, tile.getY()), east = dimension.getTile(tile.getX() + 1, tile.getY());
-            final Tile north = dimension.getTile(tile.getX(), tile.getY() - 1), south = dimension.getTile(tile.getX(), tile.getY() + 1);
+            final Tile west = getTile(tile.getX() - 1, tile.getY()), east = getTile(tile.getX() + 1, tile.getY());
+            final Tile north = getTile(tile.getX(), tile.getY() - 1), south = getTile(tile.getX(), tile.getY() + 1);
             for (int i = 0; i < size; i++) {
                 setHeights(west, TILE_SIZE - scale, i << lod, -1, i);
                 setHeights(east, 0, i << lod, size, i);
@@ -749,7 +758,7 @@ final class TerrainTile {
         private void updateRelief(Tile tile) {
             for (int dy = -1; dy <= 1; dy++) {
                 for (int dx = -1; dx <= 1; dx++) {
-                    final Tile neighbour = ((dx == 0) && (dy == 0)) ? tile : dimension.getTile(tile.getX() + dx, tile.getY() + dy);
+                    final Tile neighbour = ((dx == 0) && (dy == 0)) ? tile : getTile(tile.getX() + dx, tile.getY() + dy);
                     for (int y = Math.max(-RELIEF_EDGE, dy * TILE_SIZE); y < Math.min(TILE_SIZE + RELIEF_EDGE, (dy + 1) * TILE_SIZE); y++) {
                         for (int x = Math.max(-RELIEF_EDGE, dx * TILE_SIZE); x < Math.min(TILE_SIZE + RELIEF_EDGE, (dx + 1) * TILE_SIZE); x++) {
                             reliefHeights[(x + RELIEF_EDGE) + (y + RELIEF_EDGE) * RELIEF_SIZE] = isPresent(neighbour, x & TILE_SIZE_MASK, y & TILE_SIZE_MASK)
