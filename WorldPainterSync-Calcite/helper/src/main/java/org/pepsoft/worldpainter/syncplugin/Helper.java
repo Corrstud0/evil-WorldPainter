@@ -104,5 +104,5 @@ public final class Helper {
     }
 
     /** The same as in worldpaintersync.calx, plugin.toml and calx.toml. */
-    private static final String VERSION = "0.3.0";
+    private static final String VERSION = "0.3.1";
 }

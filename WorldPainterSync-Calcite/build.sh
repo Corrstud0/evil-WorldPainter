@@ -32,6 +32,8 @@ else
     echo "CALX_WINDOWS is not set, so this will only work on Linux"
 fi
 cp plugin/plugin.toml target/package/
+cp plugin/assets/description.md target/package/assets/
+cp ../LICENSE target/package/assets/LICENSE.txt
 "$SERVER" --pack-plugin target/package
 mv target/package.calcite target/worldpaintersync.calcite
 ls -l "$PWD/target/worldpaintersync.calcite"

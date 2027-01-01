@@ -1,5 +1,23 @@
 id = "worldpaintersync"
 name = "WorldPainter Sync"
-version = "0.3.0"
+version = "0.3.1"
 api_version = "1.20"
 capabilities = ["action_audit", "commands", "console", "events", "files", "persistence", "player_admin", "sockets", "virtual", "whole_world", "world_write"]
+
+[directory]
+summary = "Pull a world from your server into the map editor evil WorldPainter, paint and shape it, and merge your changes back. With live updates, players, chat and cameras. Needs Java 21 on the server."
+category = "world"
+tags = ["worldpainter", "map-editor", "terrain", "building", "sync"]
+homepage = "https://github.com/Corrstud0/evil-WorldPainter"
+source = "https://github.com/Corrstud0/evil-WorldPainter/tree/master/WorldPainterSync-Calcite"
+issues = "https://github.com/Corrstud0/evil-WorldPainter/issues"
+license = "GPL-3.0-only"
+notes = "The first version in the store. It does the same as 0.3.0."
+description_file = "assets/description.md"
+commands = ["/wpcamera [name]", "/wpspectate [name]", "/wpsync status"]
+
+[[directory.compatibility]]
+mc_version = "26.4.1"
+protocol = 779
+calcite_version = "1.0.2"
+players = "no_client_install"
