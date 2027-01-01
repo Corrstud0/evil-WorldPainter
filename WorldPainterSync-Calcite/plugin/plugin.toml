@@ -1,11 +1,11 @@
 id = "worldpaintersync"
 name = "WorldPainter Sync"
-version = "0.3.1"
+version = "0.3.2"
 api_version = "1.20"
 capabilities = ["action_audit", "commands", "console", "events", "files", "persistence", "player_admin", "sockets", "virtual", "whole_world", "world_write"]
 
 [directory]
-summary = "Pull a world from your server into the map editor evil WorldPainter, paint and shape it, and merge your changes back. With live updates, players, chat and cameras. Needs Java 21 on the server."
+summary = "Pull a world from your server into evil-WorldPainter, a fork of the map editor WorldPainter, paint and shape it, and merge your changes back. With live updates, players, chat and cameras. Needs Java 21 on the server."
 category = "world"
 tags = ["worldpainter", "map-editor", "terrain", "building", "sync"]
 homepage = "https://github.com/Corrstud0/evil-WorldPainter"

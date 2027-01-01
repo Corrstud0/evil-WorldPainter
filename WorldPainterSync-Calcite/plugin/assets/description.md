@@ -1,6 +1,6 @@
 # WorldPainter Sync
 
-Connects your Calcite server to **evil WorldPainter**, a map editor for Windows and Linux. Pull a world from your server, paint and shape it in WorldPainter, and merge your changes back while the server keeps running.
+Connects your Calcite server to **evil-WorldPainter**, a fork of the map editor WorldPainter for Windows and Linux. Pull a world from your server, paint and shape it in WorldPainter, and merge your changes back while the server keeps running.
 
 **This is an early version.** Try it on a copy of your world first.
 
@@ -19,7 +19,7 @@ Before a merge changes anything, the files of that part of the world are copied 
 - Calcite 1.0.2 or later, on 64-bit (x86) Linux or Windows.
 - **Java 21 or later on the computer the server runs on.**
 - An open TCP port, 25580 unless you change it.
-- evil WorldPainter 1.7.0 or later. Get it from [GitHub](https://github.com/Corrstud0/evil-WorldPainter/releases). The original WorldPainter can't connect to this plugin.
+- evil-WorldPainter 1.7.0 or later. Get it from [GitHub](https://github.com/Corrstud0/evil-WorldPainter/releases). The original WorldPainter can't connect to this plugin.
 
 Players don't need to install anything.
 

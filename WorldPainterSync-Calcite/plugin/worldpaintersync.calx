@@ -35,12 +35,12 @@ import std.nbt.{Tag}
 import std.process.{Command, Stdio}
 import std.zip.{Zip}
 
-const VERSION: str = "0.3.1"
+const VERSION: str = "0.3.2"
 const FOLDER: str = "plugins/worldpaintersync"
 const ID: str = "worldpaintersync"
 const NOWHERE: i32 = -2147483648
 
-@plugin(id: "worldpaintersync", name: "WorldPainter Sync", version: "0.3.1")
+@plugin(id: "worldpaintersync", name: "WorldPainter Sync", version: "0.3.2")
 pub struct WorldPainterSync {
     config: Config
     admin: Admin
